@@ -320,6 +320,19 @@ mod web {
                 let _ =
                     js_sys::Reflect::set(&detail, &wasm_bindgen::JsValue::from_str("buffer"), &wasm_bindgen::JsValue::from_str(&self.0.cmd.buffer));
 
+                // Dynamic Input value boxes in CSS px relative to the canvas, so the page can
+                // open the on-screen keyboard during the tap's own pointer gesture.
+                let zoom = ui.ctx().zoom_factor();
+                let boxes = js_sys::Array::new();
+                for r in &self.0.cmd.value_boxes {
+                    let b = js_sys::Array::new();
+                    for v in [r.min.x, r.min.y, r.width(), r.height()] {
+                        b.push(&wasm_bindgen::JsValue::from_f64(f64::from(v * zoom)));
+                    }
+                    boxes.push(&b);
+                }
+                let _ = js_sys::Reflect::set(&detail, &wasm_bindgen::JsValue::from_str("boxes"), &boxes);
+
                 if let Ok(event) =
                     web_sys::CustomEvent::new_with_event_init_dict("cadcraft-mobile-native-state", web_sys::CustomEventInit::new().detail(&detail))
                 {

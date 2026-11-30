@@ -305,9 +305,19 @@
   }
 
   // CADCRAFT_STAGE_D1_SYNC
+  // Dynamic Input value boxes as [x, y, w, h] in CSS px relative to the canvas.
+  let valueBoxes = [];
+
+  function insideBox(boxes, x, y) {
+    return boxes.some(([bx, by, bw, bh]) =>
+      x >= bx && x <= bx + bw && y >= by && y <= by + bh);
+  }
+
   document.addEventListener("cadcraft-mobile-native-state", event => {
     const state = event.detail;
-    if (!state || typeof state.buffer !== "string") return;
+    if (!state) return;
+    valueBoxes = Array.isArray(state.boxes) ? state.boxes : [];
+    if (typeof state.buffer !== "string") return;
     input.value = state.buffer;
     input.setSelectionRange(input.value.length, input.value.length);
   });
@@ -462,12 +472,14 @@
     const left = (rect.width - barWidth) / 2;
     const top = rect.height - 34;
 
-    if (
+    // A tap on a value box: the touch still reaches egui (which activates the box);
+    // the focus here only opens the keyboard.
+    if (insideBox(valueBoxes, x, y) || (
       x >= left &&
       x <= left + barWidth - 30 &&
       y >= top &&
       y <= top + 24
-    ) {
+    )) {
       input.focus({preventScroll: true});
       if (document.activeElement !== input) {
         requestAnimationFrame(() => {
