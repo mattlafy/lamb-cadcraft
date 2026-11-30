@@ -188,6 +188,24 @@ impl TouchMouse {
         self.pending.is_some() || !self.out.is_empty() || self.seq.is_some_and(|s| s.double && s.class == Class::Open)
     }
 
+    /// Move a crosshair left outside `canvas` (the canvas shrank: an on-screen keyboard opened)
+    /// back onto it, and queue the pointer move so hover follows. Nothing happens while a canvas
+    /// touch sequence is in progress, with no crosshair, or with the crosshair already inside.
+    pub fn fit(&mut self, canvas: Option<Rect>) {
+        if self.seq.is_some() {
+            return;
+        }
+        let (Some(c), Some(r)) = (self.crosshair, canvas) else { return };
+        if !r.is_positive() {
+            return;
+        }
+        let fitted = clamp(c, canvas);
+        if fitted != c {
+            self.crosshair = Some(fitted);
+            self.out.push_back(Event::PointerMoved(fitted));
+        }
+    }
+
     /// Rewrite one frame's `events` at time `now` (seconds). `on_canvas` says whether a touch
     /// starting at a point starts on the canvas; `canvas` (when known) bounds the crosshair.
     pub fn filter(&mut self, events: &mut Vec<Event>, now: f64, canvas: Option<Rect>, on_canvas: &dyn Fn(Pos2) -> bool) {
@@ -735,6 +753,48 @@ mod tests {
         let mut r = Rig::shown();
         r.drag(Pos2::new(700.0, 400.0), Vec2::new(-700.0, 0.0));
         assert_eq!(r.m.crosshair(), Some(Pos2::new(0.0, 300.0)));
+    }
+
+    #[test]
+    fn fit_moves_the_crosshair_onto_a_shrunk_canvas() {
+        let mut r = Rig::shown();
+        r.drag(Pos2::new(400.0, 300.0), Vec2::new(300.0, 200.0));
+        r.wait(0.6);
+        let at = Pos2::new(700.0, 500.0);
+        assert_eq!(r.m.crosshair(), Some(at));
+        r.out.clear();
+        r.canvas = Rect { min: Pos2::new(0.0, 0.0), max: Pos2::new(800.0, 300.0) };
+        r.m.fit(Some(r.canvas));
+        let inside = Pos2::new(700.0, 300.0);
+        assert_eq!(r.m.crosshair(), Some(inside));
+        r.frame(Vec::new());
+        assert_eq!(r.out, vec![Event::PointerMoved(inside)]);
+    }
+
+    #[test]
+    fn fit_with_the_crosshair_inside_queues_nothing() {
+        let mut r = Rig::shown();
+        r.m.fit(Some(CANVAS));
+        assert_eq!(r.m.crosshair(), Some(CENTRE));
+        assert!(!r.m.busy());
+        r.frame(Vec::new());
+        assert!(r.out.is_empty(), "{:?}", r.out);
+    }
+
+    #[test]
+    fn fit_mid_drag_changes_nothing() {
+        let mut r = Rig::shown();
+        r.down(1, 400.0, 300.0);
+        for i in 1..=5 {
+            r.t += 0.02;
+            r.mv(1, 400.0 + 60.0 * i as f32, 300.0 + 40.0 * i as f32);
+        }
+        let at = r.m.crosshair();
+        assert_eq!(at, Some(Pos2::new(700.0, 500.0)));
+        r.out.clear();
+        r.m.fit(Some(Rect { min: Pos2::new(0.0, 0.0), max: Pos2::new(800.0, 300.0) }));
+        assert_eq!(r.m.crosshair(), at);
+        assert!(!r.m.busy(), "nothing queued");
     }
 
     #[test]

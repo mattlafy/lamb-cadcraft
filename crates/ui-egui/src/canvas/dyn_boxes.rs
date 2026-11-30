@@ -110,13 +110,32 @@ fn options_menu(app: &mut CadApp, p: &egui::Painter, r: Rect, hover: Pos2) {
     }
 }
 
-/// The tooltip background, matching the command line bar; returns its rectangle.
+/// The tooltip background, matching the command line bar, kept inside the painter's clip (the
+/// canvas); returns its rectangle.
 fn tooltip_frame(p: &egui::Painter, at: Pos2, size: egui::Vec2) -> Rect {
     let t = Tokens::get();
-    let r = Rect::from_min_size(at + vec2(18.0, -size.y - 14.0), size);
+    let r = keep_inside(Rect::from_min_size(at + vec2(18.0, -size.y - 14.0), size), p.clip_rect());
     p.rect_filled(r, 3.0, t.cmd_bg);
     p.rect_stroke(r, 3.0, Stroke::new(1.0, t.cmd_border), egui::StrokeKind::Inside);
     r
+}
+
+/// `r` shifted by its overflow so it lies inside `clip`; a rect bigger than `clip` aligns to
+/// its top-left.
+fn keep_inside(r: Rect, clip: Rect) -> Rect {
+    if !clip.is_positive() {
+        return r;
+    }
+    let shift = |lo: f32, hi: f32, min: f32, max: f32| {
+        if hi > max {
+            (max - hi).max(min - lo)
+        } else if lo < min {
+            min - lo
+        } else {
+            0.0
+        }
+    };
+    r.translate(vec2(shift(r.left(), r.right(), clip.left(), clip.right()), shift(r.top(), r.bottom(), clip.top(), clip.bottom())))
 }
 
 /// The Dynamic Input value boxes: X and Y, or distance and angle. Typed values show in full
@@ -221,4 +240,41 @@ fn dynamic_input_boxes(
         x += bw;
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIP: Rect = Rect { min: Pos2::new(0.0, 0.0), max: Pos2::new(800.0, 300.0) };
+
+    fn at(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(pos2(x, y), vec2(w, h))
+    }
+
+    #[test]
+    fn keep_inside_leaves_a_rect_inside_alone() {
+        assert_eq!(keep_inside(at(100.0, 100.0, 50.0, 20.0), CLIP), at(100.0, 100.0, 50.0, 20.0));
+    }
+
+    #[test]
+    fn keep_inside_shifts_an_overflow_right_left() {
+        assert_eq!(keep_inside(at(780.0, 100.0, 50.0, 20.0), CLIP), at(750.0, 100.0, 50.0, 20.0));
+    }
+
+    #[test]
+    fn keep_inside_shifts_an_overflow_top_down() {
+        assert_eq!(keep_inside(at(100.0, -12.0, 50.0, 20.0), CLIP), at(100.0, 0.0, 50.0, 20.0));
+    }
+
+    #[test]
+    fn keep_inside_shifts_an_overflow_bottom_up() {
+        assert_eq!(keep_inside(at(100.0, 400.0, 50.0, 20.0), CLIP), at(100.0, 280.0, 50.0, 20.0));
+    }
+
+    #[test]
+    fn keep_inside_aligns_a_rect_bigger_than_the_clip_to_its_top_left() {
+        assert_eq!(keep_inside(at(300.0, 200.0, 900.0, 400.0), CLIP), at(0.0, 0.0, 900.0, 400.0));
+        assert_eq!(keep_inside(at(-50.0, -50.0, 900.0, 400.0), CLIP), at(0.0, 0.0, 900.0, 400.0));
+    }
 }

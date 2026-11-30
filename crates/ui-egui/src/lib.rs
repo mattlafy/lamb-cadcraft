@@ -952,6 +952,8 @@ impl CadApp {
                 && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)
                 && !canvas::over_canvas_menu(self, p)
         };
+        // The canvas may have shrunk under the crosshair (an on-screen keyboard opened).
+        touch.fit(canvas);
         touch.filter(&mut raw.events, now, canvas, &on_canvas);
         self.touch = touch;
     }
