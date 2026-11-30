@@ -22,10 +22,18 @@ rm -rf "$ANDROID_ASSETS"
 mkdir -p "$ANDROID_ASSETS"
 cp -a "$WEB_DIST/." "$ANDROID_ASSETS/"
 
-echo "==> Building Android APK"
+# versionCode = commits on this branch (only grows along lamb); versionName = <count>-<short sha>.
+VERSION_CODE="$(git -C "$REPO_ROOT" rev-list --count HEAD)"
+VERSION_NAME="$VERSION_CODE-$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
+APK_DIR="$ANDROID_DIR/app/build/outputs/apk/debug"
+
+echo "==> Building Android APK $VERSION_NAME"
 cd "$ANDROID_DIR"
-./gradlew assembleDebug
+./gradlew assembleDebug -PlambVersionCode="$VERSION_CODE" -PlambVersionName="$VERSION_NAME"
+
+# Read by the LAMB repo's scripts/deploy.sh --apk, which publishes the APK with a manifest.
+printf '{"versionCode": %s, "versionName": "%s"}\n' "$VERSION_CODE" "$VERSION_NAME" > "$APK_DIR/version.json"
 
 echo
 echo "Build complete:"
-echo "$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+echo "$APK_DIR/app-debug.apk ($VERSION_NAME)"

@@ -11,8 +11,9 @@ android {
         applicationId = "org.cadcraft.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        // build-android.sh passes the fork's commit count and <count>-<short sha>.
+        versionCode = (project.findProperty("lambVersionCode") as String?)?.toInt() ?: 1
+        versionName = (project.findProperty("lambVersionName") as String?) ?: "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
