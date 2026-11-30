@@ -451,6 +451,17 @@ fn completed_command(text: &str, index: usize, is_own_command: &dyn Fn(&str) -> 
     suggestions(text.trim(), is_own_command).get(index).map(|suggestion| suggestion.id.clone())
 }
 
+/// Takes a host text field's whole live text as the command line's typing (the mobile shell's
+/// hidden input echoes the buffer back, so this sets rather than appends). It applies at a prompt
+/// too, so a typed distance reaches the running command; the AutoComplete highlight resets only
+/// while no command is prompting.
+pub fn set_live_text(app: &mut CadApp, text: String) {
+    app.cmd.buffer = text;
+    if !app.session.prompting() {
+        app.cmd.suggestion_index = 0;
+    }
+}
+
 pub fn submit(app: &mut CadApp) {
     app.cmd.preedit.clear();
     // Grip dimensional input: the typed lengths and angles place the grip.
@@ -522,102 +533,94 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     p.rect_stroke(bar, 3.0, Stroke::new(1.0, t.cmd_border), egui::StrokeKind::Inside);
     // Prompt glyph.
     p.text(pos2(bar.left() + 8.0, bar.center().y), egui::Align2::LEFT_CENTER, ">_", crate::theme::mono(), t.text_dim);
-    let mut x = bar.left() + 30.0;
+    // The row (prompt, typed text, pre-edit, caret) is laid out first, then painted scrolled left
+    // so the caret stays visible when it is wider than the space between the glyph and the chevron.
+    let left = bar.left() + 30.0;
+    let right = (bar.right() - 28.0).max(left);
     let prompt = app.session.current_prompt();
     let font = crate::theme::body();
+    // (galley, colour, clickable keyword).
+    let mut segs: Vec<(std::sync::Arc<egui::Galley>, egui::Color32, Option<String>)> = Vec::new();
+    let mut pad = 0.0;
+    let mut placeholder = false;
     match &prompt {
         Some(pr) => {
             // The grip modes name themselves ("** STRETCH **…").
             let name = app.session.running.as_ref().filter(|r| r.id != "grip").map(|r| r.id.to_ascii_uppercase() + " ").unwrap_or_default();
-            let g = p.layout_no_wrap(name, font.clone(), t.text_faint);
-            let gw = g.size().x;
-            p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text_faint);
-            x += gw;
+            segs.push((p.layout_no_wrap(name, font.clone(), t.text_faint), t.text_faint, None));
             // A LISP `get…` prompt shows as the routine wrote it (no keywords, default or colon added).
             let message = if pr.raw { pr.display() } else { crate::i18n::t(&pr.message).to_string() };
-            let g = p.layout_no_wrap(message, font.clone(), t.text);
-            let gw = g.size().x;
-            p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
-            x += gw;
+            segs.push((p.layout_no_wrap(message, font.clone(), t.text), t.text, None));
             if !pr.raw && !pr.keywords.is_empty() {
                 // As the engine's prompt text says it; only " or [" has words to translate.
                 let lead = match pr.keyword_lead() {
                     " or [" => crate::tl!(" or ["),
                     lead => lead,
                 };
-                let g = p.layout_no_wrap(lead.into(), font.clone(), t.text);
-                let gw = g.size().x;
-                p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
-                x += gw;
-                let kws = pr.keywords.clone();
-                for (i, k) in kws.iter().enumerate() {
-                    let g = p.layout_no_wrap(k.clone(), font.clone(), t.cmd_keyword);
-                    let r = Rect::from_min_size(pos2(x, bar.top() + 3.0), vec2(g.size().x, h - 6.0));
-                    let resp = ui.interact(r, ui.scope_id().with(("kw", i)), Sense::click());
-                    if resp.hovered() {
-                        p.rect_filled(r, 2.0, t.cmd_keyword_hover);
-                    }
-                    let gw = g.size().x;
-                    p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.cmd_keyword);
-                    x += gw;
-                    if resp.clicked() {
-                        let _ = app.session.input(Input::Keyword(k.clone()));
-                    }
-                    if i + 1 < kws.len() {
-                        let g = p.layout_no_wrap("/".into(), font.clone(), t.text);
-                        let gw = g.size().x;
-                        p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
-                        x += gw;
+                segs.push((p.layout_no_wrap(lead.into(), font.clone(), t.text), t.text, None));
+                for (i, k) in pr.keywords.iter().enumerate() {
+                    segs.push((p.layout_no_wrap(k.clone(), font.clone(), t.cmd_keyword), t.cmd_keyword, Some(k.clone())));
+                    if i + 1 < pr.keywords.len() {
+                        segs.push((p.layout_no_wrap("/".into(), font.clone(), t.text), t.text, None));
                     }
                 }
-                let g = p.layout_no_wrap("]".into(), font.clone(), t.text);
-                let gw = g.size().x;
-                p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
-                x += gw;
+                segs.push((p.layout_no_wrap("]".into(), font.clone(), t.text), t.text, None));
             }
             if let Some(d) = pr.default.as_ref().filter(|_| !pr.raw) {
-                let g = p.layout_no_wrap(format!(" <{d}>"), font.clone(), t.text);
-                let gw = g.size().x;
-                p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
-                x += gw;
+                segs.push((p.layout_no_wrap(format!(" <{d}>"), font.clone(), t.text), t.text, None));
             }
             if !pr.raw {
-                let g = p.layout_no_wrap(": ".into(), font.clone(), t.text);
-                let gw = g.size().x;
-                p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
-                x += gw;
+                segs.push((p.layout_no_wrap(": ".into(), font.clone(), t.text), t.text, None));
             } else if !pr.message.ends_with(' ') {
-                x += 4.0;
+                pad = 4.0;
             }
         }
-        None => {
-            if app.cmd.buffer.is_empty() {
-                p.text(
-                    pos2(x, bar.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    crate::tl!("Type a command"),
-                    egui::FontId::proportional(12.5),
-                    t.text_faint,
-                );
-            }
-        }
+        None => placeholder = app.cmd.buffer.is_empty(),
     }
-    let g = p.layout_no_wrap(app.cmd.buffer.clone(), font.clone(), t.text);
-    let gw = g.size().x;
-    p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
+    let buffer = p.layout_no_wrap(app.cmd.buffer.clone(), font.clone(), t.text);
+    let preedit = (!app.cmd.preedit.is_empty()).then(|| p.layout_no_wrap(app.cmd.preedit.clone(), font, t.text));
+    let row_w = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad + buffer.size().x + preedit.as_ref().map_or(0.0, |g| g.size().x) + 2.0;
+    let shift = (row_w - (right - left)).max(0.0);
+    let row_clip = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
+    let rp = p.with_clip_rect(p.clip_rect().intersect(row_clip));
+    let mut x = left - shift;
+    if placeholder {
+        rp.text(pos2(x, bar.center().y), egui::Align2::LEFT_CENTER, crate::tl!("Type a command"), egui::FontId::proportional(12.5), t.text_faint);
+    }
+    for (i, (g, color, keyword)) in segs.into_iter().enumerate() {
+        let gw = g.size().x;
+        if let Some(k) = keyword {
+            let r = Rect::from_min_size(pos2(x, bar.top() + 3.0), vec2(gw, h - 6.0));
+            // A keyword scrolled wholly out of the row can't be clicked.
+            let visible = r.intersect(row_clip);
+            if visible.is_positive() {
+                let resp = ui.interact(visible, ui.scope_id().with(("kw", i)), Sense::click());
+                if resp.hovered() {
+                    rp.rect_filled(r, 2.0, t.cmd_keyword_hover);
+                }
+                if resp.clicked() {
+                    let _ = app.session.input(Input::Keyword(k));
+                }
+            }
+        }
+        rp.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, color);
+        x += gw;
+    }
+    x += pad;
+    let gw = buffer.size().x;
+    rp.galley(pos2(x, bar.center().y - buffer.size().y / 2.0), buffer, t.text);
     let mut caret_x = x + gw;
     // The IME's composition text sits after the buffer (underlined) until it is committed.
-    if !app.cmd.preedit.is_empty() {
-        let pg = p.layout_no_wrap(app.cmd.preedit.clone(), font, t.text);
+    if let Some(pg) = preedit {
         let pw = pg.size().x;
-        p.galley(pos2(caret_x, bar.center().y - pg.size().y / 2.0), pg, t.text);
-        p.line_segment([pos2(caret_x, bar.bottom() - 7.0), pos2(caret_x + pw, bar.bottom() - 7.0)], Stroke::new(1.0, t.accent));
+        rp.galley(pos2(caret_x, bar.center().y - pg.size().y / 2.0), pg, t.text);
+        rp.line_segment([pos2(caret_x, bar.bottom() - 7.0), pos2(caret_x + pw, bar.bottom() - 7.0)], Stroke::new(1.0, t.accent));
         caret_x += pw;
     }
     // Caret.
     let blink = (ui.input(|i| i.time) * 2.0).floor() as i64 % 2 == 0;
     if blink {
-        p.line_segment([pos2(caret_x + 1.0, bar.top() + 5.0), pos2(caret_x + 1.0, bar.bottom() - 5.0)], Stroke::new(1.0, t.text));
+        rp.line_segment([pos2(caret_x + 1.0, bar.top() + 5.0), pos2(caret_x + 1.0, bar.bottom() - 5.0)], Stroke::new(1.0, t.text));
     }
     // Where the IME's composition window follows: the whole command line and the caret in it.
     let caret = Rect::from_min_size(pos2(caret_x + 1.0, bar.top() + 5.0), vec2(1.0, h - 10.0));
@@ -1070,6 +1073,71 @@ mod autocomplete_tests {
         let mut app = CadApp::new(cadcraft_engine::Session::empty(), crate::Services::default());
         app.start("ui.sample");
         app
+    }
+
+    fn enter(app: &mut CadApp, ctx: &egui::Context) {
+        let key = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+            events: vec![key(true), key(false)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A host's live text reaches a running command's prompt, and Enter answers it with that text.
+    #[test]
+    fn live_text_answers_a_prompt() {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        app.start("offset");
+        assert_eq!(app.session.current_prompt().map(|p| p.message).as_deref(), Some("Specify offset distance"));
+        set_live_text(&mut app, "500".into());
+        assert_eq!(app.cmd.buffer, "500");
+        let ctx = egui::Context::default();
+        enter(&mut app, &ctx);
+        assert_eq!(app.session.current_prompt().map(|p| p.message).as_deref(), Some("Select object to offset"));
+        assert!(app.cmd.buffer.is_empty());
+    }
+
+    /// At idle the live text is a command name being typed: the AutoComplete highlight restarts.
+    #[test]
+    fn live_text_at_idle_resets_the_suggestion() {
+        let mut app = CadApp::new(cadcraft_engine::Session::empty(), crate::Services::default());
+        app.cmd.suggestion_index = 2;
+        set_live_text(&mut app, "li".into());
+        assert_eq!((app.cmd.buffer.as_str(), app.cmd.suggestion_index), ("li", 0));
+    }
+
+    /// The caret `show` reports for `canvas` (one frame of `show` alone).
+    fn caret(app: &mut CadApp, ctx: &egui::Context, canvas: Rect) -> (Rect, Rect) {
+        let raw = egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| show(app, ui, canvas));
+        out.textures_delta.clear();
+        app.cmd.ime_rect.expect("show sets the IME rect")
+    }
+
+    /// A row wider than the bar scrolls so the caret stays inside it, left of the chevron; a row
+    /// that fits is drawn where it always was.
+    #[test]
+    fn a_long_command_row_scrolls_to_keep_the_caret_in_the_bar() {
+        let ctx = egui::Context::default();
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        app.start("offset");
+        assert!(app.session.current_prompt().is_some_and(|p| !p.keywords.is_empty()));
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(380.0, 600.0));
+        app.cmd.buffer = "123456789012345678901234567890".into();
+        let (bar, c) = caret(&mut app, &ctx, narrow);
+        assert!(c.left() > bar.left() + 30.0 && c.right() <= bar.right() - 28.0, "bar {bar:?} caret {c:?}");
+        // A short row: the caret follows the text from the row's start, unshifted.
+        let mut idle = CadApp::new(cadcraft_engine::Session::empty(), crate::Services::default());
+        idle.cmd.buffer = "L".into();
+        let (bar, c) = caret(&mut idle, &ctx, narrow);
+        let w = ctx.fonts_mut(|f| f.layout_no_wrap("L".into(), crate::theme::body(), egui::Color32::WHITE).size().x);
+        assert!((c.left() - (bar.left() + 30.0 + w + 1.0)).abs() < 0.01, "bar {bar:?} caret {c:?} w {w}");
     }
 
     #[test]

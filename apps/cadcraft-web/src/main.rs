@@ -220,15 +220,6 @@ mod web {
                 log::info!("Mobile command submission completed");
             }
 
-            let live_text = MOBILE_LIVE_INPUT.with(|pending| pending.borrow_mut().take());
-
-            if let Some(text) = live_text {
-                if !self.0.session.prompting() {
-                    self.0.cmd.buffer = text;
-                    self.0.cmd.suggestion_index = 0;
-                }
-            }
-
             self.0.logic(ctx);
             let drawing = self.0.session.state().ok();
             crate::push_title(&mut self.4, drawing.map(|d| d.title.as_str()), drawing.is_some_and(|d| d.is_dirty()), set_page_title);
@@ -240,6 +231,11 @@ mod web {
         }
         /// Forward raw input to the web `CadApp` and capture Tab at the command line.
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+            // The hidden input's live text lands first, so a submit's (text, Enter) pair arrives in
+            // order within one frame — at a prompt as well as at idle.
+            if let Some(text) = MOBILE_LIVE_INPUT.with(|pending| pending.borrow_mut().take()) {
+                cadcraft_ui_egui::cmdline::set_live_text(&mut self.0, text);
+            }
             let control_keys = MOBILE_CONTROL_KEYS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
 
             for (name, ctrl, alt, shift) in control_keys {
