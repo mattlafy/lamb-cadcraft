@@ -578,11 +578,8 @@ fn a_tap_on_a_value_box_activates_it_and_picks_no_point() {
     let t = finger_tap(&mut app, &ctx, t + 0.5, boxes[1].center());
     assert!(app.session.doc().unwrap().model.iter().next().is_none(), "no rectangle");
     assert_eq!(app.session.current_prompt().map(|p| p.message), Some(prompt));
-    // What Tab types for the format on show (RECTANG's other corner is measured from the first
-    // corner, so distance and angle).
-    let f = crate::cmdline::dyn_frame(&app).unwrap();
-    let sep = f.default_format().separator();
-    assert_eq!(app.cmd.buffer, sep.to_string());
+    // What Tab types: RECTANG's other corner reads the rectangle's sides, X then Y.
+    assert_eq!(app.cmd.buffer, ",");
     assert_eq!(app.touch.crosshair(), Some(cross), "the crosshair stays put");
     // A tap on the bare canvas still picks the point at the crosshair.
     finger_tap(&mut app, &ctx, t + 0.5, canvas.center() + vec2(-200.0, 150.0));

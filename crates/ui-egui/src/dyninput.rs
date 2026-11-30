@@ -2,7 +2,8 @@
 //!
 //! The command-line text is the single source of truth; the boxes are a view of it:
 //! - `40` is typing in the first box (X, or the distance for second and next points, which
-//!   default to polar as in AutoCAD; DYNPIFORMAT = 1 makes them Cartesian).
+//!   default to polar as in AutoCAD; DYNPIFORMAT = 1 makes them Cartesian; a rectangle's other
+//!   corner always reads its sides, X and Y).
 //! - `40,` locks X = 40 and moves to Y; `40<` locks the distance and moves to the angle. A locked
 //!   value holds the cursor.
 //! - Tab types the separator for the format on show, so `40` Tab `90` reads `40<90`; Tab after the
@@ -48,12 +49,15 @@ pub struct Frame {
     pub cartesian: bool,
     /// DYNPICOORDS = 1: second and next points are absolute instead of relative.
     pub absolute: bool,
+    /// The base is a rectangle's first corner: the boxes read the rectangle's sides (X and Y),
+    /// whatever DYNPIFORMAT says.
+    pub corner: bool,
 }
 
 impl Frame {
     /// The format the boxes show before a separator is typed.
     pub fn default_format(&self) -> Format {
-        if self.base.is_some() && !self.cartesian { Format::Polar } else { Format::Cartesian }
+        if self.base.is_some() && !self.cartesian && !self.corner { Format::Polar } else { Format::Cartesian }
     }
     /// Where the typed values are measured from.
     pub fn origin(&self) -> Vec2 {
@@ -243,7 +247,7 @@ mod tests {
     use super::*;
 
     fn second_point(base: Vec2) -> Frame {
-        Frame { base: Some(base), cartesian: false, absolute: false }
+        Frame { base: Some(base), cartesian: false, absolute: false, corner: false }
     }
 
     fn sent(text: &str, frame: &Frame, cursor: Vec2, last: Vec2) -> Option<Vec2> {
@@ -262,6 +266,19 @@ mod tests {
         let base = Vec2::new(0.0, 60.0);
         let f = second_point(base);
         assert!(close(sent("40,40", &f, Vec2::ZERO, base), Vec2::new(40.0, 100.0)));
+    }
+
+    #[test]
+    fn a_rectangle_corner_reads_its_sides_whatever_the_format_setting() {
+        let base = Vec2::new(10.0, 20.0);
+        let f = Frame { corner: true, ..second_point(base) };
+        assert_eq!(f.default_format(), Format::Cartesian);
+        assert_eq!(tab_separator("100", &f), Some(','));
+        assert_eq!(f.live(Format::Cartesian, base + Vec2::new(100.0, 50.0)), (100.0, 50.0));
+        // `100` Tab `50` Enter: the opposite corner 100 across and 50 up.
+        assert!(close(sent("100,50", &f, Vec2::ZERO, base), Vec2::new(110.0, 70.0)));
+        // A typed `<` still enters distance and angle.
+        assert!(close(sent("40<90", &f, Vec2::ZERO, base), Vec2::new(10.0, 60.0)));
     }
 
     #[test]
@@ -289,7 +306,7 @@ mod tests {
 
     #[test]
     fn absolute_setting_measures_from_the_origin() {
-        let f = Frame { base: Some(Vec2::new(5.0, 5.0)), cartesian: true, absolute: true };
+        let f = Frame { base: Some(Vec2::new(5.0, 5.0)), cartesian: true, absolute: true, corner: false };
         assert!(close(sent("40,100", &f, Vec2::ZERO, Vec2::new(5.0, 5.0)), Vec2::new(40.0, 100.0)));
     }
 

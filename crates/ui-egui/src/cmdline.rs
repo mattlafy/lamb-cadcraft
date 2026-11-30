@@ -65,7 +65,7 @@ pub fn dyn_frame(app: &CadApp) -> Option<crate::dyninput::Frame> {
         return None;
     }
     let p = app.session.current_prompt().filter(cadcraft_engine::pointmod::accepts)?;
-    Some(crate::dyninput::Frame { base: p.base, cartesian: st.dynpi_cartesian, absolute: st.dynpi_absolute })
+    Some(crate::dyninput::Frame { base: p.base, cartesian: st.dynpi_cartesian, absolute: st.dynpi_absolute, corner: p.corner })
 }
 
 /// Take Tab away from egui before it moves keyboard focus to the next widget (which would leave
@@ -1110,6 +1110,26 @@ mod autocomplete_tests {
             app.ui(ui);
         });
         out.textures_delta.clear();
+    }
+
+    /// RECTANG's other corner takes the rectangle's sides: `100` Tab `50` Enter draws 100 by 50
+    /// from the first corner, with DYNPIFORMAT at its polar default.
+    #[test]
+    fn rectang_other_corner_takes_width_tab_height() {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        app.session.settings.dynmode = true;
+        app.session.settings.dynpi_cartesian = false;
+        app.session.cmdline("rectang 10,20").unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message).as_deref(), Some("Specify other corner point"));
+        app.cmd.buffer = "100".to_string();
+        tab(&mut app);
+        assert_eq!(app.cmd.buffer, "100,");
+        app.cmd.buffer.push_str("50");
+        let ctx = egui::Context::default();
+        enter(&mut app, &ctx);
+        assert!(app.session.current_prompt().is_none(), "RECTANG is done");
+        let b = app.session.doc().unwrap().extents(&app.session.space());
+        assert_eq!((b.min, b.max), (cadcraft_geom::Vec2::new(10.0, 20.0), cadcraft_geom::Vec2::new(110.0, 70.0)));
     }
 
     /// A host's live text reaches a running command's prompt, and Enter answers it with that text.
