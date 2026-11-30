@@ -1,6 +1,7 @@
 //! Test builds must not reintroduce the DWG decoder on targets where the bridge excludes it.
 //! A unit test rather than an integration test: an integration test makes `cargo test` relink
 //! `xtask.exe` itself, which Windows refuses while `cargo xtask ci` is running it.
+//! The vendored craft-dwg (FORK.md patch 47) must come from the craft-libs rev the root manifest pins.
 
 #[cfg(test)]
 mod tests {
@@ -28,5 +29,17 @@ mod tests {
             "--all-targets must not add acadrust where the shared DWG bridge excludes it"
         );
         assert_eq!(tests["req"], "^0.6.6", "tests inspect output from the decoder version used by craft-dwg");
+    }
+
+    #[test]
+    fn vendored_craft_dwg_matches_the_pinned_rev() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+        let pin = manifest.lines().find(|l| l.trim_start().starts_with("craft-dwg = { git")).expect("craft-dwg git dependency");
+        let pinned = pin.split("rev = \"").nth(1).and_then(|r| r.split('"').next()).expect("craft-dwg rev");
+        let vendored = std::fs::read_to_string(root.join("vendor/craft-dwg/Cargo.toml")).expect("read vendored craft-dwg manifest");
+        let first = vendored.lines().next().unwrap_or_default();
+        let copied = first.strip_prefix("# vendored from storytold/craft-libs rev ").map(str::trim).unwrap_or_default();
+        assert_eq!(copied, pinned, "re-vendor craft-dwg from the rev Cargo.toml pins");
     }
 }

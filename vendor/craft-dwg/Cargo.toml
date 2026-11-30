@@ -1,0 +1,14 @@
+# vendored from storytold/craft-libs rev 7bb6c90076a0177d01cc4c482e7fd8dc9f31a8bf
+[package]
+name = "craft-dwg"
+description = "Bounded DWG↔DXF byte bridge with an optional child-process worker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+repository = "https://github.com/storytold/craft-libs"
+
+# acadrust is used unmodified and only on targets supported by its 0.6.6 platform APIs.
+[target.'cfg(not(all(target_os = "freebsd", target_arch = "aarch64")))'.dependencies]
+acadrust = "=0.6.6"
+log = "0.4"

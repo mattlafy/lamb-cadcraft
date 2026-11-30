@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["apps/cadcraft-android"]
+exclude = ["apps/cadcraft-android", "vendor"]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 # default-members
@@ -133,3 +133,7 @@ egui_extras = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799
 egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
 eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+
+# craft-dwg vendored without its wasm32 gate so the web build reads DWG (FORK.md patch 47).
+[patch."https://github.com/storytold/craft-libs"]
+craft-dwg = { path = "vendor/craft-dwg" }
