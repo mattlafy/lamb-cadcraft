@@ -165,6 +165,9 @@ class MainActivity : Activity() {
         webView.loadUrl(
             "https://appassets.androidplatform.net/assets/web/index.html?mobile=1&cpu"
         )
+
+        // LAMB in-app update: only on a fresh start, never on a recreate.
+        if (savedInstanceState == null) Updater.checkOnStart(this)
     }
 
 
