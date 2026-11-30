@@ -765,8 +765,15 @@ fn update_canvas_cursor(
     inside: bool,
     hover: Option<Pos2>,
 ) -> (Option<Vec2>, Option<crate::dyninput::Frame>) {
-    let raw_world = hover.filter(|_| inside).map(|p| xf.to_world(p));
     let dyn_frame = crate::cmdline::dyn_frame(app);
+    // A touch off the drawing (a finger on a value box) moves egui's pointer to the finger: the
+    // cursor stays where the crosshair left it.
+    if app.touch.passing()
+        && let Some(c) = app.canvas.cursor
+    {
+        return (Some(c), dyn_frame);
+    }
+    let raw_world = hover.filter(|_| inside).map(|p| xf.to_world(p));
     if let Some(w) = raw_world {
         let mut eff = effective_point(app, w, xf, ui.ctx());
         // A locked Dynamic Input value (`40,` or `40<` typed) holds the cursor and overrides snaps.
@@ -996,6 +1003,11 @@ fn handle_releases(app: &mut CadApp, ui: &egui::Ui, c: &ReleaseContext<'_>) {
                 }
                 None => app.cmd.options = None,
             }
+        }
+        // A tap on a Dynamic Input value box makes it the active box; it picks no point.
+        if let Some(i) = app.cmd.value_box_at(at) {
+            crate::cmdline::focus_value_box(app, i);
+            continue;
         }
         if c.used || !c.rect.contains(at) {
             continue;

@@ -271,6 +271,13 @@ impl TouchMouse {
                         self.ended_on_canvas = true;
                         self.quiet_until = now + QUIET_TIME;
                     }
+                    // A touch elsewhere (a Dynamic Input value box, a panel) moved egui's pointer
+                    // to the finger: hover goes back to the crosshair.
+                    if self.mode == Mode::Pass
+                        && let Some(c) = self.crosshair
+                    {
+                        self.out.push_back(Event::PointerMoved(c));
+                    }
                     self.mode = Mode::Idle;
                     self.seq = None;
                 }
@@ -659,6 +666,24 @@ mod tests {
         let mut ev = vec![Rig::touch(3, TouchPhase::Start, canvas)];
         m.filter(&mut ev, 1.2, Some(CANVAS), &on);
         assert!(!m.passing(), "a canvas touch is the canvas's own");
+    }
+
+    #[test]
+    fn a_passing_sequence_ends_with_hover_back_on_the_crosshair() {
+        let mut r = Rig::shown();
+        let off = Pos2::new(50.0, 650.0);
+        let mut ev = vec![button(off, true), Rig::touch(5, TouchPhase::Start, off)];
+        r.m.filter(&mut ev, r.t, Some(CANVAS), &on_canvas);
+        assert!(r.m.passing());
+        assert!(!ev.contains(&Event::PointerMoved(CENTRE)), "nothing moves while the finger is down");
+        r.t += 0.1;
+        let mut ev = vec![button(off, false), Event::PointerGone, Rig::touch(5, TouchPhase::End, off)];
+        r.m.filter(&mut ev, r.t, Some(CANVAS), &on_canvas);
+        assert!(!r.m.passing());
+        let moves: Vec<_> = ev.iter().filter(|e| matches!(e, Event::PointerMoved(_))).collect();
+        assert_eq!(moves, vec![&Event::PointerMoved(CENTRE)], "{ev:?}");
+        assert!(ev.contains(&button(off, false)), "the release reaches what was touched");
+        assert!(matches!(ev.last(), Some(Event::PointerMoved(p)) if *p == CENTRE), "{ev:?}");
     }
 
     #[test]

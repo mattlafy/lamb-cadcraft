@@ -7,14 +7,21 @@ use super::{CadApp, Pos2, Rect, Shape, Stroke, Tokens, Vec2, pos2, vec2};
 /// (a distance prompt's field is on show, [`crate::grip_dyn`]) only the prompt and its options.
 pub(super) fn dynamic_input(app: &mut CadApp, p: &egui::Painter, hover: Pos2, fields: bool) {
     app.cmd.option_rows.clear();
+    app.cmd.value_boxes.clear();
     // While the options menu is open the tooltip stays where it opened, so the menu can be reached.
+    // While a touch off the drawing is down (a finger on a value box, which moves egui's pointer
+    // to it), it stays where it was last drawn, so the release lands on the box it was aimed at.
     let at = match app.cmd.options {
         Some(_) => *app.cmd.options_anchor.get_or_insert(hover),
         None => {
             app.cmd.options_anchor = None;
-            hover
+            match app.cmd.touch_anchor {
+                Some(held) if app.touch.passing() => held,
+                _ => hover,
+            }
         }
     };
+    app.cmd.touch_anchor = Some(at);
     let Some(prompt) = app.session.current_prompt() else { return };
     // DYNPROMPT = 0: no prompt beside the cursor (the value boxes stay).
     let show_prompt = app.session.settings.dynprompt;
@@ -25,7 +32,8 @@ pub(super) fn dynamic_input(app: &mut CadApp, p: &egui::Painter, hover: Pos2, fi
         && let Some(c) = app.canvas.cursor
     {
         let message = if show_prompt { crate::i18n::t(&prompt.message) } else { "" };
-        let r = dynamic_input_boxes(p, at, message, &f, &e, c, app.cmd.second_locked(), options, length_units(&app.session));
+        let (r, boxes) = dynamic_input_boxes(p, at, message, &f, &e, c, app.cmd.second_locked(), options, length_units(&app.session));
+        app.cmd.value_boxes = boxes;
         options_menu(app, p, r, hover);
         return;
     }
@@ -141,7 +149,7 @@ fn keep_inside(r: Rect, clip: Rect) -> Rect {
 /// The Dynamic Input value boxes: X and Y, or distance and angle. Typed values show in full
 /// text colour, a locked value (a separator typed after it) gets a lock, the active box gets the
 /// accent outline, and open boxes show the cursor's live value, dimmed. Values measured from the
-/// last point are marked with `@`.
+/// last point are marked with `@`. Returns the tooltip and the two boxes (for taps on them).
 #[allow(clippy::too_many_arguments)]
 fn dynamic_input_boxes(
     p: &egui::Painter,
@@ -153,7 +161,7 @@ fn dynamic_input_boxes(
     second_locked: bool,
     options: bool,
     (lu, lp): (i64, i64),
-) -> Rect {
+) -> (Rect, Vec<Rect>) {
     use crate::dyninput::Format;
     let t = Tokens::get();
     let font = crate::theme::small();
@@ -212,6 +220,7 @@ fn dynamic_input_boxes(
         options_hint(p, r);
     }
     let cy = r.center().y;
+    let mut boxes = Vec::with_capacity(2);
     let mut x = r.left() + pad;
     let (msg_w, msg_h) = (msg.size().x, msg.size().y);
     p.galley(pos2(x, cy - msg_h / 2.0), msg, t.text_dim);
@@ -225,6 +234,7 @@ fn dynamic_input_boxes(
         p.galley(pos2(x, cy - label.size().y / 2.0), label, t.text_faint);
         x += lw + 3.0;
         let b = Rect::from_min_size(pos2(x, cy - box_h / 2.0), vec2(bw, box_h));
+        boxes.push(b);
         p.rect_filled(b, 2.0, t.chrome_dark);
         let stroke = if active { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
         p.rect_stroke(b, 2.0, stroke, egui::StrokeKind::Inside);
@@ -239,7 +249,7 @@ fn dynamic_input_boxes(
         }
         x += bw;
     }
-    r
+    (r, boxes)
 }
 
 #[cfg(test)]

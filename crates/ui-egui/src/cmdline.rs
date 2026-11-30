@@ -35,6 +35,12 @@ pub struct CmdLine {
     pub option_rows: Vec<(Rect, String)>,
     /// Where the Dynamic Input tooltip stays while the options menu is open.
     pub options_anchor: Option<Pos2>,
+    /// Where the Dynamic Input value boxes were drawn last frame (screen; 0 = X or distance,
+    /// 1 = Y or angle), for taps on them.
+    pub value_boxes: Vec<Rect>,
+    /// Where the Dynamic Input tooltip stays while a touch off the drawing (on a value box) is
+    /// down, so the boxes don't jump to the finger before its release is hit-tested.
+    pub touch_anchor: Option<Pos2>,
     /// The IME's composition (pre-edit) text: shown after the buffer while composing, never saved.
     pub preedit: String,
     /// The command line's editing rectangle and caret (screen) from the last frame, for the IME's
@@ -219,6 +225,23 @@ impl CmdLine {
     pub fn option_at(&self, at: Pos2) -> Option<String> {
         self.options.as_ref()?;
         self.option_rows.iter().find(|(r, _)| r.contains(at)).map(|(_, k)| k.clone())
+    }
+
+    /// The Dynamic Input value box under `at` (screen): 0 = X or distance, 1 = Y or angle.
+    pub fn value_box_at(&self, at: Pos2) -> Option<usize> {
+        self.value_boxes.iter().position(|r| r.contains(at))
+    }
+}
+
+/// A tap on Dynamic Input value box `i` makes it the active box; it never answers the prompt
+/// ([`crate::dyninput::focus_box`]). Tapping the second box after Tab locked it unlocks it.
+pub fn focus_value_box(app: &mut CadApp, i: usize) {
+    let Some(f) = dyn_frame(app) else { return };
+    if let Some(text) = crate::dyninput::focus_box(&app.cmd.buffer, &f, i) {
+        app.cmd.buffer = text;
+        app.cmd.locked_second = None;
+    } else if i == 1 && app.cmd.second_locked() {
+        app.cmd.locked_second = None;
     }
 }
 

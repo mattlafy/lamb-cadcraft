@@ -136,6 +136,19 @@ pub fn tab_separator(text: &str, frame: &Frame) -> Option<char> {
     parse(text, frame).filter(|e| !e.split).map(|e| e.format.separator())
 }
 
+/// The command-line text after a tap on value box `i` (0 = X or distance, 1 = Y or angle), or
+/// `None` when nothing changes (the box is already active, or the text is not a pointer entry).
+/// Box 1 while box 0 is active is Tab: the separator is typed (an empty first box then takes the
+/// cursor's value at Enter). Box 0 while box 1 is active goes back to the first value alone.
+pub fn focus_box(text: &str, frame: &Frame, i: usize) -> Option<String> {
+    let e = parse(text, frame)?;
+    match (i, e.split) {
+        (1, false) => Some(format!("{}{}", e.first, e.format.separator())),
+        (0, true) => Some(e.first.to_owned()),
+        _ => None,
+    }
+}
+
 /// Whether Tab locks the second value too: both values are typed.
 pub fn can_lock_second(text: &str, frame: &Frame) -> bool {
     parse(text, frame).is_some_and(|e| e.split && e.first_locked().is_some() && e.second_value().is_some())
@@ -435,6 +448,22 @@ mod tests {
         app.cmdline("circle");
         run_frame(&mut app, &ctx, key(egui::Key::ArrowDown));
         assert!(app.cmd.options.is_none());
+    }
+
+    #[test]
+    fn tapping_a_value_box_makes_it_the_active_one() {
+        let f = Frame::default();
+        assert_eq!(focus_box("", &f, 1).as_deref(), Some(","));
+        assert_eq!(focus_box("40", &f, 1).as_deref(), Some("40,"));
+        assert_eq!(focus_box("40,30", &f, 0).as_deref(), Some("40"));
+        // The active box: nothing changes.
+        assert_eq!(focus_box("40", &f, 0), None);
+        assert_eq!(focus_box("40,30", &f, 1), None);
+        let polar = second_point(Vec2::new(1.0, 1.0));
+        assert_eq!(focus_box("40<", &polar, 0).as_deref(), Some("40"));
+        assert_eq!(focus_box("40", &polar, 1).as_deref(), Some("40<"));
+        // Not a pointer entry.
+        assert_eq!(focus_box("rec", &f, 1), None);
     }
 
     #[test]

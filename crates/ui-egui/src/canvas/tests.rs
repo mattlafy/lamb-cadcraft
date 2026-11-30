@@ -524,3 +524,67 @@ fn the_cycling_badge_follows_the_frozen_layers_under_a_resting_pointer() {
     app.session.execute("vplayer", &serde_json::json!({ "handles": [b], "thaw": ["Hidden"] })).unwrap();
     assert!(badge(&mut app, &ctx), "thawed in the viewport: two lines are under the cursor again");
 }
+
+// LAMB (fork): T730
+/// One frame of the app at `time` (seconds), its raw input passed through the touch hook first,
+/// as the shell does.
+fn touch_frame(app: &mut CadApp, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) {
+    let mut raw =
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
+    app.touch_hook(ctx, &mut raw);
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// A finger's tap at `at` from `t`, with the pointer events the web backend makes for it; frames
+/// then run past the double-tap window. Returns the time after.
+fn finger_tap(app: &mut CadApp, ctx: &egui::Context, mut t: f64, at: Pos2) -> f64 {
+    let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(1), phase, pos: at, force: None };
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    touch_frame(app, ctx, t, vec![button(true), touch(egui::TouchPhase::Start)]);
+    t += 0.08;
+    touch_frame(app, ctx, t, vec![button(false), egui::Event::PointerGone, touch(egui::TouchPhase::End)]);
+    for _ in 0..40 {
+        t += 1.0 / 60.0;
+        touch_frame(app, ctx, t, Vec::new());
+    }
+    t
+}
+
+/// RECTANG on a touch screen: a tap on the second value box makes it the active box and picks
+/// nothing; a tap elsewhere still clicks at the crosshair.
+#[test]
+fn a_tap_on_a_value_box_activates_it_and_picks_no_point() {
+    let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+    let ctx = egui::Context::default();
+    touch_frame(&mut app, &ctx, 1.0, Vec::new());
+    // The first touch shows the crosshair at the canvas centre.
+    let canvas = app.canvas.rect.expect("canvas laid out");
+    let mut t = finger_tap(&mut app, &ctx, 2.0, canvas.center() + vec2(-200.0, -100.0));
+    let cross = app.touch.crosshair().expect("crosshair shown");
+    app.session.cmdline("rectang").unwrap();
+    let corner = app.canvas.xf.unwrap().to_world(cross + vec2(-120.0, 80.0));
+    app.session.input(Input::Point(corner)).unwrap();
+    let prompt = app.session.current_prompt().unwrap().message;
+    for _ in 0..3 {
+        t += 1.0 / 60.0;
+        touch_frame(&mut app, &ctx, t, Vec::new());
+    }
+    let boxes = app.cmd.value_boxes.clone();
+    assert_eq!(boxes.len(), 2, "the value boxes are drawn");
+    let t = finger_tap(&mut app, &ctx, t + 0.5, boxes[1].center());
+    assert!(app.session.doc().unwrap().model.iter().next().is_none(), "no rectangle");
+    assert_eq!(app.session.current_prompt().map(|p| p.message), Some(prompt));
+    // What Tab types for the format on show (RECTANG's other corner is measured from the first
+    // corner, so distance and angle).
+    let f = crate::cmdline::dyn_frame(&app).unwrap();
+    let sep = f.default_format().separator();
+    assert_eq!(app.cmd.buffer, sep.to_string());
+    assert_eq!(app.touch.crosshair(), Some(cross), "the crosshair stays put");
+    // A tap on the bare canvas still picks the point at the crosshair.
+    finger_tap(&mut app, &ctx, t + 0.5, canvas.center() + vec2(-200.0, 150.0));
+    assert!(app.session.doc().unwrap().model.iter().next().is_some(), "the rectangle is made");
+}
