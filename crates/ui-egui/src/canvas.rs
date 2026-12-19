@@ -215,7 +215,7 @@ pub struct CanvasState {
     pub param: crate::parametric::Cache,
     /// The primary-button press being held, when it was acted on (see [`press`]).
     press: Option<press::Press>,
-    /// LAMB (fork, T733): the drawing and space `press` went down in ([`keep_press_on`]).
+    /// The drawing and space `press` went down in ([`keep_press_on`]).
     press_on: Option<(u64, cadcraft_doc::Space)>,
     /// The right-click that opened the shortcut menu held Shift or Ctrl: it is the object snap
     /// menu ([`crate::context_menu`]).
@@ -1163,45 +1163,6 @@ fn pick_up_grip(app: &mut CadApp, xf: &Xf, press: &mut press::Press) -> bool {
     press.holds_grip()
 }
 
-// LAMB (fork): T733
-/// The drawing and space now on screen (`None`: the Start page): a press that went down on another
-/// is no click or drag here, wherever it is let go, and the selection window it opened there goes.
-pub(crate) fn keep_press_on(app: &mut CadApp, shown: Option<(u64, cadcraft_doc::Space)>) {
-    if app.canvas.press_on != shown {
-        if app.canvas.press.take().is_some_and(|p| p.opened_window) {
-            app.session.pending_window = None;
-        }
-        app.canvas.press_on = shown;
-    }
-}
-
-/// What a touch at `p` lands on ([`crate::touch`]). The drawing gets only the touches a mouse
-/// click there would give it: not those on another layer (a menu, a floating panel), on an overlay
-/// widget above it (the ViewCube, the UCS icon, a dimensional constraint) or on a menu it paints
-/// itself ([`over_canvas_menu`]).
-pub(crate) fn touch_target(app: &CadApp, ctx: &egui::Context, p: Pos2) -> crate::touch::Target {
-    use crate::touch::Target;
-    let on_canvas = app.canvas.rect.is_some_and(|r| r.contains(p)) && !over_canvas_menu(app, p);
-    let layer = ctx.layer_id_at(p);
-    if !on_canvas || layer.is_some_and(|l| l.order != egui::Order::Background) {
-        return Target::Foreground;
-    }
-    // The last widget of a layer is its topmost.
-    let top = layer.and_then(|layer| {
-        ctx.viewport(|v| {
-            let widgets = v.prev_pass.widgets.get_layer(layer);
-            widgets.filter(|w| w.enabled && w.sense.interactive() && w.interact_rect.contains(p)).last().map(|w| w.id)
-        })
-    });
-    if top.is_some() && top != app.canvas.widget {
-        Target::Foreground
-    } else if egui::Popup::is_any_open(ctx) || canvas_menu_open(app) {
-        Target::Dismiss
-    } else {
-        Target::Canvas
-    }
-}
-
 /// Whether a quick right-click cancels the running command instead of acting as Enter: it asks for
 /// the insertion point of an INSERT the Blocks palette started. AutoCAD's Enter asks the point again,
 /// and Escape (or this) is how a placement ends, so the palette's own placements get a way out
@@ -1240,6 +1201,44 @@ pub(crate) fn focus_opened(app: &mut CadApp, ctx: &egui::Context) {
     let layer = |id| ctx.read_response(id).map(|widget| widget.layer_id);
     if !ctx.text_edit_focused() && focused.is_none_or(|id| layer(id) == layer(drawing)) {
         ctx.memory_mut(|memory| memory.request_focus(drawing));
+    }
+}
+
+/// The drawing and space now on screen (`None`: the Start page): a press that went down on another
+/// is no click or drag here, wherever it is let go, and the selection window it opened there goes.
+pub(crate) fn keep_press_on(app: &mut CadApp, shown: Option<(u64, cadcraft_doc::Space)>) {
+    if app.canvas.press_on != shown {
+        if app.canvas.press.take().is_some_and(|p| p.opened_window) {
+            app.session.pending_window = None;
+        }
+        app.canvas.press_on = shown;
+    }
+}
+
+/// What a touch at `p` lands on ([`crate::touch`]). The drawing gets only the touches a mouse
+/// click there would give it: not those on another layer (a menu, a floating panel), on an overlay
+/// widget above it (the ViewCube, the UCS icon, a dimensional constraint) or on a menu it paints
+/// itself ([`over_canvas_menu`]).
+pub(crate) fn touch_target(app: &CadApp, ctx: &egui::Context, p: Pos2) -> crate::touch::Target {
+    use crate::touch::Target;
+    let on_canvas = app.canvas.rect.is_some_and(|r| r.contains(p)) && !over_canvas_menu(app, p);
+    let layer = ctx.layer_id_at(p);
+    if !on_canvas || layer.is_some_and(|l| l.order != egui::Order::Background) {
+        return Target::Foreground;
+    }
+    // The last widget of a layer is its topmost.
+    let top = layer.and_then(|layer| {
+        ctx.viewport(|v| {
+            let widgets = v.prev_pass.widgets.get_layer(layer);
+            widgets.filter(|w| w.enabled && w.sense.interactive() && w.interact_rect.contains(p)).last().map(|w| w.id)
+        })
+    });
+    if top.is_some() && top != app.canvas.widget {
+        Target::Foreground
+    } else if egui::Popup::is_any_open(ctx) || canvas_menu_open(app) {
+        Target::Dismiss
+    } else {
+        Target::Canvas
     }
 }
 

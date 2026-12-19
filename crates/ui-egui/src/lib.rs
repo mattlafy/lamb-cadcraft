@@ -1265,7 +1265,7 @@ impl CadApp {
             touch.classify(&raw.events, is_pen);
         }
         let drawing = self.session.state().ok().map(|st| (st.uid, st.space.clone()));
-        canvas::keep_press_on(self, drawing.clone().filter(|_| canvas.is_some())); // LAMB (fork): T733
+        canvas::keep_press_on(self, drawing.clone().filter(|_| canvas.is_some()));
         touch.set_drawing(drawing);
         // The canvas may have shrunk under the crosshair (an on-screen keyboard opened).
         touch.fit(canvas);

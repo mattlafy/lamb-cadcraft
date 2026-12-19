@@ -457,9 +457,8 @@ fn touches_of_a_hidden_window_wait_until_it_shows() {
     assert_eq!(clicks, 1, "one tap, one click");
 }
 
-// LAMB (fork): T733
 #[test]
-fn a_press_seen_before_the_start_page_is_no_drag_after_it() {
+fn a_press_held_when_the_start_page_opens_leaves_no_selection_window() {
     let mut t = Touches::new(true);
     let at = t.screen_of(Vec2::new(30.0, 70.0));
     t.web_tap(at);
@@ -474,5 +473,5 @@ fn a_press_seen_before_the_start_page_is_no_drag_after_it() {
     t.wait(1.0);
     t.frame(vec![Event::PointerMoved(at)]);
     t.wait(0.2);
-    assert!(t.h.state().session.pending_window.is_none(), "no selection window was started");
+    assert!(t.h.state().session.pending_window.is_none());
 }
