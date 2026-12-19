@@ -291,7 +291,7 @@ mod tests {
         use cadcraft_doc::{Common, EntityKind, HatchLoop, Space};
         let mut d = Drawing::new_metric();
         let vertices = rect(0.0, 0.0, 38.0, 89.0).into_iter().map(cadcraft_geom::PolyVertex::new).collect();
-        let h = Hatch { loops: vec![HatchLoop { vertices, outer: true, sources: Vec::new() }], ..hatch("X") };
+        let h = Hatch { loops: vec![HatchLoop { vertices, outer: true, sources: Vec::new(), boundary_flags: Default::default() }], ..hatch("X") };
         d.add(&Space::Model, Common::default(), EntityKind::Hatch(h)).expect("add");
         let l = crate::build_plot(&d, &Space::Model, &crate::Options::default());
         let lines: Vec<Vec<Vec2>> = l.prims.iter().filter(|p| p.kind == crate::Kind::Polyline).map(|p| l.points(p).to_vec()).collect();

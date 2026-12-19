@@ -1,4 +1,4 @@
-# vendored from storytold/craft-libs rev 453b0da782ccef39be9a6dac8d27c80b553ef1cc
+# vendored from storytold/craft-libs rev 8fa4db64a9bb943520259ea95331a303ba788f21
 [package]
 name = "craft-dwg"
 description = "Bounded DWG↔DXF byte bridge with an optional child-process worker"

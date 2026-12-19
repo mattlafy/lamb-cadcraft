@@ -127,7 +127,7 @@ fn odd_crossings(polys: &[Vec<Vec2>], p: Vec2) -> bool {
 }
 
 fn hatch_loop(lp: &[Vec2], outer: bool) -> HatchLoop {
-    HatchLoop { vertices: lp.iter().map(|p| PolyVertex::new(*p)).collect(), outer, sources: Vec::new() }
+    HatchLoop { vertices: lp.iter().map(|p| PolyVertex::new(*p)).collect(), outer, boundary_flags: None, sources: Vec::new() }
 }
 
 /// The fills view `view` gets from its layers' hatches, each `(layer, hatch)` in view-local

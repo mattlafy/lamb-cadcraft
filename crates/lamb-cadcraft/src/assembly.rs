@@ -190,7 +190,7 @@ fn laid_hatch(lines: &[AssemblyLine], h: &BandHatch) -> Option<Hatch> {
     let same_way = (a.to.x - a.from.x) * (b.to.x - b.from.x) + (a.to.y - a.from.y) * (b.to.y - b.from.y) >= 0.0;
     let (c, e) = if same_way { (b.to, b.from) } else { (b.from, b.to) };
     let vertices = [a.from, a.to, c, e].iter().map(|p| PolyVertex::new(Vec2::new(p.x, p.y))).collect();
-    Some(Hatch { loops: vec![HatchLoop { vertices, outer: true, sources: Vec::new() }], ..h.hatch.clone() })
+    Some(Hatch { loops: vec![HatchLoop { vertices, outer: true, boundary_flags: None, sources: Vec::new() }], ..h.hatch.clone() })
 }
 
 /// Every hatch written to a view's assembly block, in write order, with its layer: the runs' band
@@ -264,7 +264,7 @@ fn copy_hatch(hatches: &[(String, Hatch)], points: &[AssemblyLine]) -> Vec<(Stri
                 let Some(p) = at.next() else { return out };
                 vertices.push(PolyVertex { p: Vec2::new(p.x, p.y), ..*v });
             }
-            loops.push(HatchLoop { vertices, outer: l.outer, sources: Vec::new() });
+            loops.push(HatchLoop { vertices, outer: l.outer, boundary_flags: None, sources: Vec::new() });
         }
         let src = h.loops.first().map(|l| l.vertices.as_slice()).unwrap_or_default();
         let dst = loops.first().map(|l| l.vertices.as_slice()).unwrap_or_default();
@@ -328,7 +328,7 @@ fn split_placed(mut placed: Vec<AssemblyLine>, members: usize, hatches: &[(Strin
                 let Some(p) = next() else { return (placed, out) };
                 vertices.push(PolyVertex { p: Vec2::new(p.x, p.y), ..*v });
             }
-            loops.push(HatchLoop { vertices, outer: l.outer, sources: Vec::new() });
+            loops.push(HatchLoop { vertices, outer: l.outer, boundary_flags: None, sources: Vec::new() });
         }
         let (Some(o), Some(u)) = (next(), next()) else { return (placed, out) };
         let angle = norm_angle((u.y - o.y).atan2(u.x - o.x));

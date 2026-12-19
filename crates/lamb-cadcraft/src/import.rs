@@ -265,6 +265,7 @@ fn hatch_kind(h: &HatchGeometry, map: &IdMap) -> (EntityKind, bool) {
         .map(|(i, l)| HatchLoop {
             vertices: loop_vertices(&l.polyline),
             outer: i == 0,
+            boundary_flags: None,
             sources: l.entity_ids.iter().filter_map(|id| map.get(*id)).map(|id| Handle(id.0)).collect(),
         })
         .collect();

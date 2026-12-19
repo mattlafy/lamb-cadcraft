@@ -33,13 +33,17 @@ impl Touches {
         session.settings.orthomode = false;
         let mut app = CadApp::new(session, Services::default());
         app.canvas.zoom_pending = false;
-        let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_step_dt(STEP as f32).build_ui_state(
-            |ui, app: &mut CadApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut h = Harness::builder()
+            .with_context_setup(cadcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(1600.0, 1000.0))
+            .with_step_dt(STEP as f32)
+            .build_ui_state(
+                |ui, app: &mut CadApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
         h.run_steps(5);
         Self { h, now: 100.0, hooked }
     }

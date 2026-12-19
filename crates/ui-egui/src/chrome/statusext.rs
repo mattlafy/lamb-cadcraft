@@ -158,13 +158,14 @@ mod tests {
         session.open_drawing(cadcraft_engine::doc::Drawing::new_imperial(), "Extras", None);
         let app = CadApp::new(session, crate::Services::default());
         let before = app.session.settings.orthomode;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut CadApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut h =
+            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+                |ui, app: &mut CadApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
         h.run_steps(3);
         assert!(h.query_by_label("Ortho extra").is_none(), "only inside the menu");
         h.get_by_label("Object Snap menu").click();

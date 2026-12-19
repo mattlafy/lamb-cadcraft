@@ -311,14 +311,11 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         ui.label(crate::i18n::t("Model"));
         let before = app.chat.model.clone();
         let shown = if app.chat.model.is_empty() { crate::i18n::t("(none)").to_string() } else { app.chat.model.clone() };
-        craft_ui::ComboBox::from_id_salt("cadcraft-chat-model").selected_text(shown).width((ui.available_width() - 44.0).max(60.0)).show_ui(
-            ui,
-            |ui| {
-                for m in app.chat.models.clone() {
-                    ui.selectable_value(&mut app.chat.model, m.clone(), m);
-                }
-            },
-        );
+        egui::ComboBox::from_id_salt("cadcraft-chat-model").selected_text(shown).width((ui.available_width() - 44.0).max(60.0)).show_ui(ui, |ui| {
+            for m in app.chat.models.clone() {
+                ui.selectable_value(&mut app.chat.model, m.clone(), m);
+            }
+        });
         if app.chat.model != before {
             persist(&ctx, MODEL_KEY, &app.chat.model);
         }
@@ -555,15 +552,15 @@ mod tests {
     #[test]
     fn window_assistant_palette_opens_the_panel_on_demand() {
         use crate::docking::Panel;
-        assert!(!crate::docking::default_workspace().layout.contains(&Panel::Assistant), "opened on request");
+        assert!(!crate::docking::default_workspace().layout().contains(&Panel::Assistant), "opened on request");
         let mut app = app();
         app.run("ui.panel.assistant", json!({})).unwrap();
-        assert!(app.ui.docking.layout.contains(&Panel::Assistant));
+        assert!(app.ui.docking.layout().contains(&Panel::Assistant));
         app.ui.docking.validate().unwrap();
         app.run("ui.dock", json!({"operation": "close", "panel": "assistant"})).unwrap();
-        assert!(!app.ui.docking.layout.contains(&Panel::Assistant));
+        assert!(!app.ui.docking.layout().contains(&Panel::Assistant));
         app.run("ui.dock", json!({"operation": "open", "panel": "assistant"})).unwrap();
-        assert!(app.ui.docking.layout.contains(&Panel::Assistant));
+        assert!(app.ui.docking.layout().contains(&Panel::Assistant));
     }
 
     #[test]
