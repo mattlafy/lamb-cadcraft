@@ -619,11 +619,10 @@ impl Session {
         let st = self.state_mut()?;
         let v = st.view();
         let scale = px / v.height;
-        let q = Vec2::new(dx / scale, -dy / scale);
-        // In a twisted view, screen axes are the world axes turned by the twist.
-        let q = if v.twist == 0.0 { q } else { q.rotate(-v.twist) };
-        st.set_view_quiet(View { center: v.center - q, height: v.height, twist: v.twist });
-        self.touch();
+        // A twisted view (DVIEW TWist) turns the screen drag into the drawing's axes.
+        // Only the view moves, as with a middle-button drag: no new revision, so the canvas keeps
+        // its display list and does not rebuild the drawing's geometry on every frame.
+        st.set_view_quiet(View { center: v.center - Vec2::new(dx / scale, -dy / scale).rotate(-v.twist), ..v });
         Ok(())
     }
     /// The zoom of a mouse wheel scroll by `delta` points (up zooms in): ZOOMFACTOR scales it
@@ -694,8 +693,11 @@ impl Interactive for PanPointsM {
                 run_pan(s, &json!({ "from": [a.x, a.y], "to": [b.x, b.y] }))?;
                 Ok(Step::Done)
             }
-            // Enter at the second point: the first point is the displacement.
-            (Some(d), Input::Enter) => {
+            // Enter at the second point: the first point is the displacement, as typed in the
+            // current UCS. The point arrives in world coordinates, so take the UCS origin off
+            // (0,0 in a moved UCS does not pan).
+            (Some(p), Input::Enter) => {
+                let d = p - s.input_ucs().origin.xy();
                 run_pan(s, &json!({ "delta": [d.x, d.y] }))?;
                 Ok(Step::Done)
             }

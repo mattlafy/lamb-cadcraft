@@ -1,7 +1,7 @@
-//! Every press on the canvas is one input. A press that moves no more than a few pixels and is let
-//! go quickly (or is held still, however long) is a click where it went down; a longer or slower
-//! one is a drag: a selection window or grip edit where a drag means that, else a click where it
-//! comes up.
+//! Every press on the canvas is one input, taken where and when the button goes down
+//! (`canvas/press.rs`), with the snap showing there. What the pointer does while the button is held
+//! only decides whether the press is also a drag: a selection window closed where the button comes
+//! up, or (LAMB fork) a grip moved there.
 
 use cadcraft_engine::Session;
 use cadcraft_engine::doc::{Common, Drawing, EntityKind, Line, Space};
@@ -58,6 +58,17 @@ fn click(h: &mut Harness<'_, CadApp>, at: Pos2, path: &[V]) {
     h.run_steps(1);
 }
 
+/// Press at `from`, move to `to` and hold there long enough to be a drag, then release.
+fn drag(h: &mut Harness<'_, CadApp>, from: Pos2, to: Pos2) {
+    button(h, from, true);
+    h.event(Event::PointerMoved(from + (to - from) * 0.5));
+    h.run_steps(1);
+    h.event(Event::PointerMoved(to));
+    h.run_steps(20);
+    button(h, to, false);
+    h.run_steps(1);
+}
+
 fn corner(h: &Harness<'_, CadApp>) -> Option<Vec2> {
     h.state().session.pending_window.as_ref().map(|w| w.corner)
 }
@@ -85,7 +96,7 @@ fn a_press_held_still_for_a_while_is_still_a_click() {
 }
 
 #[test]
-fn the_second_click_closes_the_window_where_the_button_comes_up_however_it_moved() {
+fn the_second_click_closes_the_window_where_it_went_down_however_it_moved() {
     let mut h = harness();
     let p = screen(&h, Vec2::new(55.0, 35.0));
     click(&mut h, p, &[]);
@@ -101,7 +112,7 @@ fn a_real_drag_still_selects_with_a_window_from_press_to_release() {
     let mut h = harness();
     let p = screen(&h, Vec2::new(55.0, 35.0));
     let q = screen(&h, Vec2::new(66.0, 46.0));
-    click(&mut h, p, &[(q - p) * 0.25, (q - p) * 0.75, q - p]);
+    drag(&mut h, p, q);
     assert!(corner(&h).is_none(), "a drag opens and closes its window");
     assert_eq!(h.state().session.selection().len(), 1);
 }
@@ -162,7 +173,8 @@ fn a_grip_dragged_is_picked_up_where_it_went_down_and_put_down_where_it_comes_up
     assert_eq!(h.state().session.selection().len(), 1);
     let end = screen(&h, Vec2::new(62.0, 42.0));
     let to = screen(&h, Vec2::new(70.0, 30.0));
-    click(&mut h, end, &[(to - end) * 0.5, to - end]);
+    drag(&mut h, end, to);
+    assert!(h.state().session.running.is_none(), "the grip is put down");
     let got = line_ends(&h);
     assert!(got[0].1.near(world(&h, to), 1e-6), "{got:?}");
 }
@@ -172,16 +184,16 @@ fn a_slow_little_drag_draws_a_little_window() {
     let mut h = harness();
     let p = screen(&h, Vec2::new(55.0, 35.0));
     button(&mut h, p, true);
-    h.event(Event::PointerMoved(p + vec2(8.0, 6.0)));
+    h.event(Event::PointerMoved(p + vec2(12.0, 9.0)));
     h.run_steps(40);
-    button(&mut h, p + vec2(8.0, 6.0), false);
+    button(&mut h, p + vec2(12.0, 9.0), false);
     h.run_steps(1);
     assert!(corner(&h).is_none(), "the slow drag opens and closes its own window");
     assert!(h.state().session.selection().is_empty());
 }
 
 #[test]
-fn a_shift_press_on_a_grip_dragged_away_is_a_shift_click_where_it_comes_up() {
+fn a_shift_press_on_a_grip_dragged_away_does_nothing() {
     let mut h = harness();
     let mid = screen(&h, Vec2::new(61.0, 41.0));
     click(&mut h, mid, &[]);
@@ -192,26 +204,28 @@ fn a_shift_press_on_a_grip_dragged_away_is_a_shift_click_where_it_comes_up() {
     h.event(Event::PointerMoved(end));
     h.event(Event::ModifiersChanged(Modifiers::SHIFT));
     h.event(shift(end, true));
+    h.run_steps(1);
     h.event(Event::PointerMoved(to));
+    h.run_steps(20);
     h.event(shift(to, false));
     h.run_steps(2);
     assert!(h.state().session.running.is_none(), "no grip edit");
     assert!(line_ends(&h)[0].1.near(Vec2::new(62.0, 42.0), 1e-9), "the line is untouched");
-    let c = corner(&h).expect("a Shift-click on empty space opens a window there");
-    assert!(c.near(world(&h, to), 1e-6), "{c:?}");
+    assert!(corner(&h).is_none());
+    assert_eq!(h.state().session.selection().len(), 1);
 }
 
 #[test]
-fn a_fast_click_that_moves_under_64_px_is_a_click_where_it_comes_up() {
+fn a_fast_click_that_moves_is_a_click_where_it_went_down() {
     let mut h = harness();
     let p = screen(&h, Vec2::new(55.0, 35.0));
     click(&mut h, p, &[vec2(25.0, 10.0)]);
     let c = corner(&h).expect("the fast click opens a window");
-    assert!(c.near(world(&h, p + vec2(25.0, 10.0)), 1e-6), "{c:?}");
+    assert!(c.near(world(&h, p), 1e-6), "{c:?}");
 }
 
 #[test]
-fn a_fast_point_click_that_moves_under_64_px_places_the_point_where_it_comes_up() {
+fn a_fast_point_click_that_moves_places_the_point_where_it_went_down() {
     let mut h = harness();
     h.state_mut().start("line");
     h.run_steps(2);
@@ -221,11 +235,11 @@ fn a_fast_point_click_that_moves_under_64_px_places_the_point_where_it_comes_up(
     click(&mut h, b, &[vec2(-20.0, 15.0)]);
     let got = line_ends(&h);
     assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got[1].1.near(world(&h, b + vec2(-20.0, 15.0)), 1e-6), "{got:?}");
+    assert!(got[1].1.near(world(&h, b), 1e-6), "{got:?}");
 }
 
 #[test]
-fn a_25_px_drag_held_past_the_fast_click_time_is_a_window() {
+fn a_25_px_drag_held_past_the_drag_delay_is_a_window() {
     let mut h = harness();
     let p = screen(&h, Vec2::new(55.0, 35.0));
     button(&mut h, p, true);
@@ -233,14 +247,6 @@ fn a_25_px_drag_held_past_the_fast_click_time_is_a_window() {
     h.run_steps(30);
     button(&mut h, p + vec2(25.0, 10.0), false);
     h.run_steps(1);
-    assert!(corner(&h).is_none(), "the drag opens and closes its own window");
-}
-
-#[test]
-fn a_fast_drag_over_64_px_is_a_window() {
-    let mut h = harness();
-    let p = screen(&h, Vec2::new(55.0, 35.0));
-    click(&mut h, p, &[vec2(70.0, 10.0)]);
     assert!(corner(&h).is_none(), "the drag opens and closes its own window");
 }
 

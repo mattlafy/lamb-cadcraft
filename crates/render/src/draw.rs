@@ -22,6 +22,11 @@ pub(crate) fn entity(b: &mut Builder, ctx: &Ctx, e: &Entity) {
     if ctx.d.is_hidden_object(e.handle) || b.opts.cancelled() {
         return;
     }
+    // Once the build holds all the points it may, nothing more is drawn (or computed).
+    if b.points_spent() {
+        b.list.truncated = true;
+        return;
+    }
     // The entity's named plot style and transparency (set by `entity_parts`), for everything it
     // draws (block contents set their own).
     let (saved, saved_transparency) = (b.named, b.transparency);
@@ -47,10 +52,10 @@ pub(crate) fn entity(b: &mut Builder, ctx: &Ctx, e: &Entity) {
     }
 }
 
-/// Sets the transparency the entity draws with and returns its own, without a locked layer's fade,
-/// which is what its block contents inherit. The fade shows on screen even when transparency
-/// display is off.
-fn set_transparency(b: &mut Builder, ctx: &Ctx, e: &Entity, layer_transparency: u8, fade: u8) -> u8 {
+/// Set the transparency `e` draws with: its own (with transparency display on), at least its
+/// locked layer's `fade` on screen, which shows even when transparency display is off. Returns
+/// its own, without the fade: what a block's ByBlock children inherit.
+fn shown_transparency(b: &mut Builder, ctx: &Ctx, e: &Entity, layer_transparency: u8, fade: u8) -> u8 {
     let fade = if b.opts.on_screen { fade } else { 0 };
     let own = if b.opts.transparency { transparency(e.common.transparency, layer_transparency, ctx.block_transparency) } else { 0 };
     b.transparency = own.max(fade);
@@ -80,7 +85,7 @@ fn entity_parts(b: &mut Builder, ctx: &Ctx, e: &Entity) {
     if !visible {
         return;
     }
-    let own = set_transparency(b, ctx, e, layer_transparency, fade);
+    let own = shown_transparency(b, ctx, e, layer_transparency, fade);
     // A plot style's linetype replaces the object's.
     let lt = match b.styles.and_then(|s| s.linetype(rgb, b.named)) {
         Some(over) => over,

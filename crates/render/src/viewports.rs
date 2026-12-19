@@ -6,7 +6,8 @@ use super::draw::entity;
 use super::pipeline::PARALLEL_CHUNK;
 use super::pipeline::{Options, style_table, top_ctx, with_point_view};
 use super::{
-    Bounds2, Builder, Ctx, Drawing, Entity, EntityKind, Handle, MAX_BLOCK_EXPANSION, Mat3, Pen, Space, Vec2, clip, cull, paper, pen, plotstyle,
+    Bounds2, Builder, Ctx, Drawing, Entity, EntityKind, Handle, MAX_BLOCK_EXPANSION, MAX_DISPLAY_POINTS, Mat3, Pen, Space, Vec2, clip, cull, paper,
+    pen, plotstyle,
 };
 
 /// Upper bound on viewports drawn per layout (hostile files).
@@ -69,6 +70,7 @@ pub fn viewport_content(d: &Drawing, space: &Space, handle: Handle, area: Bounds
     }
     let opts = &with_point_view(d, space, opts);
     let styler = style_table(d, space, opts, false).map(|t| plotstyle::Styler::new(d, t));
+    let points = std::sync::atomic::AtomicUsize::new(0);
     let mut b = Builder {
         list: DisplayList::default(),
         opts,
@@ -78,6 +80,8 @@ pub fn viewport_content(d: &Drawing, space: &Space, handle: Handle, area: Bounds
         shared_budget: None,
         transparency: 0,
         cull: None,
+        points: &points,
+        max_points: MAX_DISPLAY_POINTS,
     };
     contents(&mut b, d, vp, area, &Clip::Rect(area), paper::unit_mm_of(d, handle));
     b.list
@@ -130,6 +134,8 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
         shared_budget: Some(&budget),
         transparency: 0,
         cull: b.cull,
+        points: b.points,
+        max_points: b.max_points,
     };
     #[cfg(not(target_arch = "wasm32"))]
     let parallel = !b.plotting && b.styles.is_none() && d.model.len() >= 2 * PARALLEL_CHUNK;
@@ -141,7 +147,7 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
             // As `build_parallel`: chunks built side by side, joined in drawing order.
             use rayon::prelude::*;
             let ents: Vec<&std::sync::Arc<Entity>> = d.model.iter().collect();
-            let (opts, window) = (b.opts, b.cull);
+            let (opts, window, points, max_points) = (b.opts, b.cull, b.points, b.max_points);
             let parts: Vec<DisplayList> = ents
                 .par_chunks(PARALLEL_CHUNK)
                 .map(|chunk| {
@@ -154,6 +160,8 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
                         shared_budget: Some(&budget),
                         transparency: 0,
                         cull: window,
+                        points,
+                        max_points,
                     };
                     let c = ctx();
                     for me in chunk.iter().filter(|me| seen(me)) {

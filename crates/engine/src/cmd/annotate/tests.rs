@@ -578,8 +578,11 @@ fn linetype_rename_updates_references() {
 
 #[test]
 fn auto_rotation_measures_in_the_frame() {
-    use super::common::auto_rotation;
     use std::f64::consts::FRAC_PI_2;
+    let auto_rotation = |p1, p2, at, frame| match super::common::linear_kind(p1, p2, at, None, false, frame) {
+        DimKind::Linear { rotation } => rotation,
+        other => panic!("{other:?}"),
+    };
     let f = 30f64.to_radians();
     let (d, n) = (Vec2::from_angle(f), Vec2::from_angle(f + FRAC_PI_2));
     let (p1, p2) = (d * 2.0, d * 12.0 + n * 3.0);

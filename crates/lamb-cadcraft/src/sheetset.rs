@@ -1377,7 +1377,7 @@ pub(crate) mod tests {
         }
         let layout = s.doc()?.layout("A101").ok_or("no A101")?;
         assert_eq!(layout.page.paper, "ARCH D (24.00 x 36.00 Inches)");
-        assert!(layout.page.landscape && layout.page.paper_mm);
+        assert!(layout.page.landscape && layout.page.paper_mm == Some(true));
         assert_eq!(layout.page.margins_mm, [10.0; 4]);
         let scale = layout.entities.iter().find_map(|e| match &e.kind {
             EntityKind::Viewport(vp) if vp.id > 1 => Some(crate::sheets::viewport_scale(vp)),

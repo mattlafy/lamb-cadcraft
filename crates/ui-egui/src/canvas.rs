@@ -20,14 +20,15 @@ mod grid;
 mod grips;
 mod list;
 mod pick;
+mod press;
 mod viewport;
 mod widgets;
 
 use cursor::{draw_crosshair, draw_snap_marker, draw_tracking, effective_point, override_cursor};
 pub(crate) use cycle::close_menus;
 use cycle::{CycleList, canvas_menu_open, cycle_badge, cycle_click, cycle_list, over_canvas_menu, shift_space_cycle};
+use draw::clip_infinite;
 pub(crate) use draw::{Look, draw_highlight, draw_list};
-use draw::{Press, PressPick, Release, clip_infinite, track_press};
 use draw::{dashed_loop, dashed_rect, draw_drag_gpu, draw_highlight_gpu, draw_list_gpu, list_mesh_key, selection_area_fill};
 use draw::{draw_pick_preview, pick_lists}; // LAMB (fork): T561
 use dyn_boxes::dynamic_input;
@@ -178,7 +179,7 @@ pub struct CanvasState {
     /// A GRIP edit was running last frame (its grips go cold when it ends).
     grip_editing: bool,
     /// The grip whose menu (Stretch, Add Vertex, Lengthen…) a right-click opened.
-    grip_menu: Option<(Handle, usize)>,
+    pub(crate) grip_menu: Option<(Handle, usize)>,
     /// Dynamic block grips of the selection (cached), the one being dragged, and the list grip
     /// whose choices are open (and whether it opened this frame).
     pub(crate) dyn_grips: crate::dyngrips::Cache,
@@ -195,21 +196,17 @@ pub struct CanvasState {
     hover_frozen: Vec<String>,
     /// Constraint glyphs for the parametric overlay (cached per drawing revision).
     pub param: crate::parametric::Cache,
-    /// A selection window opened by a press-and-drag, to close where the button is let go.
-    drag_window: bool,
-    /// The primary button held down on the canvas ([`track_press`]).
-    press: Option<Press>,
-    /// The drawing and space `press` went down in ([`keep_press_on`]).
+    /// The primary-button press being held, when it was acted on (see [`press`]).
+    press: Option<press::Press>,
+    /// LAMB (fork, T733): the drawing and space `press` went down in ([`keep_press_on`]).
     press_on: Option<(u64, cadcraft_doc::Space)>,
-    /// The held press is a drag that selects nothing: PICKDRAG 0 (two clicks only) over objects
-    /// being selected. Its release is no input.
-    drag_ignored: bool,
-    /// The primary drag in progress moved the view (realtime PAN or ZOOM): its release is no
-    /// point, even once the command has ended.
-    nav_drag: bool,
     /// The right-click that opened the shortcut menu held Shift or Ctrl: it is the object snap
     /// menu ([`crate::context_menu`]).
     pub snap_menu: bool,
+    /// The number (in the session's count of commands) of the INSERT the Blocks palette started
+    /// and is placing: a quick right-click at its insertion point cancels it
+    /// ([`right_click_cancels_placing`]).
+    pub palette_insert: Option<u64>,
     /// Tab was pressed over a snap marker: show the next candidate ([`SnapCycle`]).
     pub snap_tab: bool,
     pub snap_cycle: Option<SnapCycle>,
@@ -281,6 +278,7 @@ struct PointerInput {
     scroll: egui::Vec2,
     mods: egui::Modifiers,
     middle_down: bool,
+    pressed_primary: bool,
     pressed_secondary: bool,
     dbl_middle: bool,
     dbl_primary: bool,
@@ -292,8 +290,6 @@ struct Navigation<'a> {
     response: &'a egui::Response,
     xf: Xf,
     pointer: PointerInput,
-    /// This frame's primary releases ([`track_press`]).
-    releases: &'a [Release],
 }
 
 fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) -> Option<(bool, bool)> {
@@ -311,20 +307,21 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
     handle_scroll_zoom(app, ui, nav, inside);
     handle_button_navigation(app, nav, inside);
     if nav.response.dragged_by(egui::PointerButton::Primary) && app.session.realtime_zoom_active() {
-        app.canvas.nav_drag = true;
         let _ = app.session.realtime_zoom(f64::from(nav.response.drag_delta().y));
     }
-    // PAN (realtime): the drawing follows a left-button drag.
-    if nav.response.dragged_by(egui::PointerButton::Primary) && app.session.realtime_pan_active() {
-        app.canvas.nav_drag = true;
+    // PAN (realtime): the drawing follows a left-button drag. Only a drag that started on the
+    // current tile pans it: the canvas response covers every tile, and a drag from another one
+    // would move this one's view.
+    let pressed_here = ui.input(|i| i.pointer.press_origin()).is_some_and(|at| nav.rect.contains(at));
+    if pressed_here && nav.response.dragged_by(egui::PointerButton::Primary) && app.session.realtime_pan_active() {
         let d = nav.response.drag_delta();
         let _ = app.session.realtime_pan(f64::from(d.x), f64::from(d.y));
     }
     // A click in another tile makes it current (or answers -VPORTS Join's prompts).
-    if !app.canvas.drag_window
-        && let Some(r) = nav.releases.last()
-        && !nav.rect.contains(r.tap_at())
-        && let Some(i) = nav.tiles.iter().position(|(t, _)| t.contains(r.tap_at()))
+    if p.pressed_primary
+        && let Some(at) = p.hover_pos
+        && !nav.rect.contains(at)
+        && let Some(i) = nav.tiles.iter().position(|(r, _)| r.contains(at))
     {
         if let Err(e) = app.session.click_tile(i) {
             app.session.echo(e.to_string());
@@ -426,7 +423,6 @@ fn handle_mobile_pan(app: &mut CadApp, ui: &egui::Ui, response: &egui::Response,
         // Paint the drawing normally, but prevent this gesture
         // from reaching entity selection and point-placement logic.
         if response.dragged_by(egui::PointerButton::Primary) {
-            app.canvas.drag_window = false;
             app.session.pending_window = None;
         }
     }
@@ -634,13 +630,7 @@ fn paint_content_highlights(
     }
 }
 
-fn paint_pointer_overlay(
-    frame: &mut CanvasPaint<'_>,
-    paper_rect: Option<Rect>,
-    surround: Color32,
-    selecting: bool,
-    sheet: Option<cadcraft_render::Sheet>,
-) {
+fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, surround: Color32, sheet: Option<cadcraft_render::Sheet>) {
     let app = &mut *frame.app;
     let ui = &mut *frame.ui;
     let painter = frame.painter;
@@ -655,7 +645,7 @@ fn paint_pointer_overlay(
     let view = frame.view;
     // Acquired tracking points and the polar / tracking paths under the cursor.
     if app.canvas.cursor.is_some() {
-        draw_tracking(painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0);
+        draw_tracking(painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0, app.session.input_ucs().rotation());
     }
     if let (Some(hit), Some(_)) = (app.canvas.snap, app.canvas.cursor) {
         draw_snap_marker(painter, xf.to_screen(hit.point), &hit);
@@ -670,9 +660,14 @@ fn paint_pointer_overlay(
         scalebar::draw(painter, rect, xf.scale, Tokens::get().crosshair); // LAMB (fork): T363
     }
     // UCS icon, ViewCube and viewport label.
-    if app.ui.show_ucs_icon {
-        draw_ucs_icon(painter, rect);
-        crate::viewcube::ucs_icon(app, ui, rect);
+    if app.session.ucsicon_bits() & 1 != 0 {
+        let place = crate::viewcube::IconPlace::of(app, rect, xf.twist, |p| xf.to_screen(p));
+        draw_ucs_icon(painter, &place);
+        // Clickable only at the Command prompt: while a command runs, a pick or a snap at the UCS
+        // origin (where the icon may sit) reaches the drawing.
+        if app.session.running.is_none() && app.session.pending_window.is_none() {
+            crate::viewcube::ucs_icon(app, ui, rect, &place);
+        }
     }
     // LAMB (fork, T662): LAMB views have their own ViewCube setting, off by default.
     let lamb = scalebar::wanted(app);
@@ -694,7 +689,8 @@ fn paint_pointer_overlay(
             // Use the painted sheet even in MSPACE, where the editing transform follows a
             // model viewport. The whole cursor takes one colour from its centre.
             let ink = paper_rect.map_or(t.crosshair, |paper| crate::theme::crosshair_color(if paper.contains(hp) { t.paper } else { surround }));
-            draw_crosshair(app, painter, rect, hp, selecting, ink);
+            let picking = app.session.picking_objects() && app.session.pending_window.is_none();
+            draw_crosshair(app, painter, rect, hp, picking, ink);
             if app.canvas.cycle_badge && app.canvas.cycle.is_none() {
                 cycle_badge(painter, hp);
             }
@@ -742,12 +738,12 @@ fn handle_double_click(app: &mut CadApp, ctx: DoubleClickContext<'_>) -> Option<
         if !in_active {
             app.canvas.hot_grips.clear();
             app.session.pending_window = None;
-            app.canvas.drag_window = false;
+            app.canvas.press = None;
             if app.run("mspace", serde_json::json!({"at": [pp.x, pp.y]})).is_err() && active_viewport.is_some() {
                 let _ = app.run("pspace", serde_json::json!({}));
             }
             app.session.pending_window = None;
-            app.canvas.drag_window = false;
+            app.canvas.press = None;
             app.canvas.list = None;
             return None;
         }
@@ -796,43 +792,7 @@ fn update_canvas_cursor(
         return (Some(c), dyn_frame);
     }
     let raw_world = hover.filter(|_| inside).map(|p| xf.to_world(p));
-    if let Some(w) = raw_world {
-        let mut eff = effective_point(app, w, xf, ui.ctx());
-        // A locked Dynamic Input value (`40,` or `40<` typed) holds the cursor and overrides snaps.
-        if let Some(f) = dyn_frame
-            && let Some(e) = crate::dyninput::parse(&app.cmd.buffer, &f)
-            && e.first_locked().is_some()
-        {
-            eff = crate::dyninput::constrain(&e, &f, eff, app.cmd.second_locked());
-            app.canvas.snap = None;
-            app.canvas.track = None;
-        }
-        // Grip dimensional input: typed lengths and angles hold the grip and override snaps.
-        let grip_held = crate::grip_dyn::constrain(app, eff);
-        if let Some(q) = grip_held {
-            eff = q;
-            app.canvas.snap = None;
-            app.canvas.track = None;
-        }
-        app.canvas.cursor = Some(eff);
-        app.session.cursor = eff;
-        app.session.cursor_deferred = app.canvas.snap.and_then(|h| h.deferred);
-        // Typed or menu snap overrides (END, NON…) and Tab cycling; a locked Dynamic Input value wins.
-        if dyn_frame.and_then(|f| crate::dyninput::parse(&app.cmd.buffer, &f)).is_none_or(|e| e.first_locked().is_none()) {
-            override_cursor(app, w, xf);
-        }
-        // Typed grip dimensions win over snap overrides too.
-        if let Some(q) = grip_held {
-            app.canvas.cursor = Some(q);
-            app.session.cursor = q;
-            app.canvas.snap = None;
-            app.session.cursor_deferred = None;
-        }
-    } else {
-        app.canvas.cursor = None;
-        app.canvas.snap = None;
-        app.session.cursor_deferred = None;
-    }
+    track_cursor(app, raw_world, xf, ui.ctx(), dyn_frame);
 
     (raw_world, dyn_frame)
 }
@@ -884,182 +844,146 @@ fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option
     hoverext::notify(app, before); // LAMB (fork): T550
 }
 
-struct ReleaseContext<'a> {
+struct PressContext {
     rect: Rect,
     xf: Xf,
-    mods: egui::Modifiers,
+    inside: bool,
     middle_down: bool,
-    became_far: Option<Pos2>,
-    releases: &'a [Release],
-    raw_world: Option<Vec2>,
-    dyn_frame: Option<crate::dyninput::Frame>,
-    /// The press is used up already (a hatch edit dialog opened, an idle double-click).
-    used: bool,
-    /// Pan Mode is on: primary drags and taps navigate, so they place, pick and window nothing.
-    mobile_pan: bool,
+    mods: egui::Modifiers,
+    /// Whether a press on a grip clicks it when the button comes up. Not on the second click of a
+    /// double-click with no command running: that one opened the Hatch Edit dialog or did nothing,
+    /// and must not also start a grip edit.
+    grip_clicks: bool,
 }
 
-/// A press that became a drag this frame: with PICKDRAG 0 (two clicks only) over objects being
-/// selected it is no input; otherwise a selection window, a grip pickup, or (left alone) a click
-/// where it comes up.
-fn start_drag(app: &mut CadApp, c: &ReleaseContext<'_>) {
-    if !app.session.settings.pickdrag {
-        app.canvas.drag_window = false;
-        // Two clicks only: a drag where objects are being selected (or a window is open) is no
-        // click, so a held-button movement neither starts nor closes a window.
-        if let Some(origin) = c.became_far
-            && !c.middle_down
-            && c.rect.contains(origin)
-            && app.cmd.options.is_none()
-            && (app.session.pending_window.is_some() || app.session.click_picks())
-            && (app.session.prompting() || (crate::dyngrips::at(app, &c.xf, Some(origin)).is_none() && grip_at(app, &c.xf, Some(origin)).is_none()))
-        {
-            app.canvas.drag_ignored = true;
-        }
-    }
-    // A drag, where a drag means something, has that meaning: a selection window from where it
-    // went down to where it comes up (AutoCAD's PICKDRAG = 2; click-click still works), a grip
-    // edit's grip picked up where it went down and put down where it comes up, ZOOM Realtime's
-    // zoom, PAN's realtime pan. Any other drag is a click where it comes up (a second window
-    // corner, a point, a pick, a Shift-toggled grip, a list grip, a tile).
-    if let Some(origin) = c.became_far
-        && !c.middle_down
-        && c.rect.contains(origin)
-        && app.cmd.options.is_none()
-        && app.session.pending_window.is_none()
-        && !app.session.realtime_zoom_active()
-        && !app.session.realtime_pan_active()
-        && app.canvas.cycle.is_none()
-    {
-        let xf = &c.xf;
-        let on_grip = crate::dyngrips::at(app, xf, Some(origin)).is_some() || grip_at(app, xf, Some(origin)).is_some();
-        if app.session.prompting() || !on_grip {
-            // PICKDRAG off (two clicks only): the drag is a click where it comes up.
-            app.canvas.drag_window = app.session.settings.pickdrag && app.session.begin_window(xf.to_world(origin));
-        } else if !c.mods.shift
-            && let Some(g) = crate::dyngrips::at(app, xf, Some(origin)).filter(|g| g.1.shape != cadcraft_engine::doc::dynblock::GripShape::List)
-        {
-            crate::dyngrips::click(app, g);
-        } else if !c.mods.shift
-            && crate::dyngrips::at(app, xf, Some(origin)).is_none()
-            && let Some(g) = grip_at(app, xf, Some(origin))
-        {
-            click_grip(app, g, false);
-        }
-    }
-}
-
-/// The point (or pick) a click puts in: while prompting, a point; otherwise a dynamic grip, a
-/// grip or an idle pick.
-fn click_at(app: &mut CadApp, c: &ReleaseContext<'_>, at: Pos2, pick: PressPick, p: Vec2) {
-    let mods = c.mods;
-    if app.session.prompting() {
-        // Ctrl held while picking the point of a grip edit makes copies (the Copy option).
-        if mods.ctrl && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
-            let _ = app.session.input(Input::Keyword("Copy".into()));
-        }
-        // Clicking places the point; a value typed into the Dynamic Input boxes is used up.
-        if let Some(f) = c.dyn_frame
-            && crate::dyninput::parse(&app.cmd.buffer, &f).is_some()
-        {
-            app.cmd.buffer.clear();
-        }
-        // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
-        let result = match pick.snap {
-            Some(hit) => app.session.input_snapped(hit),
-            None => app.session.input(Input::Point(p)),
-        };
-        if let Err(e) = result {
-            app.session.echo(e.to_string());
-        }
-    } else if let Some(g) = crate::dyngrips::at(app, &c.xf, Some(at)) {
-        crate::dyngrips::click(app, g);
-    } else if let Some(g) = grip_at(app, &c.xf, Some(at)) {
-        click_grip(app, g, mods.shift);
-    } else if let Err(e) = app.session.idle_click(pick.raw.unwrap_or(p), mods.shift) {
-        app.session.echo(e.to_string());
-    }
-}
-
-/// Every primary press ends as exactly one input, never none. A click (see [`Press::drags`])
-/// counts where it went down, with the cursor and snap as they stood then, or, a fast one that
-/// moved further than `slop`, where it came up ([`Release::tap_at`]).
-fn handle_releases(app: &mut CadApp, ui: &egui::Ui, c: &ReleaseContext<'_>) {
-    if c.mobile_pan {
-        app.canvas.drag_window = false;
-        app.session.pending_window = None;
-        return;
-    }
-    start_drag(app, c);
-    let xf = &c.xf;
-    let last = c.releases.len().saturating_sub(1);
-    for (k, r) in c.releases.iter().copied().enumerate() {
-        let ignored = std::mem::take(&mut app.canvas.drag_ignored);
-        if c.middle_down || (r.far && ignored) {
-            continue;
-        }
-        if app.canvas.drag_window {
-            app.canvas.drag_window = false;
-            if app.session.pending_window.is_some() {
-                let end = xf.to_world(r.at);
-                let done = if app.session.prompting() { app.session.input(Input::Point(end)) } else { app.session.idle_click(end, c.mods.shift) };
-                if let Err(e) = done {
-                    app.session.echo(e.to_string());
-                }
-            }
-            continue;
-        }
-        // A drag that panned or zoomed places nothing, also once Enter ended the command
-        // mid-drag and handed the prompt back.
-        let nav_drag = std::mem::take(&mut app.canvas.nav_drag);
-        if r.far && (nav_drag || app.session.realtime_zoom_active() || app.session.realtime_pan_active()) {
-            continue;
-        }
-        let at = r.tap_at();
-        // A click on the Dynamic Input options menu picks the keyword; elsewhere it closes the menu.
-        if app.cmd.options.is_some() {
-            match app.cmd.option_at(at) {
-                Some(o) => {
-                    crate::cmdline::pick_option(app, o);
+/// Clicks count when the button goes down, where it went down, however fast the mouse moves
+/// (#1001, #815): each press among this frame's events places its point, picks its object or sets a
+/// selection window's corner at once. What the pointer does while the button is held only decides
+/// whether the press becomes a drag ([`press`]): a drag closes the window its press opened where
+/// the button comes up; after a click the window waits for the next press. A press on a grip
+/// (idle) clicks the grip when the button comes up near it, however long it was held (#2813).
+/// Presses while ZOOM Realtime runs are left to the clicks in [`show`]. Returns whether a press
+/// handled here was released this frame (its click must not count again).
+fn handle_presses(app: &mut CadApp, ui: &egui::Ui, context: &PressContext) -> bool {
+    let PressContext { rect, xf, inside, middle_down, mods, grip_clicks } = *context;
+    let (steps, now, primary_down) = ui.input(|i| (press::steps(&i.events), i.time, i.pointer.primary_down()));
+    let mut click_used = false;
+    for step in steps {
+        match step {
+            press::Step::Down(pos, m) => {
+                app.canvas.press = None;
+                if !inside || !rect.contains(pos) || middle_down {
                     continue;
                 }
-                None => app.cmd.options = None,
+                // A press on the Dynamic Input options menu is the menu's (picked on release);
+                // elsewhere it closes the menu and counts as usual.
+                if app.cmd.options.is_some() {
+                    if app.cmd.option_at(pos).is_some() {
+                        continue;
+                    }
+                    app.cmd.options = None;
+                }
+                // LAMB (fork, T730): a press on a Dynamic Input value box makes it the active box; it
+                // picks no point.
+                if let Some(i) = app.cmd.value_box_at(pos) {
+                    crate::cmdline::focus_value_box(app, i);
+                    app.canvas.press = Some(press::Press::new(pos, false));
+                    continue;
+                }
+                // Selection cycling: the press picks a row of the open list, or opens the list over
+                // overlapping objects (#1149). Its release must not count again.
+                if cycle_click(app, &xf, Some(pos), Some(xf.to_world(pos)), m.shift) {
+                    app.canvas.press = Some(press::Press::new(pos, false));
+                    continue;
+                }
+                if press_takes(app, &xf, pos) {
+                    let opened = press_at(app, &xf, ui.ctx(), pos, m);
+                    app.canvas.press = Some(press::Press::new(pos, opened));
+                } else if !app.session.realtime_zoom_active() && !app.session.realtime_pan_active() {
+                    // A grip with no command running: clicked when the button comes up. egui
+                    // calls a press held longer than 0.8 s a drag, and a slow drawing's frames
+                    // can make an ordinary click that long (#2813).
+                    app.canvas.press = Some(press::Press::on_grip(pos, m));
+                }
+            }
+            press::Step::Move(pos) => {
+                if let Some(p) = &mut app.canvas.press {
+                    p.moved(pos, now);
+                }
+            }
+            press::Step::Up(pos) => {
+                let Some(mut p) = app.canvas.press.take() else { continue };
+                click_used = true;
+                if p.is_on_grip() {
+                    // LAMB (fork): the grip drag ends here, when it started in this very frame too.
+                    if grip_clicks && (p.holds_grip() || (p.released_as_drag(pos, now) && pick_up_grip(app, &xf, &mut p))) {
+                        press_at(app, &xf, ui.ctx(), pos, mods);
+                    } else if grip_clicks && let Some((at, m)) = p.grip_click(pos) {
+                        if let Some(g) = crate::dyngrips::at(app, &xf, Some(at)) {
+                            crate::dyngrips::click(app, g);
+                        } else if let Some(g) = grip_at(app, &xf, Some(at)) {
+                            click_grip(app, g, m.shift);
+                        }
+                    }
+                    continue;
+                }
+                // PICKDRAG off: a window takes two clicks, a drag doesn't close it (#1032).
+                if app.session.settings.pickdrag && p.released_as_drag(pos, now) && p.opened_window && app.session.pending_window.is_some() {
+                    let end = xf.to_world(pos);
+                    let done = if app.session.prompting() { app.session.input(Input::Point(end)) } else { app.session.idle_click(end, mods.shift) };
+                    if let Err(e) = done {
+                        app.session.echo(e.to_string());
+                    }
+                }
             }
         }
-        // A tap on a Dynamic Input value box makes it the active box; it picks no point.
-        if let Some(i) = app.cmd.value_box_at(at) {
-            crate::cmdline::focus_value_box(app, i);
-            continue;
-        }
-        if c.used || !c.rect.contains(at) {
-            continue;
-        }
-        // Where it went down, as the cursor stood then; else where it counts now: the cursor for
-        // the frame's last release, the point under it (unsnapped) for an earlier one (#815).
-        let pick = match r.pick.filter(|_| r.at_origin()) {
-            Some(pk) => pk,
-            None if k == last => PressPick { cursor: app.canvas.cursor, raw: c.raw_world, snap: app.canvas.snap },
-            None => {
-                let raw = xf.to_world(at);
-                PressPick { cursor: Some(effective_point(app, raw, xf, ui.ctx())), raw: Some(raw), snap: None }
-            }
-        };
-        // Selection cycling: a click on its list, or over overlapping objects, is used up there.
-        if cycle_click(app, xf, Some(at), pick.raw, c.mods.shift) {
-            continue;
-        }
-        let Some(p) = pick.cursor else { continue };
-        click_at(app, c, at, pick, p);
     }
+    // LAMB (fork): a grip dragged is picked up where it went down, and follows the pointer.
+    if grip_clicks
+        && let Some(mut p) = app.canvas.press
+        && p.is_on_grip()
+        && !p.holds_grip()
+        && p.dragging(now)
+    {
+        pick_up_grip(app, &xf, &mut p);
+        app.canvas.press = Some(p);
+    }
+    if !primary_down {
+        // The button came up where we didn't see it (outside the window, say).
+        app.canvas.press = None;
+    }
+    click_used
+}
+
+// LAMB (fork)
+/// A press on a grip became a drag: start the grip's edit where the press went down, so the button
+/// coming up puts the grip down. Not with Shift (it only toggles the grip) nor on a list grip,
+/// which has nothing to move. Returns whether the grip is held.
+fn pick_up_grip(app: &mut CadApp, xf: &Xf, press: &mut press::Press) -> bool {
+    let Some((at, m)) = press.grip_at_press() else { return false };
+    if m.shift {
+        return false;
+    }
+    if let Some(g) = crate::dyngrips::at(app, xf, Some(at)) {
+        if g.1.shape == cadcraft_engine::doc::dynblock::GripShape::List {
+            return false;
+        }
+        crate::dyngrips::click(app, g);
+    } else if let Some(g) = grip_at(app, xf, Some(at)) {
+        click_grip(app, g, false);
+    }
+    press.hold_grip(app.session.prompting());
+    press.holds_grip()
 }
 
 // LAMB (fork): T733
 /// The drawing and space now on screen (`None`: the Start page): a press that went down on another
-/// is no click or drag here, wherever it is let go.
+/// is no click or drag here, wherever it is let go, and the selection window it opened there goes.
 pub(crate) fn keep_press_on(app: &mut CadApp, shown: Option<(u64, cadcraft_doc::Space)>) {
     if app.canvas.press_on != shown {
-        app.canvas.press = None;
-        app.canvas.drag_window = false;
+        if app.canvas.press.take().is_some_and(|p| p.opened_window) {
+            app.session.pending_window = None;
+        }
         app.canvas.press_on = shown;
     }
 }
@@ -1089,6 +1013,15 @@ pub(crate) fn touch_target(app: &CadApp, ctx: &egui::Context, p: Pos2) -> crate:
     } else {
         Target::Canvas
     }
+}
+
+/// Whether a quick right-click cancels the running command instead of acting as Enter: it asks for
+/// the insertion point of an INSERT the Blocks palette started. AutoCAD's Enter asks the point again,
+/// and Escape (or this) is how a placement ends, so the palette's own placements get a way out
+/// with the mouse.
+pub(crate) fn right_click_cancels_placing(app: &CadApp) -> bool {
+    app.canvas.palette_insert == Some(app.session.commands_started)
+        && app.session.current_prompt().is_some_and(|p| p.message == "Specify insertion point")
 }
 
 /// Draw the drawing area and handle its input (zoom and pan, picking, the crosshair) for this
@@ -1135,19 +1068,16 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         scroll: i.smooth_scroll_delta,
         mods: i.modifiers,
         middle_down: i.pointer.middle_down(),
+        pressed_primary: i.pointer.primary_clicked(),
         pressed_secondary: i.pointer.secondary_clicked(),
         dbl_middle: i.pointer.button_double_clicked(egui::PointerButton::Middle),
         dbl_primary: i.pointer.button_double_clicked(egui::PointerButton::Primary),
     });
-    // Primary presses are followed here rather than through egui's click/drag split (which drops a
-    // click that wanders a few pixels or is held a moment): each one ends as exactly one input.
-    let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
     let hovered = resp.hovered();
-    let (became_far, releases) = ui.input(|i| track_press(&mut app.canvas.press, &i.events, i.time, slop, |p| hovered && full.contains(p)));
-    let navigation = Navigation { rect, tiles: &tiles, response: &resp, xf, pointer, releases: &releases };
+    let navigation = Navigation { rect, tiles: &tiles, response: &resp, xf, pointer };
     let Some((inside, on_menu)) = navigate_canvas(app, ui, &navigation) else { return };
     let mobile_pan = handle_mobile_pan(app, ui, &resp, scale);
-    let PointerInput { hover_pos, mods, middle_down, pressed_secondary, dbl_primary, .. } = pointer;
+    let PointerInput { hover_pos, mods, middle_down, pressed_primary, pressed_secondary, dbl_primary, .. } = pointer;
     // Re-read the view after navigation.
     let view = app.session.state().map(|s| s.view()).unwrap_or(view);
     let scale = f64::from(rect.height()) / view.height.max(1e-12);
@@ -1182,24 +1112,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         return;
     };
 
-    let (raw_world, dyn_frame) = update_canvas_cursor(app, ui, &xf, inside, hover_pos);
-
-    // A press picks up the cursor and snap as they stand where it went down.
-    if let Some(p) = app.canvas.press.as_mut()
-        && p.pick.is_none()
-    {
-        p.pick = Some(PressPick { cursor: app.canvas.cursor, raw: raw_world, snap: app.canvas.snap });
-    }
-
-    // A double-click with no command running (on a layout viewport, say) leaves no selection
-    // window behind; while a command asks for points, every click still counts (#815).
-    let idle_dbl = dbl_primary && app.session.running.is_none();
-    if idle_dbl {
-        app.session.pending_window = None;
-        app.canvas.drag_window = false;
-    }
-    // Selection cycling's list and Shift+Space highlight go stale with the command, prompt,
-    // drawing or view they were made for.
+    // Selection cycling's list closes when the prompt, the drawing or the view changes.
     let key: CycleKey = (
         app.session.running.as_ref().map(|r| r.id.clone()),
         app.session.current_prompt().map(|p| p.message),
@@ -1213,40 +1126,99 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         app.canvas.hover_cycle = None;
         app.canvas.cycle_key = Some(key);
     }
-    handle_releases(
-        app,
-        ui,
-        &ReleaseContext {
-            rect,
-            xf,
-            mods,
-            middle_down,
-            became_far,
-            releases: &releases,
-            raw_world,
-            dyn_frame,
-            used: hatch_dialog || idle_dbl,
-            mobile_pan,
-        },
-    );
-    // Right-click acts as Enter while a command runs (the classic CAD default; held, it opens the
-    // command menu); otherwise it opens the shortcut menu (Repeat, Clipboard, …).
-    // Shift/Ctrl+right-click opens the object snap menu.
+    let idle_double = dbl_primary && app.session.running.is_none();
+    let grip_clicks = !hatch_dialog && !idle_double;
+    // Pan Mode's drags and taps navigate, so they place, pick and window nothing.
+    let click_used = if mobile_pan {
+        app.canvas.press = None;
+        app.session.pending_window = None;
+        true
+    } else {
+        handle_presses(app, ui, &PressContext { rect, xf, inside, middle_down, mods, grip_clicks })
+    };
+
+    let (raw_world, dyn_frame) = update_canvas_cursor(app, ui, &xf, inside, hover_pos);
+
+    // A click on the Dynamic Input options menu picks the keyword; elsewhere it closes the menu.
+    let mut picked = false;
+    if pressed_primary && app.cmd.options.is_some() {
+        match hover_pos.and_then(|h| app.cmd.option_at(h)) {
+            Some(k) => {
+                crate::cmdline::pick_option(app, k);
+                picked = true;
+            }
+            None => app.cmd.options = None,
+        }
+    }
+    // A double-click with no command running (on a layout viewport, say) leaves no selection
+    // window behind; while a command asks for points, every click still counts (#815).
+    let idle_dbl = dbl_primary && app.session.running.is_none();
+    if idle_dbl {
+        app.session.pending_window = None;
+        app.canvas.press = None;
+    }
+    let pressed_primary = pressed_primary && !picked && !hatch_dialog && !idle_dbl;
+    let cycled = pressed_primary && !click_used && !middle_down && cycle_click(app, &xf, hover_pos, raw_world.filter(|_| inside), mods.shift);
+    // Clicks the presses above left alone: on grips, and during ZOOM Realtime.
+    if inside
+        && pressed_primary
+        && !click_used
+        && !middle_down
+        && !cycled
+        && let Some(p) = app.canvas.cursor
+    {
+        if app.session.prompting() {
+            // Ctrl held while picking the point of a grip edit makes copies (the Copy option).
+            if mods.ctrl && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
+                let _ = app.session.input(Input::Keyword("Copy".into()));
+            }
+            // Clicking places the point; a value typed into the Dynamic Input boxes is used up.
+            if let Some(f) = dyn_frame
+                && crate::dyninput::parse(&app.cmd.buffer, &f).is_some()
+            {
+                app.cmd.buffer.clear();
+            }
+            // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
+            let result = match app.canvas.snap {
+                Some(hit) => app.session.input_snapped(hit),
+                None => app.session.input(Input::Point(p)),
+            };
+            if let Err(e) = result {
+                app.session.echo(e.to_string());
+            }
+        } else if let Some(g) = crate::dyngrips::at(app, &xf, hover_pos) {
+            crate::dyngrips::click(app, g);
+        } else if let Some(g) = grip_at(app, &xf, hover_pos) {
+            click_grip(app, g, mods.shift);
+        } else if let Err(e) = app.session.idle_click(raw_world.unwrap_or(p), mods.shift) {
+            app.session.echo(e.to_string());
+        }
+    }
+    // A quick right-click is Enter (the classic CAD default): it enters what was typed, ends the
+    // input of a running command, and between commands repeats the last one. Held, it opens the
+    // command menu or the shortcut menu (Repeat, Clipboard, …). Shift/Ctrl+right-click opens the
+    // object snap menu.
     let idle = !app.session.prompting();
     if inside && pressed_secondary {
         app.canvas.snap_menu = mods.shift || mods.ctrl;
-    }
-    if crate::context_menu::in_command(app, ui, inside, pressed_secondary) {
-        let _ = app.session.input(Input::Enter);
     }
     // Right-click on a grip with options (polyline vertex, line end…) opens the grip menu.
     if inside && pressed_secondary && idle && !app.canvas.snap_menu {
         app.canvas.grip_menu = grip_at(app, &xf, hover_pos).filter(|g| !grip_options(app, *g).is_empty());
     }
+    let enter = crate::context_menu::in_command(app, ui, inside, pressed_secondary);
+    if enter {
+        if right_click_cancels_placing(app) {
+            crate::cmdline::escape(app);
+        } else {
+            // As the Enter key does: what was typed (`rec`, `@10,0`), or Enter when nothing was.
+            crate::cmdline::submit(app);
+        }
+    }
     crate::dyngrips::menu(app, ui.ctx(), &xf);
     if idle && !app.canvas.snap_menu && app.canvas.grip_menu.is_some() {
         grip_menu(app, &resp);
-    } else if idle || app.canvas.snap_menu {
+    } else if (idle && !enter) || app.canvas.snap_menu {
         crate::context_menu::show(app, &resp);
     }
 
@@ -1274,6 +1246,95 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     });
 }
 
+/// Put the cursor at `raw` (world, `None` off the canvas): snaps, ortho and polar, a locked
+/// Dynamic Input value and typed grip dimensions applied (`app.canvas.cursor`, `.snap`, `.track`).
+fn track_cursor(app: &mut CadApp, raw: Option<Vec2>, xf: &Xf, ctx: &egui::Context, dyn_frame: Option<crate::dyninput::Frame>) {
+    if let Some(w) = raw {
+        let mut eff = effective_point(app, w, xf, ctx);
+        // A locked Dynamic Input value (`40,` or `40<` typed) holds the cursor and overrides snaps.
+        if let Some(f) = dyn_frame
+            && let Some(e) = crate::dyninput::parse(&app.cmd.buffer, &f)
+            && e.first_locked().is_some()
+        {
+            eff = crate::dyninput::constrain(&e, &f, eff, app.cmd.second_locked());
+            app.canvas.snap = None;
+            app.canvas.track = None;
+        }
+        // Grip dimensional input: typed lengths and angles hold the grip and override snaps.
+        let grip_held = crate::grip_dyn::constrain(app, eff);
+        if let Some(q) = grip_held {
+            eff = q;
+            app.canvas.snap = None;
+            app.canvas.track = None;
+        }
+        app.canvas.cursor = Some(eff);
+        app.session.cursor = eff;
+        app.session.cursor_deferred = app.canvas.snap.and_then(|h| h.deferred);
+        // Typed or menu snap overrides (END, NON…) and Tab cycling; a locked Dynamic Input value wins.
+        if dyn_frame.and_then(|f| crate::dyninput::parse(&app.cmd.buffer, &f)).is_none_or(|e| e.first_locked().is_none()) {
+            override_cursor(app, w, xf);
+        }
+        // Typed grip dimensions win over snap overrides too.
+        if let Some(q) = grip_held {
+            app.canvas.cursor = Some(q);
+            app.session.cursor = q;
+            app.canvas.snap = None;
+            app.session.cursor_deferred = None;
+        }
+    } else {
+        app.canvas.cursor = None;
+        app.canvas.snap = None;
+        app.session.cursor_deferred = None;
+    }
+}
+
+/// Whether the press at `pos` is acted on when the button goes down ([`press_at`]): at any prompt
+/// and on the drawing with no command running. Grips (with no command running), ZOOM Realtime and
+/// PAN keep their clicks.
+fn press_takes(app: &mut CadApp, xf: &Xf, pos: Pos2) -> bool {
+    if app.session.realtime_zoom_active() || app.session.realtime_pan_active() {
+        return false;
+    }
+    if app.session.prompting() {
+        return true;
+    }
+    crate::dyngrips::at(app, xf, Some(pos)).is_none() && grip_at(app, xf, Some(pos)).is_none()
+}
+
+/// Act on a press at `pos`: at a prompt the point goes in (snapped as the cursor would be there);
+/// with no command running it picks the object there or sets a selection window's corner.
+/// Returns whether the press opened a selection window.
+fn press_at(app: &mut CadApp, xf: &Xf, ctx: &egui::Context, pos: Pos2, mods: egui::Modifiers) -> bool {
+    let had_window = app.session.pending_window.is_some();
+    let raw = xf.to_world(pos);
+    let dyn_frame = crate::cmdline::dyn_frame(app);
+    track_cursor(app, Some(raw), xf, ctx, dyn_frame);
+    let Some(p) = app.canvas.cursor else { return false };
+    if app.session.prompting() {
+        // Ctrl held while picking the point of a grip edit makes copies (the Copy option).
+        if mods.ctrl && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
+            let _ = app.session.input(Input::Keyword("Copy".into()));
+        }
+        // Clicking places the point; a value typed into the Dynamic Input boxes is used up.
+        if let Some(f) = dyn_frame
+            && crate::dyninput::parse(&app.cmd.buffer, &f).is_some()
+        {
+            app.cmd.buffer.clear();
+        }
+        // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
+        let result = match app.canvas.snap {
+            Some(hit) => app.session.input_snapped(hit),
+            None => app.session.input(Input::Point(p)),
+        };
+        if let Err(e) = result {
+            app.session.echo(e.to_string());
+        }
+    } else if let Err(e) = app.session.idle_click(raw, mods.shift) {
+        app.session.echo(e.to_string());
+    }
+    !had_window && app.session.pending_window.is_some()
+}
+
 fn paint_canvas(frame: CanvasPaint<'_>) {
     let CanvasPaint {
         app,
@@ -1296,7 +1357,6 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         hovered,
     } = frame;
     let scale = xf.scale;
-    let selecting = app.session.previews_selection();
     painter.rect_filled(rect, 0.0, t.canvas);
     let t0 = crate::now_ms();
     let mut views = vec![(xf_paper.world_bounds(), 1.0 / xf_paper.scale)];
@@ -1491,7 +1551,6 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         },
         paper_rect,
         surround,
-        selecting,
         sheet,
     );
 }

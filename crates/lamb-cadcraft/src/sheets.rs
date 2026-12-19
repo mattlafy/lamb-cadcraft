@@ -366,7 +366,7 @@ pub(crate) fn sheet_paper_size(doc: &LambDocument) -> Option<&'static PaperSize>
 pub(crate) fn sheet_page(doc: &LambDocument) -> PageSetup {
     let mut page = PageSetup {
         landscape: true,
-        paper_mm: true,
+        paper_mm: Some(true),
         margins_mm: [SHEET_MARGIN_MM; 4],
         plot_style_table: MONOCHROME_CTB.to_owned(),
         ..PageSetup::default()

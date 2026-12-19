@@ -119,27 +119,22 @@ fn preview(app: &mut CadApp, name: &str) -> Option<Arc<DisplayList>> {
     {
         return Some(list.clone());
     }
-    let list = Arc::new(build_preview(&st.doc, name, 200.0)?);
+    // The drawing itself shows its model space.
+    let entities = if name.eq_ignore_ascii_case(CURRENT_DRAWING) { &st.doc.model } else { &st.doc.block(name)?.entities };
+    let mut rough = cadcraft_render::build_entities(&st.doc, entities.iter().map(|e| e.as_ref()), &cadcraft_render::Options::default());
+    let finite = !rough.bounds.is_empty();
+    if !finite {
+        rough.bounds = infinite_frame(&rough);
+    }
+    let size = rough.bounds.width().max(rough.bounds.height());
+    // About half a pixel of the preview's 200 points.
+    let opts = cadcraft_render::Options { tolerance: (size / 400.0).max(1e-9), ..Default::default() };
+    let list = Arc::new(if !finite { rough } else { cadcraft_render::build_entities(&st.doc, entities.iter().map(|e| e.as_ref()), &opts) });
     app.bedit.preview = Some((key, list.clone()));
     Some(list)
 }
 
-/// The display list of block `name` in `d` for a preview `px` points across: a rough build for
-/// the extents, then one at about half a pixel's tolerance. [`CURRENT_DRAWING`] is model space.
-/// Rays and construction lines add nothing to a list's extents; with nothing else to frame, the
-/// preview frames their base points.
-pub(crate) fn build_preview(d: &Drawing, name: &str, px: f64) -> Option<DisplayList> {
-    let entities = if name.eq_ignore_ascii_case(CURRENT_DRAWING) { &d.model } else { &d.block(name)?.entities };
-    let mut rough = cadcraft_render::build_entities(d, entities.iter().map(|e| e.as_ref()), &cadcraft_render::Options::default());
-    if rough.bounds.is_empty() {
-        rough.bounds = infinite_frame(&rough);
-        return Some(rough);
-    }
-    let size = rough.bounds.width().max(rough.bounds.height());
-    let opts = cadcraft_render::Options { tolerance: (size / (2.0 * px.max(1.0))).max(1e-9), ..Default::default() };
-    Some(cadcraft_render::build_entities(d, entities.iter().map(|e| e.as_ref()), &opts))
-}
-
+// LAMB (fork): rays and construction lines have no extents of their own.
 /// A frame around the base points of `list`'s rays and construction lines, padded by half their
 /// spread (at least one drawing unit) so each line crosses the preview; empty when it has none.
 fn infinite_frame(list: &DisplayList) -> cadcraft_geom::Bounds2 {
@@ -152,17 +147,17 @@ fn infinite_frame(list: &DisplayList) -> cadcraft_geom::Bounds2 {
     b.expand((b.width() + b.height()).max(2.0) / 2.0)
 }
 
-/// Draw `list` fitted into a box of `size`, or `note` when there is nothing to draw.
-pub(crate) fn draw_preview(ui: &mut egui::Ui, list: Option<&DisplayList>, note: &str, size: egui::Vec2) {
+/// Draw `list` fitted into `rect`, or `note` when there is nothing to draw.
+fn draw_preview(ui: &mut egui::Ui, list: Option<&DisplayList>, note: &str) {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(220.0, 170.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 4.0, t.canvas);
     p.rect_stroke(rect, 4.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     match list.filter(|l| !l.bounds.is_empty() && !l.prims.is_empty()) {
         Some(l) => {
             let b = l.bounds;
-            let inner = rect.shrink(12.0_f32.min(size.min_elem() / 10.0));
+            let inner = rect.shrink(12.0);
             let (w, h) = (b.width().max(1e-9), b.height().max(1e-9));
             let scale = (f64::from(inner.width()) / w).min(f64::from(inner.height()) / h);
             let xf = Xf { rect, center: Vec2::new((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0), scale, twist: 0.0 };
@@ -236,7 +231,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                     } else {
                         String::new()
                     };
-                    draw_preview(ui, list.as_deref(), &note, vec2(220.0, 170.0));
+                    draw_preview(ui, list.as_deref(), &note);
                     ui.add_space(4.0);
                     ui.label(RichText::new(crate::tl!("Description")).color(t.text_dim));
                     let text = if description.is_empty() { "—".to_string() } else { description.clone() };
@@ -334,5 +329,28 @@ fn run(app: &mut CadApp, save: Option<bool>) -> bool {
             app.bedit.error = Some(e);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+
+    #[test]
+    fn a_block_of_rays_and_construction_lines_is_framed_on_their_base_points() {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), Services::default());
+        let r = app.session.execute("ray", &json!({"base": [10, 20], "through": [11, 20]})).unwrap();
+        let x = app.session.execute("xline", &json!({"base": [30, 40], "ver": true})).unwrap();
+        let hs = [r["handle"].as_str().unwrap().to_string(), x["handle"].as_str().unwrap().to_string()];
+        app.session.execute("block", &json!({"name": "Guides", "base": [0, 0], "handles": hs, "keep": "delete"})).unwrap();
+
+        let list = preview(&mut app, "Guides").expect("a preview");
+        assert_eq!(list.prims.len(), 2);
+        let b = list.bounds;
+        for q in [Vec2::new(10.0, 20.0), Vec2::new(30.0, 40.0)] {
+            assert!(b.contains(q), "{q:?} in {b:?}");
+        }
+        assert!(b.width() > 20.0 && b.height() > 20.0, "{b:?}");
     }
 }

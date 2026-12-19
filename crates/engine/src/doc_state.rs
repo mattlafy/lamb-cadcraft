@@ -49,6 +49,8 @@ pub struct DocState {
     /// Ids an adapter attached to the current selection (LAMB fork patch 19, [`travel`]). Session
     /// state, never saved, not in undo snapshots; dies with the selection at the quiet points.
     pub travel: Vec<u64>,
+    /// The user was told that the current UCS is tilted ([`Session::note_tilted_ucs`]).
+    pub ucs_tilted_noted: bool,
     /// What the last erase removed, for OOPS.
     pub(crate) erased: crate::cmd::Erased,
     /// The fonts missing on Windows that a save last named: the next save names them again only
@@ -112,6 +114,7 @@ impl DocState {
             panes: Default::default(),
             picked: None,
             travel: Vec::new(),
+            ucs_tilted_noted: false,
             erased: Default::default(),
             fonts_noted: String::new(),
         }

@@ -216,6 +216,17 @@ impl Session {
         self.tile_rotations().get(a).copied().filter(|r| r.is_finite()).unwrap_or(0.0)
     }
 
+    /// The frame horizontal and vertical mean at the command line (ORTHO, DIMLINEAR), radians: the
+    /// current tile's [`Session::ortho_rotation`] when it is turned, else the current UCS's X axis.
+    pub fn drafting_rotation(&self) -> f64 {
+        let tile = self.ortho_rotation();
+        if tile != 0.0 {
+            return tile;
+        }
+        let ucs = self.input_ucs().rotation();
+        if ucs.is_finite() { ucs } else { 0.0 }
+    }
+
     /// Each tile's space, one per [`Session::model_tiles`] entry and in its order: the current
     /// tile's is the edit space, the others' what they showed when they were last current (Model
     /// after a re-tiling, or when their block is gone).
