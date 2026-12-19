@@ -29,6 +29,7 @@ mod scene3d;
 mod sheet;
 mod spacemouse;
 mod system_animations;
+mod touch_input;
 mod workspace;
 
 use cadcraft_engine::Session;
@@ -116,6 +117,7 @@ impl eframe::App for App {
     /// Apply the desktop-theme fallback, forward raw input to `CadApp`, and capture Tab at the command line.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         follow_desktop(raw, self.desktop_theme.current());
+        self.cad.touch_hook(ctx, raw);
         self.cad.raw_input_hook(ctx, raw);
         cadcraft_ui_egui::cmdline::capture_tab(ctx, raw);
     }
@@ -173,6 +175,7 @@ fn services() -> Services {
         pick_pgp: Some(Box::new(|dir: Option<&str>| {
             file_dialog(&Pick::Pgp(dir.unwrap_or_default().into())).pick_file().map(|p| p.to_string_lossy().to_string())
         })),
+        is_pen: Some(Box::new(touch_input::is_pen)),
     }
 }
 
@@ -600,6 +603,7 @@ fn main() -> eframe::Result {
             if let Some(window) = cc.winit_window().cloned() {
                 app.services.start_pick = Some(sheet::start_pick(window, cc.egui_ctx.clone()));
             }
+            app.touch = cadcraft_ui_egui::touch::TouchMouse::native();
             let (workspace, restored, workspace_error) = workspace::Workspace::load(vars.config_dir.as_deref());
             if let Some(ui) = restored {
                 app.ui = ui;
