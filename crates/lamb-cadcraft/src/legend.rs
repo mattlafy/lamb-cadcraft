@@ -184,6 +184,8 @@ fn label(at: Vec3, value: &str, height: f64) -> EntityKind {
         style: "Standard".into(),
         halign: HAlign::Left,
         valign: VAlign::Middle,
+        backwards: false,
+        upside_down: false,
     })
 }
 

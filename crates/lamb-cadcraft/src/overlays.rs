@@ -203,6 +203,7 @@ pub fn lamb_snaps(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmod
         name: SNAP_NAME,
         viewport: None,
         deferred: None,
+        source: None,
     }));
     hits
 }

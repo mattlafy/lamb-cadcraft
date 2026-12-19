@@ -161,6 +161,8 @@ fn attrib(tag: &str, p: Vec3, height: f64, halign: HAlign, valign: VAlign, value
             style: "Standard".into(),
             halign,
             valign,
+            backwards: false,
+            upside_down: false,
         },
         invisible,
         constant: false,
@@ -239,6 +241,8 @@ fn block_text(p: Vec3, height: f64, valign: VAlign, value: &str) -> EntityKind {
         style: "Standard".into(),
         halign: HAlign::Center,
         valign,
+        backwards: false,
+        upside_down: false,
     })
 }
 

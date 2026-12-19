@@ -138,6 +138,8 @@ fn drawing() -> Result<Drawing, String> {
                 style: "Standard".into(),
                 halign: HAlign::default(),
                 valign: VAlign::default(),
+                backwards: false,
+                upside_down: false,
             }),
         ),
     ));

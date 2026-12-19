@@ -321,6 +321,8 @@ impl Interactive for UnhideView {
                 style: "Standard".into(),
                 halign: HAlign::Left,
                 valign: VAlign::Baseline,
+                backwards: false,
+                upside_down: false,
             };
             let kinds = g.lines.into_iter().chain([EntityKind::Text(label)]);
             out.extend(kinds.map(|kind| Entity { handle: Handle(0), common: common.clone(), kind }));

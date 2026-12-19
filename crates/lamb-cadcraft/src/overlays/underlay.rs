@@ -372,7 +372,7 @@ fn snap_one(d: &Drawing, dp: &DrawingProject<'_>, edit: Id, u: Id, cursor: Vec2,
         osnap(d, &Space::Block(view_block_name(u)), c, ap, UNDERLAY_SNAPS, None, false)
     }?;
     let point = map(dp, u, edit, hit.point)?;
-    Some(SnapHit { point, mode: hit.mode, name: hit.name, viewport: None, deferred: None })
+    Some(SnapHit { point, mode: hit.mode, name: hit.name, viewport: None, deferred: None, source: None })
 }
 
 #[cfg(test)]

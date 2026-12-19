@@ -702,6 +702,7 @@ pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
                 arrow: true,
                 spline: false,
                 style,
+                overrides: Default::default(),
             })
         }
         Shape::Box(a, b) => {

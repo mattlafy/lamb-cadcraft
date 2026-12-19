@@ -36,6 +36,8 @@ fn text(value: &str) -> Text {
         style: "Standard".into(),
         halign: HAlign::Left,
         valign: VAlign::Baseline,
+        backwards: false,
+        upside_down: false,
     }
 }
 
@@ -250,7 +252,7 @@ fn first_viewport_of_a_layout_keeps_its_ext() {
             layer_colors: Vec::new(),
             clip: None,
             on: true,
-            twist: 0.0,
+            ..Viewport::default()
         })
     };
     for id in [2, 3] {

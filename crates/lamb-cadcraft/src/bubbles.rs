@@ -86,6 +86,8 @@ fn attrib(tag: &str, at: Vec3, dy: f64, value: &str, k: f64) -> Attrib {
             style: "Standard".into(),
             halign: HAlign::Center,
             valign: VAlign::Bottom,
+            backwards: false,
+            upside_down: false,
         },
         invisible: false,
         constant: false,

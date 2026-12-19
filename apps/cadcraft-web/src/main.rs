@@ -15,6 +15,8 @@ mod api;
 #[cfg(target_arch = "wasm32")]
 pub mod download;
 #[cfg(target_arch = "wasm32")]
+mod file_providers;
+#[cfg(target_arch = "wasm32")]
 mod host;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -227,6 +229,7 @@ mod web {
             }
 
             self.0.logic(ctx);
+            crate::file_providers::publish(&self.0.file_providers);
             let drawing = self.0.session.state().ok();
             crate::push_title(&mut self.4, drawing.map(|d| d.title.as_str()), drawing.is_some_and(|d| d.is_dirty()), set_page_title);
             // The crate suppresses duplicates, so reporting after every logic callback
@@ -318,6 +321,7 @@ mod web {
                 self.1.take_dropped(ui.ctx());
             }
             self.0.ui(ui);
+            crate::file_providers::publish(&self.0.file_providers);
 
             // CADCRAFT_STAGE_D1_NATIVE_SYNC
             // Publish the command buffer after native keyboard handling.
@@ -405,6 +409,8 @@ mod web {
             groups: cadcraft_io::entity_groups,
             entity: cadcraft_io::entity_from_groups,
         });
+        // ... and one record after an entity's own (an INSERT's ATTRIBs and SEQEND) for `entnext`.
+        cadcraft_engine::cmd::file::set_entity_sub_record(cadcraft_io::entity_sub_record);
         // ... and non-graphic objects (tables, dictionaries, layouts) as DXF records.
         cadcraft_engine::cmd::file::set_object_records(cadcraft_io::object_records);
         // What a DXF before 2007 leaves out for its proxies' string streams (#3229).
@@ -455,6 +461,13 @@ mod web {
                         register_mobile_commands(&cc.egui_ctx);
                         register_mobile_live_input(&cc.egui_ctx);
                         register_mobile_control_keys(&cc.egui_ctx);
+                        // The provider capability is independent of the parent and same-document host modes.
+                        // Avoid two hosts competing for the same Save command.
+                        if app_bridge.is_none() {
+                            if let Err(error) = crate::file_providers::install(app.file_providers.clone(), cc.egui_ctx.clone()) {
+                                log::error!("file provider capability could not be installed: {error:?}");
+                            }
+                        }
                         app.system_languages =
                             web_sys::window().map(|w| w.navigator().languages().iter().filter_map(|v| v.as_string()).collect()).unwrap_or_default();
                         if let Some(profile) = cc.storage.and_then(|s| s.get_string(cadcraft_ui_egui::options::PROFILE_KEY)) {

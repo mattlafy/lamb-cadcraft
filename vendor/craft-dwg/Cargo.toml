@@ -1,4 +1,4 @@
-# vendored from storytold/craft-libs rev 8fa4db64a9bb943520259ea95331a303ba788f21
+# vendored from storytold/craft-libs rev 8678a11602697e0f2e39440dd3df2dc5d7d9a93e
 [package]
 name = "craft-dwg"
 description = "Bounded DWG↔DXF byte bridge with an optional child-process worker"
@@ -10,5 +10,5 @@ repository = "https://github.com/storytold/craft-libs"
 
 # acadrust is used unmodified and only on targets supported by its 0.6.6 platform APIs.
 [target.'cfg(not(all(target_os = "freebsd", target_arch = "aarch64")))'.dependencies]
-acadrust = "=0.6.6"
+acadrust = { git = "https://github.com/storytold/acadrust.git", rev = "468b9d8e317755209020d5d3f2f1c8a76210c47f" }
 log = "0.4"

@@ -1,10 +1,11 @@
 //! FILLET and CHAMFER with polyline segments (#466): two straight segments of one polyline
-//! (with any segments between them on the picked side removed, closing an open polyline when
-//! the corner lies in its gap), or a straight segment of an open polyline with a line or with a
-//! segment of another open polyline, which join into one polyline through the corner.
+//! (adjacent, or with one segment between them, which the corner replaces), or a segment of a
+//! polyline with a line or with another polyline's segment, which joins the polyline. A closed
+//! polyline opens at its first vertex, as in AutoCAD; an arc segment joins at radius 0 where the
+//! other object crosses it.
 
 use cadcraft_doc::{Entity, EntityKind, Handle, LwPolyline};
-use cadcraft_geom::{EPS, Line, PolyVertex, Polyline, Segment, Vec2, Vec3, arc_to_bulge, bulge_to_arc, line_line_infinite};
+use cadcraft_geom::{Circle, EPS, Line, PolyVertex, Polyline, Segment, Vec2, Vec3, arc_to_bulge, bulge_to_arc, line_circle, line_line_infinite};
 
 use super::{curves, other, push_entity, set_kind};
 use crate::cmd::helpers::{arc, line};
@@ -64,19 +65,20 @@ pub(crate) fn picked_segment(segs: &[Segment], p: Vec2) -> Option<usize> {
     })
 }
 
-/// The straight segment nearest `pick`.
-fn picked_line(segs: &[Segment], pick: Vec2) -> Result<(usize, Line)> {
-    let k = picked_segment(segs, pick).ok_or_else(|| other("Select a polyline segment."))?;
-    match segs.get(k) {
-        Some(Segment::Line(l)) => Ok((k, *l)),
-        _ => Err(other("Fillet and chamfer work on straight polyline segments.")),
+/// The plane a line or polyline lies in: its elevation and normal. `None` for a line that is not level.
+fn plane(e: &Entity) -> Option<(f64, Vec3)> {
+    match &e.kind {
+        EntityKind::LwPolyline(p) => Some((p.elevation, e.common.extrusion)),
+        EntityKind::Line(l) => ((l.a.z - l.b.z).abs() <= EPS).then_some((l.a.z, Vec3::Z)),
+        _ => None,
     }
 }
 
 /// One pick against the corner `x`: the picked segment, and whether its trimmed end is the
 /// segment's end vertex (the corner lies ahead of the pick).
 fn pick_side(segs: &[Segment], pick: Vec2, x: Vec2) -> Result<(usize, bool)> {
-    let (k, l) = picked_line(segs, pick)?;
+    let k = picked_segment(segs, pick).ok_or_else(|| other("Select a polyline segment."))?;
+    let Some(Segment::Line(l)) = segs.get(k) else { return Err(other("Fillet and chamfer work on straight polyline segments.")) };
     Ok((k, l.param_of(x) > l.param_of(pick)))
 }
 
@@ -204,80 +206,205 @@ fn same_polyline(
     Ok(Some(h))
 }
 
-/// A polyline's vertices and whether it is closed; a line is an open chain of one segment.
-fn chain(kind: &EntityKind) -> Option<(Vec<PolyVertex>, bool)> {
-    match kind {
-        EntityKind::LwPolyline(p) => Some((p.vertices.clone(), p.closed)),
-        EntityKind::Line(l) => Some((vec![PolyVertex::new(l.a.xy()), PolyVertex::new(l.b.xy())], false)),
-        _ => None,
+/// One side of a corner between two objects: the vertices kept, ordered so the corner comes
+/// after the last, which is the kept end of the picked straight segment.
+struct Run {
+    vs: Vec<PolyVertex>,
+    /// Whether the polyline was turned round to put the corner at its end.
+    reversed: bool,
+}
+
+impl Run {
+    fn inner(&self) -> Vec2 {
+        self.vs.last().map(|v| v.p).unwrap_or_default()
     }
 }
 
-/// The plane a chain lies in: its elevation and normal. `None` for a line that is not level.
-fn plane(e: &Entity) -> Option<(f64, Vec3)> {
-    match &e.kind {
-        EntityKind::LwPolyline(p) => Some((p.elevation, e.common.extrusion)),
-        EntityKind::Line(l) => ((l.a.z - l.b.z).abs() <= EPS).then_some((l.a.z, Vec3::Z)),
-        _ => None,
+/// The run of a line kept on the picked side of the corner `x`.
+fn line_run(ln: Line, pick: Vec2, x: Vec2) -> Run {
+    let keep = if (ln.a - x).dot(pick - x) >= (ln.b - x).dot(pick - x) { ln.a } else { ln.b };
+    Run { vs: vec![PolyVertex::new(keep)], reversed: false }
+}
+
+/// A closed polyline as an open one that starts and ends at its first vertex (the closing
+/// segment becomes the last): joined to another object, AutoCAD opens it there. An open one as
+/// it is.
+fn opened(pl: &LwPolyline) -> LwPolyline {
+    let mut o = pl.clone();
+    if pl.closed
+        && let Some(first) = pl.vertices.first()
+    {
+        o.vertices.push(PolyVertex { bulge: 0.0, ..*first });
+        o.closed = false;
+    }
+    o
+}
+
+/// The picked segment of an open polyline.
+fn picked_seg(pl: &LwPolyline, pick: Vec2) -> Result<(usize, Segment)> {
+    let segs = Polyline { vertices: pl.vertices.clone(), closed: false }.segments();
+    let k = picked_segment(&segs, pick).ok_or_else(|| other("Select a polyline segment."))?;
+    segs.get(k).map(|sg| (k, *sg)).ok_or_else(|| other("Select a polyline segment."))
+}
+
+/// The picked straight segment of an open polyline, as a line.
+fn picked_line(pl: &LwPolyline, pick: Vec2) -> Result<(usize, Line)> {
+    match picked_seg(pl, pick)? {
+        (k, Segment::Line(l)) => Ok((k, l)),
+        _ => Err(other("Fillet and chamfer work on straight polyline segments.")),
     }
 }
 
-/// Two different objects, at least one a polyline, each a line or an open polyline (LAMB fork
-/// patch 31). Each pick keeps its chain from the free end through the pick to the kept end of the
-/// picked segment; everything past the trimmed end goes. The result is one open polyline from the
-/// first pick's free end through the corner, held by the first picked polyline; the other object
-/// is removed.
-fn two_chains(
+/// The run of a polyline kept on the picked side of the corner `x` on its segment `k`: what lies
+/// beyond the corner on the other side goes, as in AutoCAD (an object crossing a segment keeps
+/// the picked part of it and drops the rest of the polyline past the crossing).
+fn pline_run(pl: &LwPolyline, k: usize, seg: Line, pick: Vec2, x: Vec2) -> Run {
+    let toward_start = (seg.a - x).dot(pick - x) >= (seg.b - x).dot(pick - x);
+    if toward_start {
+        Run { vs: pl.vertices.get(..=k).map(<[PolyVertex]>::to_vec).unwrap_or_default(), reversed: false }
+    } else {
+        let tail = pl.vertices.get(k + 1..).unwrap_or_default();
+        Run { vs: curves::reverse_vertices(tail, false), reversed: true }
+    }
+}
+
+/// A straight segment of an open polyline with a line or another open polyline's: the corner
+/// is cut and the other object joins the polyline (`hp`), which keeps its handle and direction.
+#[allow(clippy::too_many_arguments)]
+fn polyline_and_other(
     s: &mut Session,
-    (h1, e1, p1): (Handle, &Entity, Vec2),
-    (h2, e2, p2): (Handle, &Entity, Vec2),
+    (hp, pl, pp): (Handle, &LwPolyline, Vec2),
+    (ho, ko, po): (Handle, &EntityKind, Vec2),
+    polyline_first: bool,
     r: f64,
     chamfer: Option<ChamferDistances>,
     trim: bool,
 ) -> Result<Option<Handle>> {
-    let (Some((v1, c1)), Some((v2, c2))) = (chain(&e1.kind), chain(&e2.kind)) else {
-        return Err(other("Select a line or a polyline."));
+    let pl = &opened(pl);
+    let other_opened = match ko {
+        EntityKind::LwPolyline(op) => Some(opened(op)),
+        _ => None,
     };
-    let (hp, pl) = match (&e1.kind, &e2.kind) {
-        (EntityKind::LwPolyline(p), _) => (h1, p.clone()),
-        (_, EntityKind::LwPolyline(p)) => (h2, p.clone()),
-        _ => return Err(other("Select a polyline.")),
+    let other_seg = match (ko, &other_opened) {
+        (EntityKind::Line(l), _) => (None, Line::new(l.a.xy(), l.b.xy())),
+        (EntityKind::LwPolyline(_), Some(op)) => {
+            let (ok, os) = picked_line(op, po)?;
+            (Some((op, ok)), os)
+        }
+        _ => return Err(other("A polyline fillets or chamfers with a line, or with another segment of itself.")),
     };
-    if c1 || c2 {
-        return Err(other("A closed polyline fillets or chamfers only with another segment of itself."));
-    }
-    match (plane(e1), plane(e2)) {
-        (Some((z1, n1)), Some((z2, n2))) if (z1 - z2).abs() <= EPS && (n1 - n2).len() <= EPS => {}
-        _ => return Err(other("The polylines are not in the same plane.")),
-    }
-    let segs = |v: &[PolyVertex]| Polyline { vertices: v.to_vec(), closed: false }.segments();
-    let (s1, s2) = (segs(&v1), segs(&v2));
-    let ((_, l1), (_, l2)) = (picked_line(&s1, p1)?, picked_line(&s2, p2)?);
-    let x = line_line_infinite(l1.a, l1.b, l2.a, l2.b).map(|r| r.0).ok_or_else(|| other("Lines are parallel."))?;
-    let ((k1, f1), (k2, f2)) = (pick_side(&s1, p1, x)?, pick_side(&s2, p2, x)?);
-    // The first chain arrives at the corner (its trimmed end is vertex ka + 1); the second leaves
-    // it (its trimmed end is vertex kb).
-    let (a, ka) = if f1 { (v1, k1) } else { (curves::reverse_vertices(&v1, false), s1.len() - 1 - k1) };
-    let (b, kb) = if f2 { (curves::reverse_vertices(&v2, false), s2.len() - 1 - k2) } else { (v2, k2) };
-    let (Some(keep1), Some(cut2), Some(keep2)) = (a.get(ka).copied(), b.get(kb).copied(), b.get(kb + 1).copied()) else {
-        return Err(other("Select a polyline segment."));
+    let (other_pl, oseg) = other_seg;
+    let (k, seg) = match picked_seg(pl, pp)? {
+        (k, Segment::Line(l)) => (k, l),
+        (k, Segment::Arc { .. }) => {
+            if r > 1e-12 || chamfer.is_some() {
+                return Err(other("A polyline's arc segment fillets with radius 0 only."));
+            }
+            if !trim {
+                return Ok(None);
+            }
+            return arc_segment_and_other(s, (hp, pl, k, pp), (ho, other_pl, oseg, po));
+        }
+    };
+    let x = line_line_infinite(seg.a, seg.b, oseg.a, oseg.b).map(|r| r.0).ok_or_else(|| other("Lines are parallel."))?;
+    let mine = pline_run(pl, k, seg, pp, x);
+    let theirs = match other_pl {
+        Some((op, ok)) => pline_run(op, ok, oseg, po, x),
+        None => line_run(oseg, po, x),
     };
     let side = |keep: Vec2| ((keep - x).normalized(), keep.dist(x));
-    let c = corner(x, side(keep1.p), side(keep2.p), r, chamfer)?;
+    let c = if polyline_first {
+        corner(x, side(mine.inner()), side(theirs.inner()), r, chamfer)?
+    } else {
+        let c = corner(x, side(theirs.inner()), side(mine.inner()), r, chamfer)?;
+        Corner { t1: c.t2, t2: c.t1, bulge: -c.bulge }
+    };
     if !trim {
         return add_loose(s, hp, &c);
     }
-    let mut out: Vec<PolyVertex> = Vec::with_capacity(ka + b.len() + 2);
-    for v in a.iter().take(ka + 1) {
-        push_point(&mut out, *v);
+    let tmpl = pl.vertices.get(k + 1).copied().unwrap_or_default();
+    let mut vs = mine.vs;
+    if let Some(l) = vs.last_mut() {
+        l.bulge = 0.0;
     }
-    push_point(&mut out, PolyVertex { p: c.t1, bulge: c.bulge, ..keep1 });
-    push_point(&mut out, PolyVertex { p: c.t2, bulge: 0.0, ..cut2 });
-    for v in b.iter().skip(kb + 1) {
-        push_point(&mut out, *v);
+    push_point(&mut vs, PolyVertex { p: c.t1, bulge: c.bulge, ..tmpl });
+    push_point(&mut vs, PolyVertex { p: c.t2, bulge: 0.0, ..tmpl });
+    // The other object's run, from its kept end at the corner out to its far end.
+    let back = curves::reverse_vertices(&theirs.vs, false);
+    for v in back {
+        push_point(&mut vs, if other_pl.is_some() { v } else { PolyVertex { p: v.p, bulge: 0.0, ..tmpl } });
     }
-    set_kind(s, hp, EntityKind::LwPolyline(LwPolyline { vertices: out, closed: false, ..pl }))?;
-    s.doc_mut()?.remove_entity(if hp == h1 { h2 } else { h1 });
+    if mine.reversed {
+        vs = curves::reverse_vertices(&vs, false);
+    }
+    set_kind(s, hp, EntityKind::LwPolyline(LwPolyline { vertices: vs, ..pl.clone() }))?;
+    s.doc_mut()?.remove_entity(ho);
+    Ok(Some(hp))
+}
+
+/// A polyline's arc segment `k` with a line, or another polyline's straight segment, that
+/// crosses it (FILLET with radius 0): the arc is cut where they cross, nearest the picks, and
+/// keeps its picked side; the other object's picked side joins the polyline there. Neither is
+/// extended: a line that misses the arc is refused, as in AutoCAD.
+fn arc_segment_and_other(
+    s: &mut Session,
+    (hp, pl, k, pp): (Handle, &LwPolyline, usize, Vec2),
+    (ho, other_pl, oseg, po): (Handle, Option<(&LwPolyline, usize)>, Line, Vec2),
+) -> Result<Option<Handle>> {
+    let vs = &pl.vertices;
+    let (Some(start), Some(end)) = (vs.get(k).copied(), vs.get(k + 1).copied()) else { return Err(other("Select a polyline segment.")) };
+    let (ar, ccw) = bulge_to_arc(start.p, end.p, start.bulge).ok_or_else(|| other("Select a polyline segment."))?;
+    let total = (4.0 * start.bulge.atan()).abs();
+    let a0 = ar.center.angle_to(start.p);
+    // How far along the arc, from its start in its own direction, a point lies (radians).
+    let along = |q: Vec2| {
+        let d = ar.center.angle_to(q) - a0;
+        let d = if ccw { d } else { -d };
+        d.rem_euclid(std::f64::consts::TAU)
+    };
+    let eps = 1e-9 * (1.0 + total);
+    let x = line_circle(&oseg, &Circle::new(ar.center, ar.radius))
+        .into_iter()
+        .map(|h| h.0)
+        .filter(|q| q.is_finite() && along(*q) > eps && along(*q) < total - eps)
+        .min_by(|a, b| (a.dist(pp) + a.dist(po)).total_cmp(&(b.dist(pp) + b.dist(po))))
+        .ok_or_else(|| other("The line does not cross the polyline's arc segment."))?;
+    let tx = along(x);
+    let sub = |sweep: f64| arc_to_bulge(start.bulge.signum() * sweep);
+    let theirs = match other_pl {
+        Some((op, ok)) => pline_run(op, ok, oseg, po, x),
+        None => line_run(oseg, po, x),
+    };
+    let tmpl = end;
+    let plain = |v: PolyVertex| if other_pl.is_some() { v } else { PolyVertex { p: v.p, bulge: 0.0, ..tmpl } };
+    let mut out: Vec<PolyVertex> = Vec::new();
+    // Where the pick lies along the arc: one a little outside its sweep (within the pick box)
+    // counts at the nearer end, not always at the far one.
+    let picked = {
+        let a = along(pp);
+        if a > total && std::f64::consts::TAU - a < a - total { 0.0 } else { a.min(total) }
+    };
+    if picked <= tx {
+        // Keep the start of the arc: the polyline up to the crossing, then the other object.
+        out.extend(vs.get(..k).unwrap_or_default().iter().copied());
+        out.push(PolyVertex { bulge: sub(tx), ..start });
+        push_point(&mut out, PolyVertex { p: x, bulge: 0.0, ..tmpl });
+        for v in curves::reverse_vertices(&theirs.vs, false) {
+            push_point(&mut out, plain(v));
+        }
+    } else {
+        // Keep the end of the arc: the other object, then the polyline from the crossing on.
+        for v in &theirs.vs {
+            push_point(&mut out, plain(*v));
+        }
+        if let Some(l) = out.last_mut() {
+            l.bulge = 0.0;
+        }
+        push_point(&mut out, PolyVertex { p: x, bulge: sub(total - tx), ..tmpl });
+        out.extend(vs.get(k + 1..).unwrap_or_default().iter().copied());
+    }
+    set_kind(s, hp, EntityKind::LwPolyline(LwPolyline { vertices: out, ..pl.clone() }))?;
+    s.doc_mut()?.remove_entity(ho);
     Ok(Some(hp))
 }
 
@@ -302,10 +429,25 @@ pub(crate) fn fillet_pline(
     if curves::is_locked(s, h1) || curves::is_locked(s, h2) {
         return Err(other("The object is on a locked layer."));
     }
-    let made = match &e1.kind {
-        EntityKind::LwPolyline(pl) if h1 == h2 => same_polyline(s, h1, pl, (p1, p2), r, chamfer, trim)?,
-        _ if h1 != h2 && chain(&e1.kind).is_some() && chain(&e2.kind).is_some() => two_chains(s, (h1, &e1, p1), (h2, &e2, p2), r, chamfer, trim)?,
-        _ => return Err(other("A polyline fillets or chamfers with a line, another polyline, or another segment of itself.")),
+    // LAMB (fork): what lies in another plane doesn't join, rather than being moved into this one.
+    let joins = |k: &EntityKind| matches!(k, EntityKind::Line(_) | EntityKind::LwPolyline(_));
+    if h1 != h2 && joins(&e1.kind) && joins(&e2.kind) {
+        match (plane(&e1), plane(&e2)) {
+            (Some((z1, n1)), Some((z2, n2))) if (z1 - z2).abs() <= EPS && (n1 - n2).len() <= EPS => {}
+            _ => return Err(other("The objects are not in the same plane.")),
+        }
+    }
+    let made = match (&e1.kind, &e2.kind) {
+        (EntityKind::LwPolyline(pl), _) if h1 == h2 => same_polyline(s, h1, pl, (p1, p2), r, chamfer, trim)?,
+        // The first polyline picked keeps the result.
+        (EntityKind::LwPolyline(pl), k) if matches!(k, EntityKind::Line(_) | EntityKind::LwPolyline(_)) => {
+            polyline_and_other(s, (h1, pl, p1), (h2, k, p2), true, r, chamfer, trim)?
+        }
+        (k @ EntityKind::Line(_), EntityKind::LwPolyline(pl)) => polyline_and_other(s, (h2, pl, p2), (h1, k, p1), false, r, chamfer, trim)?,
+        (EntityKind::LwPolyline(_), _) | (_, EntityKind::LwPolyline(_)) => {
+            return Err(other("A polyline fillets or chamfers with a line, or with another segment of itself."));
+        }
+        _ => return Ok(None),
     };
     Ok(Some(made))
 }

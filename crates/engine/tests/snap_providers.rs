@@ -19,7 +19,7 @@ fn provider(_: &Drawing, _: &Space, _: Vec2, _: f64, osmode: u32) -> Vec<SnapHit
     *OSMODE.lock().unwrap() = osmode;
     let pts = POINTS.lock().map(|v| v.clone()).unwrap_or_default();
     // The provider claims a built-in mode; the engine must overwrite it.
-    pts.into_iter().map(|point| SnapHit { point, mode: mode::END, name: "Marker", viewport: None, deferred: None }).collect()
+    pts.into_iter().map(|point| SnapHit { point, mode: mode::END, name: "Marker", viewport: None, deferred: None, source: None }).collect()
 }
 
 fn set(points: &[Vec2]) {

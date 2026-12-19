@@ -322,6 +322,8 @@ fn entity_kind(g: &EntityGeometry, dim_style: &str) -> Option<(EntityKind, Vec<C
                 style: "Standard".into(),
                 halign: HAlign::Left,
                 valign: VAlign::Baseline,
+                backwards: false,
+                upside_down: false,
             }),
             Vec::new(),
             Vec::new(),

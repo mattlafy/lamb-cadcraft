@@ -470,6 +470,8 @@ fn text(at: Vec3, value: &str, height: f64, halign: HAlign) -> Text {
         style: "Standard".into(),
         halign,
         valign: VAlign::Middle,
+        backwards: false,
+        upside_down: false,
     }
 }
 
