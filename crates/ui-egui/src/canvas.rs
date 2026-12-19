@@ -199,6 +199,8 @@ pub struct CanvasState {
     drag_window: bool,
     /// The primary button held down on the canvas ([`track_press`]).
     press: Option<Press>,
+    /// The drawing and space `press` went down in ([`keep_press_on`]).
+    press_on: Option<(u64, cadcraft_doc::Space)>,
     /// The held press is a drag that selects nothing: PICKDRAG 0 (two clicks only) over objects
     /// being selected. Its release is no input.
     drag_ignored: bool,
@@ -1048,6 +1050,17 @@ fn handle_releases(app: &mut CadApp, ui: &egui::Ui, c: &ReleaseContext<'_>) {
         }
         let Some(p) = pick.cursor else { continue };
         click_at(app, c, at, pick, p);
+    }
+}
+
+// LAMB (fork): T733
+/// The drawing and space now on screen (`None`: the Start page): a press that went down on another
+/// is no click or drag here, wherever it is let go.
+pub(crate) fn keep_press_on(app: &mut CadApp, shown: Option<(u64, cadcraft_doc::Space)>) {
+    if app.canvas.press_on != shown {
+        app.canvas.press = None;
+        app.canvas.drag_window = false;
+        app.canvas.press_on = shown;
     }
 }
 

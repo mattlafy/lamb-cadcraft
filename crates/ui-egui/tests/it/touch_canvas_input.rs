@@ -452,3 +452,23 @@ fn touches_of_a_hidden_window_wait_until_it_shows() {
     }
     assert_eq!(clicks, 1, "one tap, one click");
 }
+
+// LAMB (fork): T733
+#[test]
+fn a_press_seen_before_the_start_page_is_no_drag_after_it() {
+    let mut t = Touches::new(true);
+    let at = t.screen_of(Vec2::new(30.0, 70.0));
+    t.web_tap(at);
+    t.frame(vec![press(at, true), touch(1, TouchPhase::Start, at)]);
+    t.frame(vec![press(at, false), Event::PointerGone, touch(1, TouchPhase::End, at)]);
+    while !t.h.ctx.input(|i| i.pointer.primary_down()) {
+        t.frame(Vec::new());
+    }
+    t.h.state_mut().ui.start_tab = true;
+    t.wait(0.2);
+    t.h.state_mut().ui.start_tab = false;
+    t.wait(1.0);
+    t.frame(vec![Event::PointerMoved(at)]);
+    t.wait(0.2);
+    assert!(t.h.state().session.pending_window.is_none(), "no selection window was started");
+}

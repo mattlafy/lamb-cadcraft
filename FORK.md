@@ -78,4 +78,4 @@ upstream rejects it.
 | [#1506](https://github.com/storytold/cadcraft/pull/1506) OFFSETGAPTYPE | `pr/offset-gap-type` | merged |
 | [#1507](https://github.com/storytold/cadcraft/pull/1507) SHAPES facts | `pr/shape-analysis` | merged |
 | [#1508](https://github.com/storytold/cadcraft/pull/1508) Interface scale | `pr/interface-scale` | merged |
-| [#1962](https://github.com/storytold/cadcraft/pull/1962) Touch crosshair | `pr/touch-crosshair` | merged; Pan Mode gates live in patch 22's `handle_releases` (`mobile_pan` on `ReleaseContext`) |
+| [#1962](https://github.com/storytold/cadcraft/pull/1962) Touch crosshair | `pr/touch-crosshair` | merged; `canvas::keep_press_on` (called from `touch_hook`) drops a press of patch 22's tracking when the drawing or space on screen changes (LAMB T733); Pan Mode gates live in patch 22's `handle_releases` (`mobile_pan` on `ReleaseContext`) |
