@@ -109,7 +109,7 @@ fn in_blocks(d: &Drawing, taken: &[Taken], editing: Option<&str>) -> HashSet<Han
 /// doesn't keep it out, and its layout, layer and block are still there.
 fn can_return(d: &Drawing, t: &Taken) -> bool {
     let h = t.entity.handle;
-    h.0 < d.handseed
+    d.gave_out(h)
         // A block definition's own objects are answered by `in_blocks`; one in the space it goes
         // back to is there already.
         && d.space_of(h).is_none_or(|sp| matches!(sp, Space::Block(_)) && sp != t.space)

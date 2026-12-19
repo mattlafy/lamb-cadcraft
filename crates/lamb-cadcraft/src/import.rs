@@ -287,6 +287,7 @@ fn hatch_kind(h: &HatchGeometry, map: &IdMap) -> (EntityKind, bool) {
         origin: Vec2::default(),
         background: None,
         pattern_lines: Vec::new(),
+        pixel_size: Default::default(),
     };
     (EntityKind::Hatch(hatch), associative)
 }

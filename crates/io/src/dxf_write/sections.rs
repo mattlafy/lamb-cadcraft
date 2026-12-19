@@ -13,6 +13,31 @@ use super::{
 use super::{entity_handles, structural_start};
 use cadcraft_render::dim_block_entities;
 
+/// The registered applications: AutoCAD's and CADCraft's own, then one per extension slot key on
+/// any entity or layer.
+fn app_names(d: &Drawing) -> Vec<&str> {
+    let mut apps = vec!["ACAD", dxf_ext::APP, "AcadAnnotative", dxf_ext::LAYER_TRANSPARENCY_APP, dxf_ext::LAYER_DESCRIPTION_APP];
+    let entities = std::iter::once(&d.model).chain(d.layouts.iter().map(|l| &l.entities)).chain(d.blocks.values().map(|b| &b.entities));
+    let exts = entities.flat_map(|s| s.iter().map(|e| &e.common.ext)).chain(d.layers.iter().map(|l| &l.ext));
+    for ext in exts {
+        for (k, _) in dxf_ext::ext_keys(ext) {
+            if !apps.iter().any(|a| a.eq_ignore_ascii_case(k)) {
+                apps.push(k);
+            }
+        }
+    }
+    apps
+}
+
+/// The drawing's extension slots, one XRECORD per key.
+fn ext_xrecords(w: &mut W, d: &Drawing, xrecords: &mut Vec<(Cow<'_, str>, String, Vec<String>)>) {
+    for (key, value) in dxf_ext::ext_keys(&d.ext) {
+        if let Some(chunks) = dxf_ext::ext_chunks(value) {
+            xrecords.push((format!("{}{key}", dxf_ext::EXT_XRECORD_PREFIX).into(), w.h(), chunks));
+        }
+    }
+}
+
 struct TableWritePlan<'a> {
     d: &'a Drawing,
     version: Version,
@@ -193,17 +218,7 @@ fn write_tables(w: &mut W, plan: TableWritePlan<'_>) -> (HashMap<String, String>
             *t = Tag::s(345, h);
         }
     }
-    let mut apps: Vec<&str> = vec!["ACAD", dxf_ext::APP, "AcadAnnotative", dxf_ext::LAYER_TRANSPARENCY_APP, dxf_ext::LAYER_DESCRIPTION_APP];
-    // One registered application per extension slot key on any entity or layer.
-    let entities = std::iter::once(&d.model).chain(d.layouts.iter().map(|l| &l.entities)).chain(d.blocks.values().map(|b| &b.entities));
-    let exts = entities.flat_map(|s| s.iter().map(|e| &e.common.ext)).chain(d.layers.iter().map(|l| &l.ext));
-    for ext in exts {
-        for (k, _) in dxf_ext::ext_keys(ext) {
-            if !apps.iter().any(|a| a.eq_ignore_ascii_case(k)) {
-                apps.push(k);
-            }
-        }
-    }
+    let apps = app_names(d);
     let th = table_head(w, "APPID", apps.len());
     for app in apps {
         record_head(w, "APPID", &th, "AcDbRegAppTableRecord");
@@ -391,6 +406,8 @@ fn write_classes(w: &mut W, d: &Drawing, cx: &Ctx, every: &[&Entity], wipeout_va
         classes.push(("IMAGE", "AcDbRasterImage", 127, true));
         classes.push(("IMAGEDEF", "AcDbRasterImageDef", 0, false));
         classes.push(("IMAGEDEF_REACTOR", "AcDbRasterImageDefReactor", 1, false));
+    }
+    if cx.images.vars.is_some() {
         classes.push(("RASTERVARIABLES", "AcDbRasterVariables", 0, false));
     }
     classes.push(("SCALE", "AcDbScale", 0, false));
@@ -759,8 +776,10 @@ fn write_root_group_objects(
     if !cx.images.is_empty() {
         w.s(3, "ACAD_IMAGE_DICT");
         w.s(350, cx.images.dict.clone());
+    }
+    if let Some((handle, _)) = &cx.images.vars {
         w.s(3, "ACAD_IMAGE_VARS");
-        w.s(350, cx.images.vars.clone());
+        w.s(350, handle);
     }
     w.s(3, "ACAD_LAYOUT");
     w.s(350, layout_dict.clone());
@@ -987,6 +1006,14 @@ fn fresh_dim_name(d: &Drawing, n: &mut usize) -> String {
 
 type DimDef = (String, String, Vec<Entity>);
 
+/// Whether `e` lies in a layout's paper space (a negative DIMLFAC applies there only). An object
+/// in a block definition is in no space, so it counts as model space: one `*D` block serves every
+/// insert of the definition. The renderer goes by the space of the insert instead, so for a
+/// dimension in a block inserted on a layout the two can differ.
+fn in_paper(d: &Drawing, e: &Entity) -> bool {
+    d.space_of(e.handle).is_some_and(|s| s.is_paper())
+}
+
 /// An annotative dimension's blocks, one per annotation scale (its default scale's is the
 /// dimension's own); `None` when it has no scales.
 fn annotative_dimension_blocks(
@@ -1005,7 +1032,7 @@ fn annotative_dimension_blocks(
     for s in &scales {
         let at = crate::dxf_anno::at_scale(e, s.factor());
         let EntityKind::Dimension(sdm) = &at.kind else { continue };
-        let ents = dim_block_entities(d, sdm, &e.common.layer);
+        let ents = dim_block_entities(d, sdm, &e.common.layer, in_paper(d, e));
         let name = fresh_dim_name(d, n);
         dim_defs.push((name.clone(), w.h(), ents));
         names.push(name);
@@ -1084,16 +1111,17 @@ fn dimension_block_definitions(
                     Some(b) if !b.entities.is_empty() => {
                         ents = b.entities.iter().map(|x| x.as_ref().clone()).collect();
                         reused_handles.extend(ents.iter().map(|x| x.handle).filter(|h| h.0 != 0));
+                        cx.dim_blocks_as_read.insert(e.handle);
                         b.name.clone()
                     }
                     Some(b) => {
-                        let mut fresh = dim_block_entities(d, dm, &e.common.layer);
+                        let mut fresh = dim_block_entities(d, dm, &e.common.layer, in_paper(d, e));
                         reuse_handles(&mut fresh, b, &mut reused_handles);
                         ents = fresh;
                         b.name.clone()
                     }
                     None => {
-                        ents = dim_block_entities(d, dm, &e.common.layer);
+                        ents = dim_block_entities(d, dm, &e.common.layer, in_paper(d, e));
                         fresh_dim_name(d, &mut n)
                     }
                 };
@@ -1281,8 +1309,10 @@ pub(super) fn tags_kept_for(
         .collect();
     let mut arrow_defs = arrow_block_definitions(d, &every, &user_blocks, &mut w, &mut cx);
     let mut table_defs = table_block_definitions(d, &every, &mut w, &mut cx);
-    // Image definitions (IMAGEDEF objects) of raster images anywhere in the drawing.
-    cx.images = crate::dxf_image::plan(every.iter().copied(), || w.h());
+    // Image definitions (IMAGEDEF objects) of raster images anywhere in the drawing, and the
+    // drawing's IMAGEFRAME, which the RASTERVARIABLES object holds.
+    let image_frame = d.header.get("IMAGEFRAME").map(|value| value.as_i64().unwrap_or(1));
+    cx.images = crate::dxf_image::plan(every.iter().copied(), image_frame, || w.h());
     cx.mlines = crate::dxf_mline::plan(d, every.iter().copied(), || w.h());
     plan_dimension_associations(d, &all_spaces, &mut w, &mut cx);
     let default_table_style = [TableStyle::default()];
@@ -1323,12 +1353,7 @@ pub(super) fn tags_kept_for(
     if let Some(chunks) = dxf_ext::anno_chunks(d, contexts) {
         xrecords.push((dxf_ext::ANNOTATION_KEY.into(), w.h(), chunks));
     }
-    // The drawing's extension slots, one XRECORD per key.
-    for (key, value) in dxf_ext::ext_keys(&d.ext) {
-        if let Some(chunks) = dxf_ext::ext_chunks(value) {
-            xrecords.push((format!("{}{key}", dxf_ext::EXT_XRECORD_PREFIX).into(), w.h(), chunks));
-        }
-    }
+    ext_xrecords(&mut w, d, &mut xrecords);
     // The annotation scale list: the ACAD_SCALELIST dictionary of SCALE objects.
     let scale_dict = w.h();
     // Only a drawing that holds WIPEOUTFRAME (set, or read from a file) gets the object. The DXF

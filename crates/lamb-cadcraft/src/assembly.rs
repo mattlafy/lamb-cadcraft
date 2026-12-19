@@ -4565,6 +4565,7 @@ pub(crate) mod tests {
             origin: Vec2::new(0.0, 0.0),
             background: None,
             pattern_lines: vec![],
+            pixel_size: Default::default(),
         }
     }
 

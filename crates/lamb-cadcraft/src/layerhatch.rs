@@ -177,6 +177,7 @@ pub(crate) fn layer_fills(d: &Drawing, view: Id) -> std::result::Result<Vec<(Str
                 origin: Vec2::default(),
                 background: None,
                 pattern_lines: Vec::new(),
+                pixel_size: Default::default(),
             };
             out.push((layer.name.clone(), hatch));
         }

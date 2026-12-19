@@ -171,6 +171,7 @@ mod tests {
             origin: Vec2::ZERO,
             background: None,
             pattern_lines: Vec::new(),
+            pixel_size: Default::default(),
         }
     }
 
