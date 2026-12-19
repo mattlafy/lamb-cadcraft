@@ -136,6 +136,9 @@ struct Builder<'a> {
     opts: &'a Options,
     /// Plotting: skip layers marked "do not plot".
     plotting: bool,
+    /// Selection-only: keep what an object draws straight and leave curves out, rather than
+    /// drawing their chords (see [`build_straight_entities_in_viewport`]).
+    straight: bool,
     /// The plot style table drawn with.
     styles: Option<&'a plotstyle::Styler>,
     /// Named plot style (table index) of the entity being drawn.
@@ -645,6 +648,7 @@ impl<'a> Builder<'a> {
             list,
             opts: self.opts,
             plotting: self.plotting,
+            straight: self.straight,
             styles: self.styles,
             named: self.named,
             shared_budget: self.shared_budget,
@@ -793,8 +797,8 @@ pub use dim_block::dim_block_entities;
 pub use dim_draw::{dim_text, dimension_in, dimension_in_space};
 pub use display::{DImage, DPrim, DisplayList, Kind, MAX_TRANSPARENCY, NO_LAYER, PlotText, VIEWPORT_CONTENT, alpha};
 pub use pipeline::{
-    DisplayKind, Options, OverlayProvider, build, build_entities, build_entities_in_viewport, build_plot, bump_overlays, overlays,
-    overlays_generation, register_display_kind, register_overlay_provider,
+    DisplayKind, Options, OverlayProvider, build, build_entities, build_entities_in_viewport, build_plot, build_straight_entities_in_viewport,
+    bump_overlays, overlays, overlays_generation, register_display_kind, register_overlay_provider,
 };
 use props::{default_lineweight, resolve_common};
 use text_entity::text_style;

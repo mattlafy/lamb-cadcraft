@@ -1,11 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use cadcraft_doc::EntityKind;
 use cadcraft_geom::Vec3;
 
-use super::{
-    Entity, EntityKind, Handle, HashMap, Mat3, Result, Session, Value, Vec2, bad, bool_or, erase_kept, f64_req, hatch, json, point_param, point_req,
-    targets,
-};
+use super::{Entity, Handle, Mat3, Result, Session, Value, Vec2, bad, bool_or, erase_kept, f64_req, json, point_param, point_req, targets};
 
 // ---------------- core operations ----------------
 
@@ -137,8 +135,8 @@ fn edit_entities(s: &mut Session, hs: &[Handle], copy: bool, edit: impl Fn(&mut 
     }
     let d = s.doc_mut()?;
     let mut out = Vec::new();
-    // Copies: originals with their copies, in order, and the copied hatches, so a hatch copied together with
-    // its boundary follows the copied boundary.
+    // Each original with its copy, and the copied hatches, so a hatch copied together with its
+    // boundary follows the copied boundary.
     let mut copies: Vec<(Handle, Handle)> = Vec::new();
     let mut hatches = Vec::new();
     let mut seen = HashSet::new();
@@ -175,7 +173,7 @@ fn edit_entities(s: &mut Session, hs: &[Handle], copy: bool, edit: impl Fn(&mut 
     let by_original: HashMap<Handle, Handle> = if hatches.is_empty() { HashMap::new() } else { copies.iter().copied().collect() };
     for h in hatches {
         let Some(EntityKind::Hatch(mut x)) = d.entity(h).map(|e| e.kind.clone()) else { continue };
-        if hatch::remap_copied_sources(&mut x, &by_original) {
+        if crate::cmd::hatch::remap_copied_sources(&mut x, &by_original) {
             d.modify_entity(h, |e| e.kind = EntityKind::Hatch(x))?;
         }
     }

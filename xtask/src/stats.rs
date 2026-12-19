@@ -159,7 +159,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn walk_does_not_follow_directory_symlinks() {
-        use super::walk;
         use std::os::unix::fs::symlink;
         let base = fresh_dir("xtask");
         let real = base.join("real");
