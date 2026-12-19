@@ -1603,7 +1603,7 @@ fn glyphs_outside_the_view_are_left_out_of_screen_builds_only() {
     assert_eq!(tris(&near), all, "a view over the text keeps it");
     let far = Options { view: Some(Bounds2::new(Vec2::new(100.0, 100.0), Vec2::new(110.0, 110.0))), ..Options::default() };
     assert_eq!(tris(&far), 0, "a view far from the text leaves its glyphs out");
-    // A plot leaves out only whole objects the window misses (PR #1470): one it touches keeps every
+    // A plot leaves out only whole objects the window misses: one it touches keeps every
     // glyph, the ones outside the window too.
     let corner = Options { view: Some(Bounds2::new(Vec2::new(-1.0, -1.0), Vec2::new(0.1, 0.1))), ..Options::default() };
     let plot = build_plot(&d, &Space::Model, &corner);

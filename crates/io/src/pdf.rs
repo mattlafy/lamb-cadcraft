@@ -44,6 +44,8 @@ mod outline;
 
 /// PDF points per millimetre.
 const PT_PER_MM: f64 = 72.0 / 25.4;
+/// The widest lineweight an object or a plot style can have.
+const MAX_LINEWEIGHT_MM: f64 = 2.11;
 /// Largest sheet side we accept, in millimetres (PDF viewers cap pages at 200 inches anyway).
 const MAX_SHEET_MM: f64 = 5080.0;
 /// Most sheets (pages) in one file.
@@ -688,15 +690,9 @@ fn sheet(d: &Drawing, space: &Space, o: &PdfOptions, links_to: &[(Handle, String
     let tolerance = if tol.is_finite() && tol > 0.0 { tol } else { ropts.tolerance };
     // Relative point sizes follow the plotted window (else the extents).
     let view_height = window.map(|w| w.height()).unwrap_or(0.0);
-    // A window plot builds only what reaches the part of the drawing that lands on the page.
-    let view = window.and_then(|w| {
-        let s = plot_scale(&w, &sheet, fit, o.scale);
-        if !(s.is_finite() && s > 0.0) {
-            return None;
-        }
-        let (from, to) = placement(space, &w, fit, &sheet, o);
-        Some(Bounds2::new(from + (sheet.printable.min - to) / s, from + (sheet.printable.max - to) / s))
-    });
+    // A window plot shows only the window ([`paper::plot_area`]), so it builds only what reaches it,
+    // with room for half the widest lineweight.
+    let view = window.map(|w| w.expand(MAX_LINEWEIGHT_MM / 2.0 / unit_mm / est)).filter(|v| v.min.is_finite() && v.max.is_finite());
     let list = cadcraft_render::build_plot(d, space, &cadcraft_render::Options { tolerance, view_height, view, ..ropts });
     let b = window.unwrap_or(list.bounds);
     let s = plot_scale(&b, &sheet, fit, o.scale);
