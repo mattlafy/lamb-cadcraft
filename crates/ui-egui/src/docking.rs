@@ -694,7 +694,7 @@ pub fn show(app: &mut crate::CadApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Compact layout for narrow WebAssembly viewports, including Android.
+/// Compact layout for phones, shown on any host when [`crate::CadApp::phone_layout`] is on.
 ///
 /// The desktop docking layout is kept intact. Mobile panels appear
 /// above the drawing and can be expanded or collapsed independently

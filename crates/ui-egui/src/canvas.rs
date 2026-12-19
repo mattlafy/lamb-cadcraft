@@ -457,12 +457,10 @@ fn handle_touch_navigation(app: &mut CadApp, nav: &Navigation<'_>, fingers: Opti
 
 /// CADCRAFT_MOBILE_PAN_MODE
 /// In mobile Pan Mode, one-finger primary dragging navigates the viewport instead of selecting or
-/// placing CAD entities. Returns whether Pan Mode is on.
+/// placing CAD entities. Returns whether Pan Mode is on: only in the phone layout, whose row holds
+/// its button.
 fn handle_mobile_pan(app: &mut CadApp, ui: &egui::Ui, response: &egui::Response, scale: f64) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    let mobile_pan = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("cadcraft-mobile-pan-enabled")).unwrap_or(false));
-    #[cfg(not(target_arch = "wasm32"))]
-    let mobile_pan = false;
+    let mobile_pan = app.phone_layout() && ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("cadcraft-mobile-pan-enabled")).unwrap_or(false));
 
     if mobile_pan {
         let delta = ui.input(|i| i.pointer.delta());

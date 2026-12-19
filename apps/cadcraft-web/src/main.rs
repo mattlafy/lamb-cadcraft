@@ -467,11 +467,9 @@ mod web {
                         cadcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                         // Embedded, the host sends the drawing: start on the Start tab, not Drawing1.
                         let session = if app_bridge.is_some() { Session::empty() } else { Session::new() };
-                        cc.egui_ctx.data_mut(|d| {
-                            d.insert_temp(egui::Id::unique("cadcraft-mobile-mode"), query_param("mobile").as_deref() == Some("1"));
-                        });
                         let control = crate::api::install(cc.egui_ctx.clone());
                         let mut app = CadApp::new(session, services()).with_control(control);
+                        app.set_phone_default(query_param("mobile").as_deref() == Some("1"));
                         register_mobile_commands(&cc.egui_ctx);
                         register_mobile_live_input(&cc.egui_ctx);
                         register_mobile_control_keys(&cc.egui_ctx);

@@ -52,6 +52,7 @@ mod page_setup_custom_size;
 mod page_setup_paper_units;
 mod parameters_rename;
 mod pdf_import_dialog;
+mod phone_layout;
 mod pickdrag;
 mod press_first_clicks;
 mod properties_described;

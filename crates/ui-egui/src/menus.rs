@@ -98,6 +98,7 @@ pub const UI_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     ("ui.toggle.quickcalc", "QuickCalc", &["Window", "QuickCalc"], Some("Cmd+8")),
     ("ui.panel.quickcalc", "QuickCalc", &[], None),
     ("ui.toggle.systemcursor", "Show System Cursor", &["View", "Accessibility", "Show System Cursor"], None),
+    ("ui.toggle.phonelayout", "Phone Layout", &["View", "Phone Layout"], None), // LAMB (fork): T736
     ("ui.animations.system", "Use System Setting", &["View", "Accessibility", "Animation Effects", "Use System Setting"], None),
     ("ui.animations.on", "On", &["View", "Accessibility", "Animation Effects", "On"], None),
     ("ui.animations.off", "Off", &["View", "Accessibility", "Animation Effects", "Off"], None),
@@ -333,6 +334,13 @@ fn run_ui_toggle_command(app: &mut CadApp, id: &str, params: &Value) -> Option<R
         }
         "ui.toggle.systemcursor" => {
             toggle(&mut app.ui.system_cursor, params);
+            Ok(Value::Null)
+        }
+        // LAMB (fork): T736. From then on the user's choice, whatever the host's default.
+        "ui.toggle.phonelayout" => {
+            let mut on = app.phone_layout();
+            toggle(&mut on, params);
+            app.ui.phone_layout = Some(on);
             Ok(Value::Null)
         }
         "ui.toggle.viewcube" => {

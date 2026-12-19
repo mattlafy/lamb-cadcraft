@@ -135,6 +135,9 @@ pub struct UiState {
     /// pointer"), screen readers, recorders and remote desktops track the system cursor and lose it
     /// when it is hidden. Off unless the host defaults to it ([`CadApp::set_system_cursor_default`]).
     pub system_cursor: bool,
+    /// LAMB (fork, T736): the user's choice of the phone layout ([`docking::show_mobile`]); `None`
+    /// follows the host ([`CadApp::set_phone_default`]).
+    pub phone_layout: Option<bool>,
     /// "Drafting" or "Modeling".
     pub toolset_tab: String,
     pub collapsed_groups: Vec<String>,
@@ -235,6 +238,7 @@ impl Default for UiState {
             show_layer_list: false,
             palette_layer_rename: None,
             system_cursor: false,
+            phone_layout: None,
             toolset_tab: "Drafting".into(),
             collapsed_groups: Vec::new(),
             hidden_tools: Vec::new(),
@@ -329,6 +333,8 @@ pub struct CadApp {
     pub system_animations: Option<bool>,
     /// What `ui.system_cursor` goes back to when the interface is reset ([`Self::set_system_cursor_default`]).
     pub system_cursor_default: bool,
+    /// LAMB (fork, T736): the layout when `ui.phone_layout` is `None` ([`Self::set_phone_default`]).
+    pub phone_default: bool,
     /// Whether the host has a native menu bar: off where the menus stay in the window
     /// ([`Self::set_native_menus`]).
     pub native_menus: bool,
@@ -478,6 +484,7 @@ impl CadApp {
             system_languages: Vec::new(),
             system_animations: None,
             system_cursor_default: false,
+            phone_default: false,
             native_menus: cfg!(target_os = "macos"),
             session,
             ui: UiState::default(),
@@ -873,6 +880,9 @@ impl CadApp {
         if !self.ui.shortcuts.is_empty() {
             prefs["shortcuts"] = json!(self.ui.shortcuts);
         }
+        if let Some(on) = self.ui.phone_layout {
+            prefs["phoneLayout"] = json!(on);
+        }
         prefs.to_string()
     }
 
@@ -925,6 +935,9 @@ impl CadApp {
         if let Some(keys) = v.get("shortcuts").filter(|k| k.is_object()) {
             self.ui.shortcuts = keys::from_prefs(keys);
         }
+        if let Some(on) = v.get("phoneLayout").and_then(Value::as_bool) {
+            self.ui.phone_layout = Some(on);
+        }
     }
 
     /// Whether the window may answer a request for the system clipboard (Edit > Paste) later than
@@ -940,6 +953,17 @@ impl CadApp {
         if on {
             self.ui.system_cursor = true;
         }
+    }
+
+    /// LAMB (fork, T736): whether this host shows the phone layout until the user chooses; a saved
+    /// choice wins over it.
+    pub fn set_phone_default(&mut self, on: bool) {
+        self.phone_default = on;
+    }
+
+    /// LAMB (fork, T736): whether the phone layout is shown: the user's choice, else the host's default.
+    pub fn phone_layout(&self) -> bool {
+        self.ui.phone_layout.unwrap_or(self.phone_default)
     }
 
     /// Tell the interface whether the host has a native menu bar. Where it has none, the
@@ -1448,7 +1472,7 @@ impl CadApp {
         self.canvas.esc_used = false;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
             if has_doc {
-                if cfg!(target_arch = "wasm32") && ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("cadcraft-mobile-mode")).unwrap_or(false)) {
+                if self.phone_layout() {
                     docking::show_mobile(self, ui);
                 } else {
                     docking::show(self, ui);
