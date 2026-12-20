@@ -13,6 +13,8 @@ use cadcraft_ui_egui::phone::{FieldState, HostEvent, Keyboard};
 use egui::{Key, Modifiers};
 use serde::{Deserialize, Serialize};
 
+use crate::documents::Answer;
+
 /// A message from Kotlin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -42,6 +44,17 @@ pub enum ToRust {
     },
     /// The system bars, display cutout and keyboard together, in physical pixels.
     Insets { left: f32, top: f32, right: f32, bottom: f32 },
+    /// T740: the document chosen for request `id`, copied to `path`; `writable` when it can be written back.
+    Picked { id: u64, path: String, uri: String, writable: bool },
+    /// T740: request `id`'s dialog was cancelled or failed.
+    Cancelled { id: u64 },
+    /// T740: publish `id` finished.
+    Published {
+        id: u64,
+        ok: bool,
+        #[serde(default)]
+        error: String,
+    },
 }
 
 /// A message to Kotlin.
@@ -50,6 +63,14 @@ pub enum ToRust {
 pub enum ToKotlin {
     /// What the field should hold, and what to do with the keyboard (`show`, `hide` or nothing).
     Field { text: String, caret: usize, rev: u64, keyboard: Option<String>, paste: bool },
+    /// T740: `ACTION_OPEN_DOCUMENT` for request `id`; the copy goes in `dir`. `kind`: `drawing`, `lisp`, `pgp`.
+    #[serde(rename = "pickOpen")]
+    PickOpen { id: u64, kind: String, dir: String },
+    /// T740: `ACTION_CREATE_DOCUMENT` named `name` for request `id`; the app writes `dir/<the name chosen>`.
+    #[serde(rename = "pickSave")]
+    PickSave { id: u64, name: String, dir: String },
+    /// T740: copy the file at `path` over the document `uri` (mode `"wt"`), answering `published`.
+    Publish { id: u64, path: String, uri: String },
 }
 
 /// What a message from Kotlin means to the app.
@@ -58,6 +79,8 @@ pub enum Incoming {
     Host(HostEvent),
     /// Safe-area insets in physical pixels, `[left, top, right, bottom]`; [`points`] makes them egui's.
     Insets([f32; 4]),
+    /// T740: an answer about a document request or publish.
+    Document(crate::documents::Answer),
 }
 
 /// The characters before the `units`-th UTF-16 unit of `text`.
@@ -102,6 +125,9 @@ pub fn parse(json: &str) -> Option<Incoming> {
         ToRust::Shown { on } => Incoming::Host(HostEvent::Shown(on)),
         ToRust::Paste { text } => Incoming::Host(HostEvent::Paste(text)),
         ToRust::Insets { left, top, right, bottom } => Incoming::Insets([left, top, right, bottom]),
+        ToRust::Picked { id, path, uri, writable } => Incoming::Document(Answer::Picked { id, path, uri, writable }),
+        ToRust::Cancelled { id } => Incoming::Document(Answer::Cancelled { id }),
+        ToRust::Published { id, ok, error } => Incoming::Document(Answer::Published { id, ok, error }),
     })
 }
 
@@ -153,7 +179,7 @@ mod tests {
     fn host(json: &str) -> Option<HostEvent> {
         match parse(json)? {
             Incoming::Host(e) => Some(e),
-            Incoming::Insets(_) => None,
+            Incoming::Insets(_) | Incoming::Document(_) => None,
         }
     }
 
@@ -167,6 +193,9 @@ mod tests {
             ToRust::Shown { on: true },
             ToRust::Paste { text: "10,20".into() },
             ToRust::Insets { left: 0.0, top: 63.0, right: 0.0, bottom: 840.0 },
+            ToRust::Picked { id: 4, path: "/d/docs/0/a.dxf".into(), uri: "content://a".into(), writable: true },
+            ToRust::Cancelled { id: 5 },
+            ToRust::Published { id: 6, ok: false, error: "denied".into() },
         ];
         for m in all {
             let json = serde_json::to_string(&m).unwrap_or_default();
@@ -176,6 +205,14 @@ mod tests {
         let json = serde_json::to_string(&field).unwrap_or_default();
         assert_eq!(serde_json::from_str::<ToKotlin>(&json).ok(), Some(field));
         assert!(json.contains(r#""type":"field""#), "{json}");
+        let open = serde_json::to_string(&ToKotlin::PickOpen { id: 1, kind: "drawing".into(), dir: "/d".into() }).unwrap_or_default();
+        assert!(open.contains(r#""type":"pickOpen""#), "{open}");
+        let save = serde_json::to_string(&ToKotlin::PickSave { id: 1, name: "a.pdf".into(), dir: "/d".into() }).unwrap_or_default();
+        assert!(save.contains(r#""type":"pickSave""#), "{save}");
+        assert_eq!(
+            parse(r#"{"type":"published","id":3,"ok":true}"#),
+            Some(Incoming::Document(Answer::Published { id: 3, ok: true, error: String::new() }))
+        );
     }
 
     #[test]

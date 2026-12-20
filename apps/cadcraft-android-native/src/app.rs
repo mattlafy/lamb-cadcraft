@@ -1,15 +1,18 @@
 //! The Android side: the entry point, the engine's file formats, and the eframe app.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use cadcraft_engine::Session;
 use cadcraft_engine::cmd::{exchange, file};
 use cadcraft_ui_egui::touch::TouchMouse;
-use cadcraft_ui_egui::{CadApp, Services, framework};
+use cadcraft_ui_egui::{CadApp, Pick, Services, framework};
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
 use winit::platform::android::activity::AndroidApp;
 
 use crate::bridge::{self, Incoming};
+use crate::documents::{self, Documents, Out};
 use crate::jni_glue;
 
 /// Where Android starts the app: GameActivity's glue looks this name up in the library the manifest
@@ -34,6 +37,8 @@ fn run(android: AndroidApp) -> eframe::Result {
     let languages = crate::system_languages(config.language(), config.country());
     // A global reference to the activity, valid while `android_main` runs.
     let activity = android.activity_as_ptr();
+    // `files`: picked documents are copied into `docs/` there.
+    let data = android.internal_data_path();
     let options = eframe::NativeOptions { android_app: Some(android), wgpu_options: wgpu_options(), ..Default::default() };
     eframe::run_native(
         "CADCraft",
@@ -42,7 +47,8 @@ fn run(android: AndroidApp) -> eframe::Result {
             // One window, as in the browser: panels never open windows of their own.
             framework::install_headless(&cc.egui_ctx);
             jni_glue::set_context(&cc.egui_ctx);
-            let mut app = CadApp::new(Session::new(), Services::default());
+            let docs = data.map(|d| Rc::new(RefCell::new(Documents::load(&d))));
+            let mut app = CadApp::new(Session::new(), services(docs.clone(), activity));
             app.set_phone_default(true);
             app.touch = TouchMouse::native();
             app.system_languages = languages;
@@ -51,7 +57,12 @@ fn run(android: AndroidApp) -> eframe::Result {
             if let Some(rs) = &cc.wgpu_render_state {
                 app.set_wgpu(rs, None);
             }
-            Ok(Box::new(Shell { app, activity, insets: [0.0; 4], sent: None }))
+            let mut shell = Shell { app, activity, insets: [0.0; 4], sent: None, docs };
+            // Publishes a stop cut short, and clean-up of copies nothing needs.
+            let keep = shell.app.ui.recent_files.clone();
+            let out = shell.docs.as_ref().map(|d| d.borrow_mut().start(&keep)).unwrap_or_default();
+            shell.act(out);
+            Ok(Box::new(shell))
         }),
     )
 }
@@ -80,6 +91,46 @@ struct Shell {
     insets: [f32; 4],
     /// The last `field` message sent to Kotlin.
     sent: Option<String>,
+    /// T740: picked documents; `None` when Android gave no data folder (then there are no dialogs).
+    docs: Option<Rc<RefCell<Documents>>>,
+}
+
+/// The host services: Android's document dialogs (T740), shown with `start_pick`. The synchronous
+/// pickers only say which dialogs there are.
+fn services(docs: Option<Rc<RefCell<Documents>>>, activity: *mut std::ffi::c_void) -> Services {
+    let Some(docs) = docs else { return Services::default() };
+    let activity = activity as usize;
+    Services {
+        pick_open: Some(Box::new(|| None)),
+        pick_save: Some(Box::new(|_: &str| None)),
+        pick_lisp: Some(Box::new(|_: &str| None)),
+        pick_pgp: Some(Box::new(|_: Option<&str>| None)),
+        start_pick: Some(Box::new(move |pick: Pick, done| {
+            let message = docs.borrow_mut().request(&pick, done);
+            send(activity as *mut std::ffi::c_void, &message);
+        })),
+        ..Services::default()
+    }
+}
+
+/// Send `message` to `MainActivity.hostCommand`.
+fn send(activity: *mut std::ffi::c_void, message: &bridge::ToKotlin) {
+    match serde_json::to_string(message) {
+        Ok(json) => jni_glue::host_command(activity, &json),
+        Err(e) => log::error!("Documents: {e}"),
+    }
+}
+
+impl Shell {
+    /// Do what [`Documents`] asks.
+    fn act(&mut self, out: Vec<Out>) {
+        for o in out {
+            match o {
+                Out::Send(m) => send(self.activity, &m),
+                Out::Status(s) => self.app.set_status(s),
+            }
+        }
+    }
 }
 
 impl eframe::App for Shell {
@@ -97,6 +148,10 @@ impl eframe::App for Shell {
             match bridge::parse(&json) {
                 Some(Incoming::Host(event)) => self.app.phone_event(event),
                 Some(Incoming::Insets(px)) => self.insets = px,
+                Some(Incoming::Document(answer)) => {
+                    let out = self.docs.as_ref().map(|d| d.borrow_mut().answer(answer)).unwrap_or_default();
+                    self.act(out);
+                }
                 None => {}
             }
         }
@@ -119,6 +174,9 @@ impl eframe::App for Shell {
         self.app.guarded_ui(&mut inside);
         // The activity's field opens the keyboard; winit's own text input would open a second one.
         ctx.output_mut(|o| o.ime = None);
+        // Saves run on this thread, so a mapped file changed by now is finished: put it back (T740).
+        let out = self.docs.as_ref().map(|d| d.borrow_mut().poll(documents::stamp_of)).unwrap_or_default();
+        self.act(out);
         let state = self.app.take_field_state(&ctx);
         if let Some(json) = bridge::to_send(&mut self.sent, &state) {
             jni_glue::host_command(self.activity, &json);

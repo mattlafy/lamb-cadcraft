@@ -1,5 +1,6 @@
 package org.cadcraft.android
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -19,9 +20,12 @@ import org.json.JSONObject
  * LAMB T739: the activity also holds [CommandField], the text field the keyboard types into, and
  * reports the system bars and the keyboard, which the app keeps clear of. One JSON message each way:
  * [nativeEvent] to the app, [hostCommand] from it (src/bridge.rs has both).
+ *
+ * LAMB T740: [Documents] shows Android's document dialogs and writes saves back.
  */
 class MainActivity : GameActivity() {
     private lateinit var field: CommandField
+    private val documents = Documents(this, ::send)
     private var imeShown = false
 
     /** One message to the app (src/jni_glue.rs). */
@@ -98,8 +102,18 @@ class MainActivity : GameActivity() {
     fun hostCommand(json: String) {
         runOnUiThread {
             val message = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
-            if (message.optString("type") == "field") field.apply(message, ::keyboard)
+            if (message.optString("type") == "field") {
+                field.apply(message, ::keyboard)
+            } else {
+                documents.handle(message)
+            }
         }
+    }
+
+    @Deprecated("Documents uses startActivityForResult: each request code is a request's own id.")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (!documents.onResult(requestCode, resultCode, data)) super.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun keyboard(show: Boolean) {
