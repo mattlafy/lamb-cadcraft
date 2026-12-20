@@ -80,6 +80,16 @@ Generated-in-code assets are listed here with their provenance and have no file 
 | `apps/cadcraft-android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
 | `apps/cadcraft-android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
 | `apps/cadcraft-android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-hdpi/ic_launcher.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-mdpi/ic_launcher.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-mdpi/ic_launcher_round.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
+| `apps/cadcraft-android-native/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png` | CADCraft contributors | generated from `assets/app-icon/cadcraft-1024.png` | MIT OR Apache-2.0 | Android launcher icon |
 | `assets/app-icon/cadcraft-64.png` | CADCraft contributors | generated | MIT OR Apache-2.0 | |
 | `assets/app-icon/cadcraft-256.png` | CADCraft contributors | generated | MIT OR Apache-2.0 | |
 | `assets/app-icon/cadcraft-1024.png` | CADCraft contributors | generated | MIT OR Apache-2.0 | |

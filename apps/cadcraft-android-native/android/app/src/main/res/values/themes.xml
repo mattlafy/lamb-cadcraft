@@ -1,0 +1,6 @@
+<resources>
+    <!-- GameActivity is an AppCompatActivity, so the theme must be an AppCompat one. -->
+    <style name="Theme.MyCADCraft" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/chrome</item>
+    </style>
+</resources>

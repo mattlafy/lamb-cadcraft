@@ -1,0 +1,36 @@
+[package]
+name = "cadcraft-android"
+description = "CADCraft on Android: eframe and wgpu on a GameActivity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95"
+publish = false
+
+# Not `workspace = true`: the workspace forbids unsafe code, and Android finds the entry point by an
+# unmangled name. `deny` lets `android_main` alone allow it. The rest repeats the workspace's lints.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+type_complexity = "allow"
+
+[lib]
+name = "cadcraft_android"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = { version = "0.15", default-features = false }
+cadcraft-engine = { workspace = true }
+cadcraft-io = { workspace = true }
+cadcraft-ui-egui = { workspace = true }
+eframe = { workspace = true, features = ["android-game-activity", "persistence", "wgpu"] }
+egui = { workspace = true }
+log = { workspace = true }
+# The same winit eframe uses (the storytold fork, patched in the workspace), for its `AndroidApp`.
+winit = { version = "0.30", default-features = false }

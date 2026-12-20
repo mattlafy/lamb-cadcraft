@@ -53,6 +53,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("cadcraft", Class::Exempt),
     ("cli", Class::Exempt),
     ("web", Class::Exempt),
+    // LAMB: the native Android app (apps/cadcraft-android-native).
+    ("android", Class::Exempt),
     ("xtask", Class::Exempt),
 ];
 
@@ -310,7 +312,7 @@ mod tests {
 
     #[test]
     fn apps_and_xtask_exempt() {
-        for app in ["cadcraft", "cadcraft-cli", "cadcraft-web", "xtask"] {
+        for app in ["cadcraft", "cadcraft-cli", "cadcraft-web", "cadcraft-android", "xtask"] {
             assert!(check(&[c(app, &[("egui", Normal, false), ("cadcraft-ui-egui", Normal, true)])]).is_empty());
         }
     }

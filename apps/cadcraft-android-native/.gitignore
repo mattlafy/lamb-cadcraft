@@ -1,0 +1,16 @@
+# The Rust library for each architecture (build-android.sh)
+android/app/src/main/jniLibs/
+
+android/.gradle/
+android/.kotlin/
+android/.idea/
+**/build/
+local.properties
+
+# APK/AAB packages
+*.apk
+*.aab
+
+# Signing credentials
+*.jks
+*.keystore

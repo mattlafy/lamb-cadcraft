@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- What shows until the app's first frame: the interface's own dark. -->
+    <color name="chrome">#FF22282F</color>
+</resources>
