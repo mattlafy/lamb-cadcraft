@@ -159,6 +159,21 @@ impl CadApp {
         ctx.request_repaint();
     }
 
+    /// LAMB (fork, T741): autosave every drawing with changes not yet autosaved now, not at the next
+    /// SAVETIME, and wait up to `wait` for the writes to finish (the host may be stopped right after,
+    /// as Android does to an app in the background). Returns how many drawings were written.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn autosave_now(&mut self, wait: std::time::Duration) -> usize {
+        let Some(saver) = self.autosave.as_mut() else { return 0 };
+        let written = saver.save_now(&self.session);
+        let until = std::time::Instant::now() + wait;
+        while saver.writing() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        saver.reap();
+        written
+    }
+
     /// The app closes normally: this app's autosave files are not needed any more.
     pub fn shutdown_autosave(&mut self) {
         // After the interface gave up, the recovery copies are all that's left of the work.

@@ -55,6 +55,14 @@ pub enum ToRust {
         #[serde(default)]
         error: String,
     },
+    /// T741: the activity was paused (`onPause`); Android may stop the app from here on.
+    Paused,
+    /// T741: Android's clipboard text for request `id` ([`ToKotlin::ClipboardGet`]); empty when it holds none.
+    Clipboard {
+        id: u64,
+        #[serde(default)]
+        text: String,
+    },
 }
 
 /// A message to Kotlin.
@@ -71,6 +79,12 @@ pub enum ToKotlin {
     PickSave { id: u64, name: String, dir: String },
     /// T740: copy the file at `path` over the document `uri` (mode `"wt"`), answering `published`.
     Publish { id: u64, path: String, uri: String },
+    /// T741: put `text` on Android's clipboard.
+    #[serde(rename = "clipboardSet")]
+    ClipboardSet { text: String },
+    /// T741: read Android's clipboard and answer [`ToRust::Clipboard`] with `id`.
+    #[serde(rename = "clipboardGet")]
+    ClipboardGet { id: u64 },
 }
 
 /// What a message from Kotlin means to the app.
@@ -81,6 +95,13 @@ pub enum Incoming {
     Insets([f32; 4]),
     /// T740: an answer about a document request or publish.
     Document(crate::documents::Answer),
+    /// T741: the activity was paused: save now.
+    Paused,
+    /// T741: the clipboard's text for request `id`.
+    Clipboard {
+        id: u64,
+        text: String,
+    },
 }
 
 /// The characters before the `units`-th UTF-16 unit of `text`.
@@ -128,6 +149,8 @@ pub fn parse(json: &str) -> Option<Incoming> {
         ToRust::Picked { id, path, uri, writable } => Incoming::Document(Answer::Picked { id, path, uri, writable }),
         ToRust::Cancelled { id } => Incoming::Document(Answer::Cancelled { id }),
         ToRust::Published { id, ok, error } => Incoming::Document(Answer::Published { id, ok, error }),
+        ToRust::Paused => Incoming::Paused,
+        ToRust::Clipboard { id, text } => Incoming::Clipboard { id, text },
     })
 }
 
@@ -179,7 +202,7 @@ mod tests {
     fn host(json: &str) -> Option<HostEvent> {
         match parse(json)? {
             Incoming::Host(e) => Some(e),
-            Incoming::Insets(_) | Incoming::Document(_) => None,
+            Incoming::Insets(_) | Incoming::Document(_) | Incoming::Paused | Incoming::Clipboard { .. } => None,
         }
     }
 
@@ -196,6 +219,8 @@ mod tests {
             ToRust::Picked { id: 4, path: "/d/docs/0/a.dxf".into(), uri: "content://a".into(), writable: true },
             ToRust::Cancelled { id: 5 },
             ToRust::Published { id: 6, ok: false, error: "denied".into() },
+            ToRust::Paused,
+            ToRust::Clipboard { id: 7, text: "a\nb".into() },
         ];
         for m in all {
             let json = serde_json::to_string(&m).unwrap_or_default();
@@ -209,6 +234,12 @@ mod tests {
         assert!(open.contains(r#""type":"pickOpen""#), "{open}");
         let save = serde_json::to_string(&ToKotlin::PickSave { id: 1, name: "a.pdf".into(), dir: "/d".into() }).unwrap_or_default();
         assert!(save.contains(r#""type":"pickSave""#), "{save}");
+        let set = serde_json::to_string(&ToKotlin::ClipboardSet { text: "x".into() }).unwrap_or_default();
+        assert_eq!(set, r#"{"type":"clipboardSet","text":"x"}"#);
+        let get = serde_json::to_string(&ToKotlin::ClipboardGet { id: 2 }).unwrap_or_default();
+        assert_eq!(get, r#"{"type":"clipboardGet","id":2}"#);
+        assert_eq!(parse(r#"{"type":"paused"}"#), Some(Incoming::Paused));
+        assert_eq!(parse(r#"{"type":"clipboard","id":2}"#), Some(Incoming::Clipboard { id: 2, text: String::new() }));
         assert_eq!(
             parse(r#"{"type":"published","id":3,"ok":true}"#),
             Some(Incoming::Document(Answer::Published { id: 3, ok: true, error: String::new() }))

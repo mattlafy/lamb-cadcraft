@@ -1,7 +1,10 @@
 package org.cadcraft.android
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
+import android.os.Process
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -22,6 +25,9 @@ import org.json.JSONObject
  * [nativeEvent] to the app, [hostCommand] from it (src/bridge.rs has both).
  *
  * LAMB T740: [Documents] shows Android's document dialogs and writes saves back.
+ *
+ * LAMB T741: `paused` from [onPause] makes the app autosave at once; copies and pastes go through
+ * Android's clipboard; and a real destroy ends the process (see [onDestroy]).
  */
 class MainActivity : GameActivity() {
     private lateinit var field: CommandField
@@ -72,6 +78,23 @@ class MainActivity : GameActivity() {
         )
     }
 
+    /** Android may stop the app any time after this: the app autosaves unsaved drawings now. */
+    override fun onPause() {
+        send(JSONObject().put("type", "paused"))
+        super.onPause()
+    }
+
+    /**
+     * GameActivity's onDestroy waits for the app's thread to end, and winit never tells it to, so a
+     * destroy would hang until Android kills the process. By now `onStop` has had the app save its
+     * settings and autosave (eframe saves when the surface goes away), and winit allows one event loop
+     * per process, so the process ends here; the next launch starts fresh and offers recovery.
+     */
+    override fun onDestroy() {
+        if (!isChangingConfigurations) Process.killProcess(Process.myPid())
+        super.onDestroy()
+    }
+
     /** GameActivity focuses its surface whenever the window gains focus; the field keeps it instead. */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
@@ -102,10 +125,11 @@ class MainActivity : GameActivity() {
     fun hostCommand(json: String) {
         runOnUiThread {
             val message = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
-            if (message.optString("type") == "field") {
-                field.apply(message, ::keyboard)
-            } else {
-                documents.handle(message)
+            when (message.optString("type")) {
+                "field" -> field.apply(message, ::keyboard)
+                "clipboardSet" -> clipboard()?.setPrimaryClip(ClipData.newPlainText("CADCraft", message.optString("text")))
+                "clipboardGet" -> send(JSONObject().put("type", "clipboard").put("id", message.optLong("id")).put("text", clipboardText()))
+                else -> documents.handle(message)
             }
         }
     }
@@ -115,6 +139,14 @@ class MainActivity : GameActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (!documents.onResult(requestCode, resultCode, data)) super.onActivityResult(requestCode, resultCode, data)
     }
+
+    private fun clipboard(): ClipboardManager? = getSystemService(ClipboardManager::class.java)
+
+    /** The clipboard's text; empty when it holds none or Android refuses (the app is not in front). */
+    private fun clipboardText(): String = runCatching {
+        val clip = clipboard()?.primaryClip
+        if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this).toString() else ""
+    }.getOrDefault("")
 
     private fun keyboard(show: Boolean) {
         val controller = WindowInsetsControllerCompat(window, field)

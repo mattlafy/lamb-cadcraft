@@ -13,6 +13,8 @@ mod app;
 #[cfg(any(target_os = "android", test))]
 mod bridge;
 #[cfg(any(target_os = "android", test))]
+mod clipboard;
+#[cfg(any(target_os = "android", test))]
 mod documents;
 #[cfg(target_os = "android")]
 mod jni_glue;

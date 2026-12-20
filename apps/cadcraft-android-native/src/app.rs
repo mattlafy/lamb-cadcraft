@@ -12,6 +12,7 @@ use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
 use winit::platform::android::activity::AndroidApp;
 
 use crate::bridge::{self, Incoming};
+use crate::clipboard::{self, Clipboard};
 use crate::documents::{self, Documents, Out};
 use crate::jni_glue;
 
@@ -37,9 +38,15 @@ fn run(android: AndroidApp) -> eframe::Result {
     let languages = crate::system_languages(config.language(), config.country());
     // A global reference to the activity, valid while `android_main` runs.
     let activity = android.activity_as_ptr();
-    // `files`: picked documents are copied into `docs/` there.
+    // `files`: picked documents are copied into `docs/` there, the settings are `app.ron` (T741), and
+    // autosave and LISP support have folders of their own.
     let data = android.internal_data_path();
-    let options = eframe::NativeOptions { android_app: Some(android), wgpu_options: wgpu_options(), ..Default::default() };
+    let options = eframe::NativeOptions {
+        android_app: Some(android),
+        wgpu_options: wgpu_options(),
+        persistence_path: data.as_ref().map(|d| d.join("app.ron")),
+        ..Default::default()
+    };
     eframe::run_native(
         "CADCraft",
         options,
@@ -47,8 +54,30 @@ fn run(android: AndroidApp) -> eframe::Result {
             // One window, as in the browser: panels never open windows of their own.
             framework::install_headless(&cc.egui_ctx);
             jni_glue::set_context(&cc.egui_ctx);
-            let docs = data.map(|d| Rc::new(RefCell::new(Documents::load(&d))));
+            let docs = data.as_ref().map(|d| Rc::new(RefCell::new(Documents::load(d))));
             let mut app = CadApp::new(Session::new(), services(docs.clone(), activity));
+            // T741: the settings the desktop keeps, from eframe's storage.
+            let stored = |key: &str| cc.storage.and_then(|s| s.get_string(key));
+            if let Some(profile) = stored(cadcraft_ui_egui::options::PROFILE_KEY) {
+                app.load_profile(&profile);
+            }
+            if let Some(prefs) = stored(cadcraft_ui_egui::PREFS_KEY) {
+                app.load_prefs(&prefs);
+            }
+            if let Some(prefs) = stored(cadcraft_ui_egui::autosave::PREFS_KEY) {
+                cadcraft_ui_egui::autosave::load_prefs(&prefs);
+            }
+            if let Some(dir) = &data {
+                // Drawing Recovery offers what a stopped app left here.
+                app.enable_autosave(&dir.join("autosave"));
+                let support = dir.join("support");
+                if let Err(e) = std::fs::create_dir_all(&support) {
+                    log::warn!("no LISP support folder {}: {e}", support.display());
+                }
+                app.session.set_lisp_support_dir(Some(support));
+            }
+            // Android's clipboard answers through Kotlin, frames after the request.
+            app.set_clipboard_late_answers(true);
             app.set_phone_default(true);
             app.touch = TouchMouse::native();
             app.system_languages = languages;
@@ -57,8 +86,17 @@ fn run(android: AndroidApp) -> eframe::Result {
             if let Some(rs) = &cc.wgpu_render_state {
                 app.set_wgpu(rs, None);
             }
-            let mut shell = Shell { app, activity, insets: [0.0; 4], sent: None, docs };
-            // Publishes a stop cut short, and clean-up of copies nothing needs.
+            let mut shell = Shell {
+                app,
+                activity,
+                insets: [0.0; 4],
+                sent: None,
+                docs,
+                clipboard: Clipboard::default(),
+                pastes: Vec::new(),
+                started: std::time::Instant::now(),
+            };
+            // Publishes a stop cut short, and clean-up of copies nothing needs: Recent Files keep theirs.
             let keep = shell.app.ui.recent_files.clone();
             let out = shell.docs.as_ref().map(|d| d.borrow_mut().start(&keep)).unwrap_or_default();
             shell.act(out);
@@ -93,7 +131,16 @@ struct Shell {
     sent: Option<String>,
     /// T740: picked documents; `None` when Android gave no data folder (then there are no dialogs).
     docs: Option<Rc<RefCell<Documents>>>,
+    /// T741: the paste request out to Android's clipboard.
+    clipboard: Clipboard,
+    /// T741: the clipboard's answers, for the next frame's input.
+    pastes: Vec<egui::Event>,
+    /// The clock [`Clipboard`] counts in.
+    started: std::time::Instant,
 }
+
+/// How long going to the background waits for the autosave writes (T741).
+const PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The host services: Android's document dialogs (T740), shown with `start_pick`. The synchronous
 /// pickers only say which dialogs there are.
@@ -122,6 +169,54 @@ fn send(activity: *mut std::ffi::c_void, message: &bridge::ToKotlin) {
 }
 
 impl Shell {
+    /// Take in what Kotlin sent since the last call. Runs at each frame, and in [`eframe::App::save`],
+    /// which eframe calls when the surface goes away (`onStop`) with no frame in between.
+    fn take_messages(&mut self) {
+        for json in bridge::drain() {
+            match bridge::parse(&json) {
+                Some(Incoming::Host(event)) => self.app.phone_event(event),
+                Some(Incoming::Insets(px)) => self.insets = px,
+                Some(Incoming::Document(answer)) => {
+                    let out = self.docs.as_ref().map(|d| d.borrow_mut().answer(answer)).unwrap_or_default();
+                    self.act(out);
+                }
+                Some(Incoming::Paused) => {
+                    // Android may stop the app from here on without a word: recovery copies now.
+                    let written = self.app.autosave_now(PAUSE_WAIT);
+                    log::info!("Paused: {written} drawing(s) autosaved");
+                }
+                Some(Incoming::Clipboard { id, text }) => {
+                    let now = self.started.elapsed().as_secs_f64();
+                    self.pastes.extend(self.clipboard.answer(id, text, now));
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Send what the app copied this pass to Android's clipboard, and ask for it when the app asked to paste.
+    fn sync_clipboard(&mut self, ctx: &egui::Context) {
+        let copied: Vec<String> = ctx.output(|o| {
+            o.commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for text in copied {
+            match clipboard::copy(&text) {
+                Ok(m) => send(self.activity, &m),
+                Err(why) => self.app.set_status(why),
+            }
+        }
+        if ctx.viewport(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            let m = self.clipboard.request(self.started.elapsed().as_secs_f64());
+            send(self.activity, &m);
+        }
+    }
+
     /// Do what [`Documents`] asks.
     fn act(&mut self, out: Vec<Out>) {
         for o in out {
@@ -143,18 +238,11 @@ impl eframe::App for Shell {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // egui-winit's clipboard is the app's own on Android: only Kotlin's answers are the system's.
+        clipboard::drop_in_app_pastes(&mut raw.events);
         // What the field and keyboard did since the last frame, in order.
-        for json in bridge::drain() {
-            match bridge::parse(&json) {
-                Some(Incoming::Host(event)) => self.app.phone_event(event),
-                Some(Incoming::Insets(px)) => self.insets = px,
-                Some(Incoming::Document(answer)) => {
-                    let out = self.docs.as_ref().map(|d| d.borrow_mut().answer(answer)).unwrap_or_default();
-                    self.act(out);
-                }
-                None => {}
-            }
-        }
+        self.take_messages();
+        raw.events.append(&mut self.pastes);
         // winit drops Android's inset changes, so they come from Kotlin.
         raw.safe_area_insets = Some(bridge::points(self.insets, ctx.pixels_per_point()));
         // The key toolbar's taps go in before touches.
@@ -172,6 +260,7 @@ impl eframe::App for Shell {
         ui.painter().rect_filled(ctx.viewport_rect(), 0.0, cadcraft_ui_egui::theme::Tokens::get().chrome);
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(content));
         self.app.guarded_ui(&mut inside);
+        self.sync_clipboard(&ctx);
         // The activity's field opens the keyboard; winit's own text input would open a second one.
         ctx.output_mut(|o| o.ime = None);
         // Saves run on this thread, so a mapped file changed by now is finished: put it back (T740).
@@ -181,6 +270,20 @@ impl eframe::App for Shell {
         if let Some(json) = bridge::to_send(&mut self.sent, &state) {
             jni_glue::host_command(self.activity, &json);
         }
+    }
+
+    /// T741: the settings the desktop keeps. eframe calls this every 30 s, when the surface goes away
+    /// (the app leaves the screen) and at exit.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.take_messages();
+        storage.set_string(cadcraft_ui_egui::options::PROFILE_KEY, self.app.profile_json());
+        storage.set_string(cadcraft_ui_egui::PREFS_KEY, self.app.prefs_json());
+        storage.set_string(cadcraft_ui_egui::autosave::PREFS_KEY, cadcraft_ui_egui::autosave::prefs_json());
+    }
+
+    /// An exit the user asked for (through the close prompt): no recovery copies are needed.
+    fn on_exit(&mut self) {
+        self.app.shutdown_autosave();
     }
 
     fn persist_egui_memory(&self) -> bool {
