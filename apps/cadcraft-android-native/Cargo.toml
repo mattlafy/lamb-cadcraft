@@ -31,6 +31,18 @@ cadcraft-io = { workspace = true }
 cadcraft-ui-egui = { workspace = true }
 eframe = { workspace = true, features = ["android-game-activity", "persistence", "wgpu"] }
 egui = { workspace = true }
+jni = "0.22"
 log = { workspace = true }
+ndk-context = "0.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 # The same winit eframe uses (the storytold fork, patched in the workspace), for its `AndroidApp`.
 winit = { version = "0.30", default-features = false }
+
+# `bridge` is plain data, built and tested on any machine.
+[dev-dependencies]
+cadcraft-ui-egui = { workspace = true }
+egui = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

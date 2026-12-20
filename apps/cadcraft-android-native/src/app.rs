@@ -9,6 +9,9 @@ use cadcraft_ui_egui::{CadApp, Services, framework};
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
 use winit::platform::android::activity::AndroidApp;
 
+use crate::bridge::{self, Incoming};
+use crate::jni_glue;
+
 /// Where Android starts the app: GameActivity's glue looks this name up in the library the manifest
 /// names, and calls it on the app's own thread.
 #[allow(unsafe_code)]
@@ -29,6 +32,8 @@ fn android_main(app: AndroidApp) {
 fn run(android: AndroidApp) -> eframe::Result {
     let config = android.config();
     let languages = crate::system_languages(config.language(), config.country());
+    // A global reference to the activity, valid while `android_main` runs.
+    let activity = android.activity_as_ptr();
     let options = eframe::NativeOptions { android_app: Some(android), wgpu_options: wgpu_options(), ..Default::default() };
     eframe::run_native(
         "CADCraft",
@@ -36,14 +41,17 @@ fn run(android: AndroidApp) -> eframe::Result {
         Box::new(move |cc| {
             // One window, as in the browser: panels never open windows of their own.
             framework::install_headless(&cc.egui_ctx);
+            jni_glue::set_context(&cc.egui_ctx);
             let mut app = CadApp::new(Session::new(), Services::default());
             app.set_phone_default(true);
             app.touch = TouchMouse::native();
             app.system_languages = languages;
+            // The activity's field types into egui's text boxes too: there is no other text input.
+            app.phone.serves_widgets = true;
             if let Some(rs) = &cc.wgpu_render_state {
                 app.set_wgpu(rs, None);
             }
-            Ok(Box::new(Shell(app)))
+            Ok(Box::new(Shell { app, activity, insets: [0.0; 4], sent: None }))
         }),
     )
 }
@@ -64,27 +72,57 @@ fn wgpu_options() -> WgpuConfiguration {
     options
 }
 
-struct Shell(CadApp);
+struct Shell {
+    app: CadApp,
+    /// `AndroidApp::activity_as_ptr()`, for `hostCommand`.
+    activity: *mut std::ffi::c_void,
+    /// The system bars, cutout and keyboard, in physical pixels, as Kotlin last reported them.
+    insets: [f32; 4],
+    /// The last `field` message sent to Kotlin.
+    sent: Option<String>,
+}
 
 impl eframe::App for Shell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.0.guarded_logic(ctx);
-        if std::mem::take(&mut self.0.quit_requested) {
+        self.app.guarded_logic(ctx);
+        if std::mem::take(&mut self.app.quit_requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        self.0.close_path(ctx);
+        self.app.close_path(ctx);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // What the field and keyboard did since the last frame, in order.
+        for json in bridge::drain() {
+            match bridge::parse(&json) {
+                Some(Incoming::Host(event)) => self.app.phone_event(event),
+                Some(Incoming::Insets(px)) => self.insets = px,
+                None => {}
+            }
+        }
+        // winit drops Android's inset changes, so they come from Kotlin.
+        raw.safe_area_insets = Some(bridge::points(self.insets, ctx.pixels_per_point()));
         // The key toolbar's taps go in before touches.
-        self.0.phone_hook(ctx, raw);
-        self.0.touch_hook(ctx, raw);
-        self.0.raw_input_hook(ctx, raw);
-        self.0.before_input(ctx);
+        self.app.phone_hook(ctx, raw);
+        self.app.touch_hook(ctx, raw);
+        self.app.raw_input_hook(ctx, raw);
+        self.app.before_input(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.0.guarded_ui(ui);
+        let ctx = ui.ctx().clone();
+        // egui's root `Ui` covers the whole window; the app keeps clear of the system bars and the
+        // keyboard, and the strips behind them take the chrome colour.
+        let content = ctx.content_rect();
+        ui.painter().rect_filled(ctx.viewport_rect(), 0.0, cadcraft_ui_egui::theme::Tokens::get().chrome);
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(content));
+        self.app.guarded_ui(&mut inside);
+        // The activity's field opens the keyboard; winit's own text input would open a second one.
+        ctx.output_mut(|o| o.ime = None);
+        let state = self.app.take_field_state(&ctx);
+        if let Some(json) = bridge::to_send(&mut self.sent, &state) {
+            jni_glue::host_command(self.activity, &json);
+        }
     }
 
     fn persist_egui_memory(&self) -> bool {

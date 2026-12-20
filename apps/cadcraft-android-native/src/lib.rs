@@ -10,6 +10,10 @@
 
 #[cfg(target_os = "android")]
 mod app;
+#[cfg(any(target_os = "android", test))]
+mod bridge;
+#[cfg(target_os = "android")]
+mod jni_glue;
 
 /// The interface language Android is set to, as CADCraft's language setting reads it: `en-CA` from
 /// the configuration's language and country, or the language alone. Empty when Android names none.

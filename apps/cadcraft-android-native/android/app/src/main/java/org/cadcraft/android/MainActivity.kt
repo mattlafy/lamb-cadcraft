@@ -1,9 +1,114 @@
 package org.cadcraft.android
 
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.google.androidgamesdk.GameActivity
+import org.json.JSONObject
 
 /**
  * The window the Rust app draws in. GameActivity loads the library the manifest names
- * (`android.app.lib_name`) and calls its `android_main` (src/lib.rs) on a thread of its own.
+ * (`android.app.lib_name`) and calls its `android_main` (src/app.rs) on a thread of its own.
+ *
+ * LAMB T739: the activity also holds [CommandField], the text field the keyboard types into, and
+ * reports the system bars and the keyboard, which the app keeps clear of. One JSON message each way:
+ * [nativeEvent] to the app, [hostCommand] from it (src/bridge.rs has both).
  */
-class MainActivity : GameActivity()
+class MainActivity : GameActivity() {
+    private lateinit var field: CommandField
+    private var imeShown = false
+
+    /** One message to the app (src/jni_glue.rs). */
+    private external fun nativeEvent(json: String)
+
+    private fun send(message: JSONObject) = nativeEvent(message.toString())
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // The app draws behind the bars and the keyboard and keeps its controls clear of them itself;
+        // from targetSdk 35 Android ignores adjustResize anyway.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        // adjustResize still stops Android 8-14 from panning the window up over the keyboard.
+        @Suppress("DEPRECATION")
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN,
+        )
+        val content = findViewById<FrameLayout>(contentViewId)
+        field = CommandField(this, ::send)
+        content.addView(field, FrameLayout.LayoutParams(1, 1))
+        ViewCompat.setOnApplyWindowInsetsListener(content) { _, insets ->
+            val types = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+                WindowInsetsCompat.Type.ime()
+            val i = insets.getInsets(types)
+            send(
+                JSONObject().put("type", "insets").put("left", i.left).put("top", i.top)
+                    .put("right", i.right).put("bottom", i.bottom),
+            )
+            val shown = insets.isVisible(WindowInsetsCompat.Type.ime())
+            if (shown != imeShown) {
+                imeShown = shown
+                send(JSONObject().put("type", "shown").put("on", shown))
+            }
+            // Unconsumed: GameActivity's own listener on the surface sees them too.
+            insets
+        }
+        // Back with the keyboard hidden is Escape; it never closes the app. (The keyboard takes Back
+        // itself while it is shown.)
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() = send(JSONObject().put("type", "escape"))
+            },
+        )
+    }
+
+    /** GameActivity focuses its surface whenever the window gains focus; the field keeps it instead. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            mSurfaceView?.let {
+                it.isFocusableInTouchMode = false
+                it.isFocusable = false
+            }
+            field.requestFocus()
+        }
+    }
+
+    // GameActivity hands every key the field does not take to the app, Back included, so Back reaches
+    // the dispatcher only from here.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        if (keyCode == KeyEvent.KEYCODE_BACK) true else super.onKeyDown(keyCode, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (!event.isCanceled) onBackPressedDispatcher.onBackPressed()
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    /** One message from the app, on its own thread (src/jni_glue.rs); applied on the UI thread. */
+    @Suppress("unused")
+    fun hostCommand(json: String) {
+        runOnUiThread {
+            val message = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
+            if (message.optString("type") == "field") field.apply(message, ::keyboard)
+        }
+    }
+
+    private fun keyboard(show: Boolean) {
+        val controller = WindowInsetsControllerCompat(window, field)
+        if (show) {
+            field.requestFocus()
+            controller.show(WindowInsetsCompat.Type.ime())
+        } else {
+            controller.hide(WindowInsetsCompat.Type.ime())
+        }
+    }
+}
