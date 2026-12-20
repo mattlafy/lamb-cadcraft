@@ -73,6 +73,7 @@ pub mod options;
 pub mod os_window;
 pub mod palettes;
 pub mod parametric;
+pub mod phone;
 pub mod plotstyles;
 pub mod quick;
 pub mod save_changed;
@@ -335,6 +336,8 @@ pub struct CadApp {
     pub system_cursor_default: bool,
     /// LAMB (fork, T736): the layout when `ui.phone_layout` is `None` ([`Self::set_phone_default`]).
     pub phone_default: bool,
+    /// LAMB (fork, T737): the phone layout's key toolbar and the host's hidden text field ([`phone`]).
+    pub phone: phone::PhoneState,
     /// Whether the host has a native menu bar: off where the menus stay in the window
     /// ([`Self::set_native_menus`]).
     pub native_menus: bool,
@@ -485,6 +488,7 @@ impl CadApp {
             system_animations: None,
             system_cursor_default: false,
             phone_default: false,
+            phone: phone::PhoneState::default(),
             native_menus: cfg!(target_os = "macos"),
             session,
             ui: UiState::default(),
@@ -1308,6 +1312,7 @@ impl CadApp {
     /// the buffer is never injected again; the next batch waits for a real `ui` pass to consume
     /// the previous one.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.phone_hook(ctx, raw);
         capture::note_raw_geometry(self, ctx, raw);
         // The forwarded window's modifiers hold for the frame its keys go in (Shift+Copy is
         // COPYBASE); the next frame puts the main window's back, before its own changes.
@@ -1352,6 +1357,7 @@ impl CadApp {
         let ctx = ui.ctx().clone();
         let first_pass = ctx.current_pass_index() == 0;
         if first_pass {
+            self.phone.frame_begin();
             self.ui_frame_begin(ui);
         } else {
             // A second pass must render the state the first pass produced. egui's raw input is
@@ -1459,6 +1465,10 @@ impl CadApp {
         if self.ui.in_window_menu {
             menus::menu_bar(self, ui);
         }
+        // The first bottom panel is the lowest.
+        if self.phone_layout() {
+            phone::toolbar(self, ui);
+        }
         if self.ui.show_status_bar {
             chrome::status_bar(self, ui);
         }
@@ -1470,10 +1480,15 @@ impl CadApp {
             palettes::toolsets_strip(self, ui);
         }
         self.canvas.esc_used = false;
+        self.cmd.tap_rect = None;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
             if has_doc {
                 if self.phone_layout() {
+                    // The drawing takes Tab here as it does in the dock (`docking::Panels::group_view`).
+                    framework::host_canvas(ui.ctx(), cmdline::tab_has_work(self));
                     docking::show_mobile(self, ui);
+                    canvas::focus_opened(self, ui.ctx());
+                    framework::host_canvas(ui.ctx(), cmdline::tab_has_work(self));
                 } else {
                     docking::show(self, ui);
                 }

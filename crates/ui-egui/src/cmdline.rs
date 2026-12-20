@@ -44,6 +44,9 @@ pub struct CmdLine {
     /// Where the Dynamic Input tooltip stays while a touch off the drawing (on a value box) is
     /// down, so the boxes don't jump to the finger before its release is hit-tested.
     pub touch_anchor: Option<Pos2>,
+    /// LAMB (fork, T737): where a tap on the command bar asks for the on-screen keyboard (screen):
+    /// the bar without the history toggle. `None` while the bar is not shown.
+    pub tap_rect: Option<Rect>,
     /// The IME's composition (pre-edit) text: shown after the buffer while composing, never saved.
     pub preedit: String,
     /// The command line's editing rectangle and caret (screen) from the last frame, for the IME's
@@ -325,6 +328,9 @@ impl CmdLine {
 /// ([`crate::dyninput::focus_box`]). Tapping the second box after Tab locked it unlocks it.
 pub fn focus_value_box(app: &mut CadApp, i: usize) {
     let Some(f) = dyn_frame(app) else { return };
+    if app.phone_layout() {
+        app.phone.ask(crate::phone::Keyboard::Show);
+    }
     if let Some(text) = crate::dyninput::focus_box(&app.cmd.buffer, &f, i) {
         app.cmd.buffer = text;
         app.cmd.locked_second = None;
@@ -924,7 +930,10 @@ fn history(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect, bar: Rect) {
         }
     }
 
-    if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| bar.contains(p) && !on_toggle(p)) && app.phone_layout() {
+    let tap = Rect::from_min_max(bar.min, pos2(z.chevron.left(), bar.bottom()));
+    app.cmd.tap_rect = Some(tap);
+    if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| tap.contains(p)) && app.phone_layout() {
+        app.phone.ask(crate::phone::Keyboard::Show);
         #[cfg(target_arch = "wasm32")]
         {
             use wasm_bindgen::JsCast as _;
