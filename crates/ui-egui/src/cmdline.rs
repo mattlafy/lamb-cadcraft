@@ -934,16 +934,6 @@ fn history(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect, bar: Rect) {
     app.cmd.tap_rect = Some(tap);
     if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| tap.contains(p)) && app.phone_layout() {
         app.phone.ask(crate::phone::Keyboard::Show);
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast as _;
-
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                if let Ok(event) = web_sys::Event::new("cadcraft-mobile-focus-input") {
-                    let _ = document.dispatch_event(&event);
-                }
-            }
-        }
     }
 
     if resp.clicked() && resp.interact_pointer_pos().is_some_and(on_toggle) {

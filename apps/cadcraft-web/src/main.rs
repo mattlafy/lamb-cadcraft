@@ -20,6 +20,8 @@ mod file_providers;
 mod host;
 
 #[cfg(any(target_arch = "wasm32", test))]
+mod field;
+#[cfg(any(target_arch = "wasm32", test))]
 mod panel_layout;
 
 #[cfg(target_arch = "wasm32")]
@@ -28,113 +30,40 @@ mod web {
     use cadcraft_ui_egui::{CadApp, Services};
     use wasm_bindgen::JsCast as _;
 
-    thread_local! {
-        static MOBILE_COMMANDS:
-            std::cell::RefCell<Vec<String>> =
-            std::cell::RefCell::new(Vec::new());
-    }
+    /// The page's hidden text field (`?mobile=1`): what its `cadcraft-field` events asked for, in
+    /// the order they came, for the next frame (`field.rs`).
+    type FieldEvents = std::rc::Rc<std::cell::RefCell<Vec<cadcraft_ui_egui::phone::HostEvent>>>;
 
-    thread_local! {
-        static MOBILE_LIVE_INPUT:
-            std::cell::RefCell<Option<String>> =
-            std::cell::RefCell::new(None);
-    }
-
-    thread_local! {
-        static MOBILE_CONTROL_KEYS:
-            std::cell::RefCell<Vec<(String, bool, bool, bool)>> =
-            std::cell::RefCell::new(Vec::new());
-    }
-
-    fn register_mobile_control_keys(ctx: &egui::Context) {
+    /// Listen for the page's `cadcraft-field` events.
+    fn listen_to_field(ctx: &egui::Context) -> FieldEvents {
+        let events = FieldEvents::default();
         let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-            return;
+            return events;
         };
-
-        let ctx = ctx.clone();
+        let (ctx, queue) = (ctx.clone(), events.clone());
         let callback = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::wrap(Box::new(move |event: web_sys::Event| {
-            let Some(event) = event.dyn_ref::<web_sys::CustomEvent>() else {
-                return;
-            };
-
-            let detail = event.detail();
-
-            let get = |name: &str| js_sys::Reflect::get(&detail, &wasm_bindgen::JsValue::from_str(name)).ok();
-
-            let Some(key) = get("key").and_then(|v| v.as_string()) else {
-                return;
-            };
-
-            let flag = |name: &str| get(name).and_then(|v| v.as_bool()).unwrap_or(false);
-
-            MOBILE_CONTROL_KEYS.with(|queue| {
-                queue.borrow_mut().push((key, flag("ctrl"), flag("alt"), flag("shift")));
-            });
-
+            let Some(detail) = event.dyn_ref::<web_sys::CustomEvent>().map(web_sys::CustomEvent::detail) else { return };
+            let Some(json) = js_sys::JSON::stringify(&detail).ok().and_then(|s| s.as_string()) else { return };
+            let Some(e) = serde_json::from_str(&json).ok().and_then(|v| crate::field::parse(&v)) else { return };
+            queue.borrow_mut().push(e);
             ctx.request_repaint();
         }));
-
-        if document.add_event_listener_with_callback("cadcraft-mobile-control-key", callback.as_ref().unchecked_ref()).is_ok() {
+        if document.add_event_listener_with_callback("cadcraft-field", callback.as_ref().unchecked_ref()).is_ok() {
             callback.forget();
         }
+        events
     }
 
-    /// Listen for commands submitted by the mobile HTML input.
-    fn register_mobile_commands(ctx: &egui::Context) {
-        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-            return;
-        };
-
-        let ctx = ctx.clone();
-
-        let callback = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::wrap(Box::new(move |event: web_sys::Event| {
-            let Some(event) = event.dyn_ref::<web_sys::CustomEvent>() else {
-                return;
-            };
-
-            let Some(command) = event.detail().as_string() else {
-                return;
-            };
-
-            log::info!("Mobile command event received: {}", command);
-
-            MOBILE_COMMANDS.with(|queue| {
-                queue.borrow_mut().push(command);
-            });
-
-            ctx.request_repaint();
-        }));
-
-        if document.add_event_listener_with_callback("cadcraft-mobile-command", callback.as_ref().unchecked_ref()).is_ok() {
-            callback.forget();
-        }
-    }
-
-    fn register_mobile_live_input(ctx: &egui::Context) {
-        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-            return;
-        };
-
-        let ctx = ctx.clone();
-
-        let callback = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::wrap(Box::new(move |event: web_sys::Event| {
-            let Some(event) = event.dyn_ref::<web_sys::CustomEvent>() else {
-                return;
-            };
-
-            let Some(text) = event.detail().as_string() else {
-                return;
-            };
-
-            MOBILE_LIVE_INPUT.with(|pending| {
-                *pending.borrow_mut() = Some(text);
-            });
-
-            ctx.request_repaint();
-        }));
-
-        if document.add_event_listener_with_callback("cadcraft-mobile-live-input", callback.as_ref().unchecked_ref()).is_ok() {
-            callback.forget();
+    /// Tell the page's field what to show and do (`cadcraft-field-state`), when that changed.
+    fn send_field_state(sent: &mut Option<String>, app: &mut CadApp, ctx: &egui::Context) {
+        let state = app.take_field_state(ctx);
+        let Some(json) = crate::field::to_send(sent, &state, ctx.zoom_factor()) else { return };
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        let Ok(detail) = js_sys::JSON::parse(&json) else { return };
+        let init = web_sys::CustomEventInit::new();
+        init.set_detail(&detail);
+        if let Ok(event) = web_sys::CustomEvent::new_with_event_init_dict("cadcraft-field-state", &init) {
+            let _ = document.dispatch_event(&event);
         }
     }
 
@@ -205,8 +134,17 @@ mod web {
     /// host page (`?host=parent`, or `data-host="page"` on the canvas), the browser's
     /// `prefers-reduced-motion` (it stays
     /// live, so View ▸ Accessibility ▸ Animation Effects ▸ Use System Setting follows a change),
-    /// and the document title last written to the page.
-    struct Shell(CadApp, crate::upload::Inbox, Option<crate::host::Bridge>, Option<web_sys::MediaQueryList>, Option<String>);
+    /// the document title last written to the page, the page field's events not yet given to the
+    /// app, and the field state last sent to it.
+    struct Shell(
+        CadApp,
+        crate::upload::Inbox,
+        Option<crate::host::Bridge>,
+        Option<web_sys::MediaQueryList>,
+        Option<String>,
+        FieldEvents,
+        Option<String>,
+    );
 
     impl eframe::App for Shell {
         /// Runs one frame: takes in files dropped on or picked for the page, drains the background
@@ -219,16 +157,6 @@ mod web {
             let bridge = self.2.as_ref();
             self.1.drain(&mut self.0, |app| report_open_error(app, bridge));
             self.0.system_animations = self.3.as_ref().map(|reduced| !reduced.matches());
-
-            let commands = MOBILE_COMMANDS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
-
-            for command in commands {
-                log::info!("Executing mobile command: {}", command);
-                self.0.cmd.buffer = command;
-                cadcraft_ui_egui::cmdline::submit(&mut self.0);
-                log::info!("Mobile command submission completed");
-            }
-
             self.0.logic(ctx);
             report_open_error(&mut self.0, self.2.as_ref());
             crate::file_providers::publish(&self.0.file_providers);
@@ -243,61 +171,12 @@ mod web {
         }
         /// Forward raw input to the web `CadApp` and hand the frame's root values to the UI runtime.
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-            // The hidden input's live text lands first, so a submit's (text, Enter) pair arrives in
-            // order within one frame — at a prompt as well as at idle.
-            if let Some(text) = MOBILE_LIVE_INPUT.with(|pending| pending.borrow_mut().take()) {
-                cadcraft_ui_egui::cmdline::set_live_text(&mut self.0, text);
+            // The page field's events, then the key toolbar's taps, go in before touches.
+            let events = std::mem::take(&mut *self.5.borrow_mut());
+            for e in events {
+                self.0.phone_event(e);
             }
-            let control_keys = MOBILE_CONTROL_KEYS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
-
-            for (name, ctrl, alt, shift) in control_keys {
-                let key = match name.as_str() {
-                    "Tab" => egui::Key::Tab,
-                    "Enter" => egui::Key::Enter,
-                    "ArrowUp" => egui::Key::ArrowUp,
-                    "ArrowDown" => egui::Key::ArrowDown,
-                    "ArrowLeft" => egui::Key::ArrowLeft,
-                    "ArrowRight" => egui::Key::ArrowRight,
-                    // CADCRAFT_STAGE_D2_SHORTCUTS
-                    _ => match egui::Key::from_name(&name) {
-                        Some(key) => key,
-                        None => continue,
-                    },
-                };
-
-                let modifiers = egui::Modifiers { ctrl, alt, shift, command: ctrl, mac_cmd: false };
-
-                raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
-            }
-
-            // Translate mobile Esc into a real egui key event.
-            // Normal command submissions remain queued for logic().
-            let mut escape_count = 0usize;
-
-            MOBILE_COMMANDS.with(|queue| {
-                let mut queue = queue.borrow_mut();
-
-                queue.retain(|command| {
-                    if command == "\u{1b}" {
-                        escape_count += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            });
-
-            for _ in 0..escape_count {
-                log::info!("Mobile Escape received by Rust");
-                raw.events.push(egui::Event::Key {
-                    key: egui::Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::default(),
-                });
-            }
-
+            self.0.phone_hook(ctx, raw);
             self.0.touch_hook(ctx, raw);
             self.0.raw_input_hook(ctx, raw);
             self.0.before_input(ctx);
@@ -325,34 +204,7 @@ mod web {
             self.0.ui(ui);
             report_open_error(&mut self.0, self.2.as_ref());
             crate::file_providers::publish(&self.0.file_providers);
-
-            // CADCRAFT_STAGE_D1_NATIVE_SYNC
-            // Publish the command buffer after native keyboard handling.
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                let detail = js_sys::Object::new();
-
-                let _ =
-                    js_sys::Reflect::set(&detail, &wasm_bindgen::JsValue::from_str("buffer"), &wasm_bindgen::JsValue::from_str(&self.0.cmd.buffer));
-
-                // Dynamic Input value boxes in CSS px relative to the canvas, so the page can
-                // open the on-screen keyboard during the tap's own pointer gesture.
-                let zoom = ui.ctx().zoom_factor();
-                let boxes = js_sys::Array::new();
-                for r in &self.0.cmd.value_boxes {
-                    let b = js_sys::Array::new();
-                    for v in [r.min.x, r.min.y, r.width(), r.height()] {
-                        b.push(&wasm_bindgen::JsValue::from_f64(f64::from(v * zoom)));
-                    }
-                    boxes.push(&b);
-                }
-                let _ = js_sys::Reflect::set(&detail, &wasm_bindgen::JsValue::from_str("boxes"), &boxes);
-
-                if let Ok(event) =
-                    web_sys::CustomEvent::new_with_event_init_dict("cadcraft-mobile-native-state", web_sys::CustomEventInit::new().detail(&detail))
-                {
-                    let _ = document.dispatch_event(&event);
-                }
-            }
+            send_field_state(&mut self.6, &mut self.0, ui.ctx());
         }
     }
 
@@ -470,9 +322,7 @@ mod web {
                         let control = crate::api::install(cc.egui_ctx.clone());
                         let mut app = CadApp::new(session, services()).with_control(control);
                         app.set_phone_default(query_param("mobile").as_deref() == Some("1"));
-                        register_mobile_commands(&cc.egui_ctx);
-                        register_mobile_live_input(&cc.egui_ctx);
-                        register_mobile_control_keys(&cc.egui_ctx);
+                        let field = listen_to_field(&cc.egui_ctx);
                         // The provider capability is independent of the parent and same-document host modes.
                         // Avoid two hosts competing for the same Save command.
                         if app_bridge.is_none() {
@@ -518,7 +368,7 @@ mod web {
                             bridge.post_ready();
                         });
                         let reduced_motion = web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
-                        Ok(Box::new(Shell(app, inbox, host, reduced_motion, None)))
+                        Ok(Box::new(Shell(app, inbox, host, reduced_motion, None, field, None)))
                     }),
                 )
                 .await;
