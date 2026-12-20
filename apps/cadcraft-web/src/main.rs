@@ -311,6 +311,17 @@ mod web {
             {
                 create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
             }
+            // LAMB (fork, T734): egui-wgpu asks for 2D textures of 8192 pixels and wgpu refuses the device
+            // when that is beyond the adapter's own limit (4096 in some phones' web views), so no limit
+            // asked for is better than the adapter's, as in the desktop app (`renderer::device_limits`).
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+                let base = std::sync::Arc::clone(&create.device_descriptor);
+                create.device_descriptor = std::sync::Arc::new(move |adapter| {
+                    let mut d = base(adapter);
+                    d.required_limits = d.required_limits.or_worse_values_from(&adapter.limits());
+                    d
+                });
+            }
             let result = eframe::WebRunner::new()
                 .start(
                     canvas,

@@ -12,6 +12,9 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
 
@@ -154,7 +157,22 @@ class MainActivity : Activity() {
             }
         }
 
-        setContentView(webView)
+        // Android 15 draws the app behind the system bars and the keyboard and no longer resizes it
+        // for them, so the page is kept clear of both here.
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(0xFF22282F.toInt())
+            addView(webView)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val covered = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(covered.left, covered.top, covered.right, covered.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        setContentView(root)
 
         // CADCRAFT_INITIAL_WEBVIEW_FOCUS
         // Establish WebView focus without automatically showing the IME.
