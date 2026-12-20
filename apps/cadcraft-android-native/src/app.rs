@@ -293,6 +293,9 @@ impl eframe::App for Shell {
 
 /// File format hooks for the engine, which does no reading or writing itself (as the web app's).
 fn install_io() {
+    // DWG converts in this process, as in the web app: Android can't start a copy of the app as
+    // the DWG worker. A hostile DWG can end the app; a separate `:dwg` process would contain that.
+    cadcraft_io::dwg_worker::allow_in_process();
     file::set_io(file::IoHooks {
         read: |b, name| cadcraft_io::read(b, name).map_err(|e| e.to_string()),
         write: |d, name| cadcraft_io::write(d, name).map_err(|e| e.to_string()),

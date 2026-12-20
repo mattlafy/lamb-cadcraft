@@ -130,6 +130,8 @@ class Documents(private val activity: Activity, private val send: (JSONObject) -
     companion object {
         private const val TAG = "CADCraftDocuments"
         private const val REQUEST_BASE = 0x4000
+        /** Drawing extensions, which the save dialog must not retype. */
+        private val DRAWINGS = setOf("dwg", "dxf", "dwt")
 
         /** As src/documents.rs `safe_name`: the last path segment, no control characters, never `.` or `..`. */
         fun safeName(name: String): String {
@@ -138,8 +140,12 @@ class Documents(private val activity: Activity, private val send: (JSONObject) -
             return if (clean.isEmpty() || clean == "." || clean == "..") "document" else clean
         }
 
+        /** A drawing goes out untyped: the dialog then keeps the extension the user types (`.dwg`
+         *  or `.dxf`, which picks the format), where a typed one gets its own extension appended
+         *  (`plan.dwg.dxf`). Other files keep their extension's type. */
         private fun mimeOf(name: String): String {
             val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext in DRAWINGS) return "application/octet-stream"
             return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
         }
     }
