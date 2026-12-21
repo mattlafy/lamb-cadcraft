@@ -705,33 +705,37 @@ pub fn show_mobile(app: &mut crate::CadApp, ui: &mut egui::Ui) {
 
     // 0 = canvas, 1 = tools, 2 = layers, 3 = properties.
     let mut active = ui.ctx().data(|d| d.get_temp::<u8>(panel_id).unwrap_or(0));
+    // LAMB (fork, T746): a cramped layout shows neither the row nor its panel; both come back with the room.
+    let cramped = crate::phone::cramped(app, ui.ctx());
 
-    ui.horizontal(|ui| {
-        for (id, label) in [(1u8, "Tools"), (2u8, "Layers"), (3u8, "Properties")] {
-            if ui.selectable_label(active == id, label).clicked() {
-                // Tap an active category again to close it.
-                active = if active == id { 0 } else { id };
+    if !cramped {
+        ui.horizontal(|ui| {
+            for (id, label) in [(1u8, "Tools"), (2u8, "Layers"), (3u8, "Properties")] {
+                if ui.selectable_label(active == id, label).clicked() {
+                    // Tap an active category again to close it.
+                    active = if active == id { 0 } else { id };
+                }
             }
-        }
 
-        if ui.button("Canvas").clicked() {
-            active = 0;
-        }
+            if ui.button("Canvas").clicked() {
+                active = 0;
+            }
 
-        // CADCRAFT_MOBILE_PAN_MODE
-        let pan_id = egui::Id::unique("cadcraft-mobile-pan-enabled");
-        let mut pan_enabled = ui.ctx().data(|d| d.get_temp::<bool>(pan_id).unwrap_or(false));
+            // CADCRAFT_MOBILE_PAN_MODE
+            let pan_id = egui::Id::unique("cadcraft-mobile-pan-enabled");
+            let mut pan_enabled = ui.ctx().data(|d| d.get_temp::<bool>(pan_id).unwrap_or(false));
 
-        if ui.selectable_label(pan_enabled, "Pan").clicked() {
-            pan_enabled = !pan_enabled;
-        }
+            if ui.selectable_label(pan_enabled, "Pan").clicked() {
+                pan_enabled = !pan_enabled;
+            }
 
-        ui.ctx().data_mut(|d| d.insert_temp(pan_id, pan_enabled));
-    });
+            ui.ctx().data_mut(|d| d.insert_temp(pan_id, pan_enabled));
+        });
+    }
 
     ui.ctx().data_mut(|d| d.insert_temp(panel_id, active));
 
-    if active != 0 {
+    if active != 0 && !cramped {
         ui.separator();
 
         egui::ScrollArea::vertical().id_salt("cadcraft-mobile-panel-scroll").max_height(190.0).auto_shrink([false, true]).show(

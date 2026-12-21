@@ -101,6 +101,18 @@ const CAPS: [[(Cap, &str, &str); 7]; 2] = [
 
 const CAP_H: f32 = 38.0;
 const GAP: f32 = 4.0;
+/// LAMB (fork, T746): the narrowest key that one row of all the keys may have.
+const ONE_ROW_MIN_W: f32 = 40.0;
+
+/// LAMB (fork, T746): below this many points of height the phone layout is cramped — in landscape
+/// with the on-screen keyboard open — and keeps only the drawing, its command line and one row of keys.
+pub(crate) const CRAMPED_H: f32 = 320.0;
+
+/// Whether the phone layout is cramped now: the bars and the mobile panels give their room to the
+/// drawing. A rule on height, so a short split-screen window gets it too.
+pub(crate) fn cramped(app: &CadApp, ctx: &egui::Context) -> bool {
+    app.phone_layout() && ctx.content_rect().height() < CRAMPED_H
+}
 
 /// Something to handle at the next [`CadApp::phone_hook`], in the order it came.
 #[derive(Debug)]
@@ -416,18 +428,21 @@ impl CadApp {
 /// The key toolbar, the lowest bottom panel of the phone layout.
 pub(crate) fn toolbar(app: &mut CadApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    let height = CAPS.len() as f32 * (CAP_H + GAP) + GAP;
+    let keys = CAPS.len() * CAPS[0].len();
+    let one_row = cramped(app, ui.ctx()) && ui.available_width() >= keys as f32 * (ONE_ROW_MIN_W + GAP) + GAP;
+    let per_row = if one_row { keys } else { CAPS[0].len() };
+    let rows = keys.div_ceil(per_row);
+    let height = rows as f32 * (CAP_H + GAP) + GAP;
     let shown = egui::Panel::bottom("cc_phone_keys").exact_size(height).frame(egui::Frame::NONE.fill(t.chrome)).show(ui, |ui| {
         let area = ui.max_rect();
         keep_focus(app, ui.ctx(), area);
         app.phone.opening.clear();
-        let columns = CAPS[0].len() as f32;
+        let columns = per_row as f32;
         let w = (area.width() - GAP * (columns + 1.0)) / columns;
-        for (row, caps) in CAPS.iter().enumerate() {
-            for (column, &(cap, label, name)) in caps.iter().enumerate() {
-                let min = pos2(area.left() + GAP + (w + GAP) * column as f32, area.top() + GAP + (CAP_H + GAP) * row as f32);
-                show_cap(app, ui, Rect::from_min_size(min, vec2(w, CAP_H)), cap, label, name);
-            }
+        for (i, &(cap, label, name)) in CAPS.iter().flatten().enumerate() {
+            let (row, column) = (i / per_row, i % per_row);
+            let min = pos2(area.left() + GAP + (w + GAP) * column as f32, area.top() + GAP + (CAP_H + GAP) * row as f32);
+            show_cap(app, ui, Rect::from_min_size(min, vec2(w, CAP_H)), cap, label, name);
         }
     });
     app.phone.toolbar = Some(shown.response.rect);
@@ -557,9 +572,13 @@ mod tests {
 
     impl Host {
         fn new(width: f32) -> Host {
+            Host::sized(vec2(width, 760.0))
+        }
+
+        fn sized(size: egui::Vec2) -> Host {
             let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
             app.set_phone_default(true);
-            let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(width, 760.0)).build_ui_state(
+            let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(size).build_ui_state(
                 |ui, app: &mut CadApp| {
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
@@ -873,6 +892,49 @@ mod tests {
         let state = h.state();
         assert!(state.keep_focus.is_empty() && state.focus_rects.is_empty());
         assert!(h.app().canvas.rect.unwrap().bottom() > canvas.bottom());
+    }
+
+    /// The toolbar's keys, by name, with their rectangles.
+    fn key_rects(h: &mut Host) -> Vec<Rect> {
+        let toolbar = h.app().phone.toolbar.unwrap();
+        let mut rects: Vec<Rect> = Vec::new();
+        for (_, _, name) in CAPS.iter().flatten() {
+            let at = h.at(name);
+            let r = h.0.query_all_by_label(name).map(|n| n.rect()).find(|r| r.contains(at) && toolbar.contains(at)).unwrap();
+            assert!(toolbar.contains_rect(r) && r.width() >= ONE_ROW_MIN_W, "{name}: {r:?}");
+            assert!(rects.iter().all(|other| !other.intersects(r)), "{name} overlaps");
+            rects.push(r);
+        }
+        rects
+    }
+
+    #[test]
+    fn a_short_window_keeps_the_drawing_and_one_row_of_keys() {
+        // Landscape with the keyboard open: about 125 points of height.
+        let mut h = Host::sized(vec2(900.0, 150.0));
+        h.app().session.cmdline("line 0,0").unwrap();
+        h.frame(Vec::new());
+        assert!(cramped(h.0.state(), &h.0.ctx.clone()));
+        let rects = key_rects(&mut h);
+        assert!(rects.iter().all(|r| (r.top() - rects[0].top()).abs() < 0.01), "one row: {rects:?}");
+        let toolbar = h.app().phone.toolbar.unwrap();
+        assert!((toolbar.height() - (CAP_H + 2.0 * GAP)).abs() < 0.01, "{toolbar:?}");
+        let canvas = h.app().canvas.rect.unwrap();
+        assert!(canvas.bottom() <= toolbar.top() && canvas.height() >= 60.0, "{canvas:?} above {toolbar:?}");
+        assert!(canvas.top() < 20.0, "no bars above the drawing: {canvas:?}");
+        for hidden in ["Tools", "Layers", "Properties", "Pan"] {
+            assert!(h.0.query_all_by_label(hidden).next().is_none(), "{hidden} is hidden");
+        }
+        assert!(h.app().cmd.tap_rect.is_some_and(|r| canvas.contains_rect(r)), "the command line stays");
+
+        // The room comes back, and so does everything.
+        h.0.set_size(vec2(900.0, 400.0));
+        h.0.run_steps(3);
+        assert!(!cramped(h.0.state(), &h.0.ctx.clone()));
+        let rects = key_rects(&mut h);
+        assert_eq!(rects.iter().filter(|r| (r.top() - rects[0].top()).abs() < 0.01).count(), 7, "two rows");
+        assert!(h.0.query_all_by_label("Tools").next().is_some());
+        assert!(h.app().canvas.rect.unwrap().top() > canvas.top() + 20.0, "bars above the drawing again");
     }
 
     #[test]

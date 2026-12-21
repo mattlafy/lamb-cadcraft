@@ -1461,22 +1461,26 @@ impl CadApp {
         control::begin_frame(ui.ctx());
         let t = theme::Tokens::get();
         self.follow_title_bar(ui.ctx());
-        chrome::title_and_toolbar(self, ui);
-        if self.ui.in_window_menu {
+        // LAMB (fork, T746): a cramped phone layout gives the bars' room to the drawing.
+        let cramped = phone::cramped(self, ui.ctx());
+        if !cramped {
+            chrome::title_and_toolbar(self, ui);
+        }
+        if self.ui.in_window_menu && !cramped {
             menus::menu_bar(self, ui);
         }
         // The first bottom panel is the lowest.
         if self.phone_layout() {
             phone::toolbar(self, ui);
         }
-        if self.ui.show_status_bar {
+        if self.ui.show_status_bar && !cramped {
             chrome::status_bar(self, ui);
         }
-        if self.ui.show_file_tabs {
+        if self.ui.show_file_tabs && !cramped {
             chrome::file_tabs(self, ui);
         }
         let has_doc = self.shows_drawing();
-        if has_doc && !self.ui.show_toolsets {
+        if has_doc && !self.ui.show_toolsets && !cramped {
             palettes::toolsets_strip(self, ui);
         }
         self.canvas.esc_used = false;
