@@ -10,9 +10,8 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
+        // The published app's id: with the same debug signing key, a build installs over it as an update.
         applicationId = "org.cadcraft.android"
-        // Installs beside the published WebView app until this one replaces it.
-        applicationIdSuffix = ".native"
         minSdk = 26
         targetSdk = 36
         // build-android.sh passes the fork's commit count and <count>-<short sha>.
@@ -33,4 +32,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.games.activity)
+    testImplementation(libs.junit)
+    // Updater parses JSON with org.json, which the JVM unit tests do not get from android.jar.
+    testImplementation("org.json:json:20240303")
 }

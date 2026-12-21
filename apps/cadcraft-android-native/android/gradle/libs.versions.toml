@@ -3,11 +3,13 @@ agp = "8.13.2"
 kotlin = "2.0.21"
 coreKtx = "1.17.0"
 appcompat = "1.7.1"
+junit = "4.13.2"
 # The Java half of GameActivity; its C half is inside android-activity 0.6 (Cargo.lock), so the two
 # versions move together.
 gamesActivity = "4.4.0"
 
 [libraries]
+junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 androidx-games-activity = { group = "androidx.games", name = "games-activity", version.ref = "gamesActivity" }

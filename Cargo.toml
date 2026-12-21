@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["apps/cadcraft-android", "vendor"]
+exclude = ["vendor"]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 # Patched third-party crates under [patch.crates-io], not ours to lint or test.

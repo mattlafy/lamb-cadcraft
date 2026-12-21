@@ -28,6 +28,8 @@ import org.json.JSONObject
  *
  * LAMB T741: `paused` from [onPause] makes the app autosave at once; copies and pastes go through
  * Android's clipboard; and a real destroy ends the process (see [onDestroy]).
+ *
+ * LAMB T735: a fresh start checks for a newer published build ([Updater]).
  */
 class MainActivity : GameActivity() {
     private lateinit var field: CommandField
@@ -76,6 +78,7 @@ class MainActivity : GameActivity() {
                 override fun handleOnBackPressed() = send(JSONObject().put("type", "escape"))
             },
         )
+        if (savedInstanceState == null) Updater.checkOnStart(this)
     }
 
     /** Android may stop the app any time after this: the app autosaves unsaved drawings now. */
