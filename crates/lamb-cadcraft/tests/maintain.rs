@@ -2114,6 +2114,37 @@ fn a_neighbour_parallel_to_the_new_line_holds_it() -> R {
     every_link_holds(&s, 1)
 }
 
+/// T781: the upper wall runs on into a short one about 3 degrees off its line, which the turned lower
+/// wall's line meets far past its end.
+#[test]
+fn a_turn_that_would_flip_the_wall_beside_it_above_is_held() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let above: Pts<'_> = &[[0.0, 1000.0], [3000.0, 1000.0], [3998.5, 1054.1]];
+    let mut s = opened(building(
+        &[(1000.0, &[&[[0.0, 1000.0], [3000.0, 1000.0]]]), (4000.0, &[above])],
+        &[([1500.0, 0.0], [1500.0, 9000.0], &[&[[1000.0, 0.0], [1000.0, 6000.0]]])],
+        &[(("P0", 0, 0, 0.5), ("S0", 0, 0, 1.0 / 6.0)), (("P1", 0, 0, 0.5), ("S0", 0, 0, 4.0 / 6.0))],
+    )?);
+    let original = links(&s)?;
+    grab(&mut s, "P0", (3000.0, 1000.0))?;
+    s.preview(cadcraft_geom::Vec2::new(3000.0, 1104.8));
+    assert!(followers(&s, "P1", 2.0)?.is_empty(), "the preview shows the held wall staying");
+    assert_eq!(followers(&s, "S0", 2.0)?, [[[1052.4, 0.0], [1052.4, 6000.0]]]);
+    s.cancel();
+
+    let echo = drag_vertex(&mut s, "P0", [3000.0, 1000.0], [0.0, 104.8], true)?.ok_or("no echo")?;
+    assert!(echo.contains("; 1 held"), "{echo}");
+    assert_eq!(vertices(&s, "P0", 0)?, [[0.0, 1000.0], [3000.0, 1104.8]], "the edited wall goes where it was put");
+    assert_eq!(vertices(&s, "P1", 0)?, above);
+    assert_eq!(vertices(&s, "S0", 0)?, [[1052.4, 0.0], [1052.4, 6000.0]]);
+    s.undo()?;
+    assert_eq!(vertices(&s, "P0", 0)?, [[0.0, 1000.0], [3000.0, 1000.0]]);
+    assert_eq!(vertices(&s, "P1", 0)?, above);
+    assert_eq!(vertices(&s, "S0", 0)?, [[1000.0, 0.0], [1000.0, 6000.0]]);
+    assert_eq!(links(&s)?, original);
+    Ok(())
+}
+
 /// A plumb wall 4000 long at x = 6000 on two plans, S0 through both at y = 2000.
 fn stacked_walls() -> Result<Session, Box<dyn std::error::Error>> {
     let wall: Pts<'_> = &[[6000.0, 0.0], [6000.0, 4000.0]];
