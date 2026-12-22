@@ -20,11 +20,14 @@
 //! A grip edit has a set of its own: it starts with every id of the objects it moves, or with none
 //! ([`Session::grip_carries_links`], flipped by [`Session::toggle_grip_links`]), and the set of
 //! before comes back when it ends. With no observer registered none of this happens.
+//!
+//! While a command with a travel set places objects, the [`MovedObserver`] is told how a pick at the
+//! cursor would leave them, so the adapter can preview what travels with them.
 
 use std::sync::OnceLock;
 
-use cadcraft_doc::Handle;
-use cadcraft_geom::Bounds2;
+use cadcraft_doc::{EntityKind, Handle};
+use cadcraft_geom::{Bounds2, Vec2};
 
 use crate::Session;
 
@@ -119,6 +122,62 @@ impl Session {
             st.set_travel_ids(g.held);
         }
         self.settle_travel();
+    }
+}
+
+/// `(session, each object as a pick at the cursor would leave it)` ([`crate::Interactive::moved`]):
+/// called as the running command's preview is computed, when the cursor or the travel set changed or
+/// the command took an input since. With nothing moved or an empty travel set the list is empty, and
+/// told once; so it is when the command ends.
+pub type MovedObserver = fn(&Session, &[(Handle, EntityKind)]);
+
+static MOVED_OBSERVER: OnceLock<MovedObserver> = OnceLock::new();
+
+/// Register the moved-objects observer. Once per process; a second call is an error.
+pub fn register_moved_observer(f: MovedObserver) -> Result<(), &'static str> {
+    MOVED_OBSERVER.set(f).map_err(|_| "moved observer already registered")
+}
+
+/// What the moved-objects observer was last told.
+#[derive(Default)]
+pub(crate) struct MovedTold {
+    /// The drawing, cursor and travel set it was told for; `None` once a command took an input.
+    at: Option<(u64, Vec2, Vec<u64>)>,
+    /// The list was not empty.
+    shown: bool,
+}
+
+impl Session {
+    /// Tell the observer what a pick at `cursor` would move, unless it was already told.
+    pub(crate) fn tell_moved(&self, cursor: Vec2) {
+        let Some(f) = MOVED_OBSERVER.get() else { return };
+        let Ok(st) = self.state() else { return };
+        let at = Some((st.uid, cursor, st.travel.clone()));
+        if self.moved_told.borrow().at == at {
+            return;
+        }
+        let moved = match &self.running {
+            Some(r) if !st.travel.is_empty() => r.machine.moved(self, cursor),
+            _ => Vec::new(),
+        };
+        let shown = self.moved_told.replace(MovedTold { at, shown: !moved.is_empty() }).shown;
+        if shown || !moved.is_empty() {
+            f(self, &moved);
+        }
+    }
+
+    /// The running command takes an input: the same cursor may now move something else.
+    pub(crate) fn forget_moved(&self) {
+        self.moved_told.borrow_mut().at = None;
+    }
+
+    /// The command ended: nothing is being moved.
+    pub(crate) fn clear_moved(&self) {
+        if self.moved_told.take().shown
+            && let Some(f) = MOVED_OBSERVER.get()
+        {
+            f(self, &[]);
+        }
     }
 }
 
@@ -344,6 +403,45 @@ mod tests {
         assert_eq!(s.travel(), vec![other.0]);
         s.cancel();
         assert!(s.travel().is_empty());
+    }
+
+    #[test]
+    fn the_moved_observer_is_told_once_per_cursor_and_once_that_it_is_over() {
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<Vec<Handle>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn told(_: &Session, moved: &[(Handle, EntityKind)]) {
+            TOLD.with(|v| v.borrow_mut().push(moved.iter().map(|m| m.0).collect()));
+        }
+        let taken = || TOLD.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        let _ = register_moved_observer(told);
+        let (mut s, h) = session();
+        let at = |x: f64| Vec2::new(x, 7.0);
+        for carried in [vec![], vec![h.0]] {
+            s.set_selection(vec![h]);
+            s.set_travel(carried.clone());
+            s.start("move").unwrap();
+            s.preview(at(1.0));
+            assert!(taken().is_empty(), "no base point yet");
+            s.input(crate::Input::Point(Vec2::ZERO)).unwrap();
+            for x in [1.0, 1.0, 2.0] {
+                s.preview(at(x));
+                s.drag(at(x));
+            }
+            let want = if carried.is_empty() { vec![] } else { vec![vec![h]; 2] };
+            assert_eq!(taken(), want, "{carried:?}");
+            s.cancel();
+            assert_eq!(taken().len(), carried.len(), "the end, when something was moving");
+        }
+        // Copy changes no object, at the same cursor too.
+        s.set_selection(vec![h]);
+        s.start_grip_edit(&[(h, 0)]).unwrap();
+        s.preview(at(3.0));
+        assert_eq!(taken(), vec![vec![h]]);
+        s.input(crate::Input::Keyword("Copy".into())).unwrap();
+        s.preview(at(3.0));
+        assert_eq!(taken(), vec![Vec::<Handle>::new()]);
+        s.cancel();
     }
 
     #[test]

@@ -16,6 +16,7 @@ use super::helpers::line;
 use super::machines::number;
 use super::modify::{
     at_elevation, extents_size, scale_drag_factor, scale_entities, scale_point_unit, scale_preview_factor, selection_extents, transform_entities,
+    transformed,
 };
 use crate::grips::{GripAction, GripMode, grip_action, grip_actions, mode_matrix};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Running, Session, Step};
@@ -158,7 +159,7 @@ impl GripEdit {
     }
 
     /// What the current mode moves: STRETCH the hot grips' objects, the others every target.
-    fn moved(&self) -> Vec<Handle> {
+    fn moved_handles(&self) -> Vec<Handle> {
         if self.mode != GripMode::Stretch {
             return self.targets.clone();
         }
@@ -363,7 +364,7 @@ impl GripEdit {
                     return Ok(Step::Done);
                 }
                 self.next_mode(s);
-                s.seed_grip_links(self.moved());
+                s.seed_grip_links(self.moved_handles());
                 s.echo(self.label());
                 Ok(Step::Continue)
             }
@@ -521,7 +522,7 @@ impl Interactive for GripEdit {
                 }
                 Input::Enter if !self.hot.is_empty() => {
                     self.picking = false;
-                    s.seed_grip_links(self.moved());
+                    s.seed_grip_links(self.moved_handles());
                     s.echo(self.label());
                     Ok(Step::Continue)
                 }
@@ -590,6 +591,25 @@ impl Interactive for GripEdit {
         out
     }
 
+    fn moved(&self, s: &Session, c: Vec2) -> Vec<(Handle, EntityKind)> {
+        if self.picking || self.copy {
+            return Vec::new();
+        }
+        let Ok(d) = s.doc() else { return Vec::new() };
+        let m = match self.ask {
+            Ask::Base | Ask::RefFirst | Ask::RefSecond(_) => return Vec::new(),
+            Ask::Action(a) => return self.acted(s, a, Some(c), None).filter(|(h, _)| !super::curves::is_locked(s, *h)).into_iter().collect(),
+            _ if self.mode == GripMode::Stretch => {
+                let edits = super::gripcmds::stretched(s, &self.hot, &self.targets, c - self.base);
+                return edits.into_iter().map(|(h, e)| (h, e.kind)).collect();
+            }
+            // Scaled by the factor a pick is applied at, not the preview's fallback.
+            Ask::Mode if self.mode == GripMode::Scale => positive(Some(self.drag_factor(c))).ok().map(|f| Mat3::scale_about(self.base, f)),
+            Ask::Mode | Ask::RefNew(_) => self.matrix(c),
+        };
+        m.map(|m| transformed(d, &self.targets, &m)).unwrap_or_default()
+    }
+
     /// `** SCALE **` at its mode prompt: the factor a pick at the cursor would apply, which is the
     /// factor the preview is drawn at. Where a pick would be refused there is none, and the preview
     /// is drawn at [`scale_preview_factor`]'s fallback.
@@ -621,7 +641,7 @@ impl Session {
         if g.hot.is_empty() {
             return Err(other("no grip"));
         }
-        let (label, moved) = (g.label(), g.moved());
+        let (label, moved) = (g.label(), g.moved_handles());
         let machine = crate::guard::Guarded::wrap(Box::new(g));
         let st = self.state()?;
         let (before, selection_before) = (st.doc.clone(), st.selection.clone());

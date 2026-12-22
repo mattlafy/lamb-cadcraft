@@ -1759,6 +1759,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
     // cursor; every other command keeps today's behavior.
     let over_array = app.ui.dialog.as_deref() == Some("array") && app.session.cursor.is_finite();
     let cursor = app.canvas.cursor.or(if over_array { Some(app.session.cursor) } else { None });
+    let overlays = cadcraft_render::overlays_generation();
     let drag = match (cursor, app.canvas.gpu.is_some()) {
         (Some(c), true) => app.session.drag(c),
         _ => None,
@@ -1783,6 +1784,10 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
             let list = rebuilt_preview(&st.doc, ents.iter(), scale);
             draw_list(painter, &xf, &list, bg, false);
         }
+    }
+    // LAMB (fork): T756 — the preview moved the lines that travel in the overlays, already drawn.
+    if cadcraft_render::overlays_generation() != overlays {
+        painter.ctx().request_repaint();
     }
     // LAMB (fork): T561 — the pick preview: removed pieces greyed, added ones, the picked parts.
     if let Some(pp) = &pick
