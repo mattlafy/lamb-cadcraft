@@ -105,7 +105,8 @@
 //!   `plan` (default) or `vertical` (section), entered; interactively `Enter detail name or
 //!   [Plan/Section] <Detail N>:`. `detailtag` (`dtag`) / `detailtags` / `detailflip {handle}` (LAMB ▸ Details ▸ Detail Flip):
 //!   detail tags in a plan or section view, their resolution report, and a tag's outside flip — see
-//!   [`crate::detailtags`]. `dxfimport {path | data, fileName?, name?, unitScale?}` (typed only,
+//!   [`crate::detailtags`]. `detailsave` / `detaillibrary` (LAMB ▸ Details): details saved to and used from
+//!   library folders — see [`crate::detaillib`]. `dxfimport {path | data, fileName?, name?, unitScale?}` (typed only,
 //!   Import DXF as View; IMPORT into Model space then MAKEVIEW is the menu's path): a DXF/DWG file's line work as a new unplaced plan view — see
 //!   [`crate::dxfimport`]. `lambopen {path}` (typed only, Import TS-app Project): TS-app interchange, not the save format
 //!   (LAMB's data lives in the DWG/DXF and ordinary Save/Open carry it) — a TS-app `.lamb`
@@ -1071,7 +1072,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .interactive(crate::querycmds::showlinks_machine),
         CommandSpec::new("detailtag", "Detail Tag", crate::detailtags::detailtag)
             .alias(&["dtag"])
-            .params("{detailViewId, corner?: bool, flip?: bool, tip:{x,y}, bubble:{x,y}}")
+            .params("{detailViewId | library: a saved detail's path, corner?: bool, flip?: bool, tip:{x,y}, bubble:{x,y}}")
             .menu(MENU_DETAILS)
             .interactive(crate::detailtags::detailtag_machine),
         CommandSpec::new("detailtags", "Detail Tags Report", crate::detailtags::detailtags).params("{viewId?}").noundo().menu(MENU_DETAILS),
@@ -1084,6 +1085,16 @@ pub fn commands() -> Vec<CommandSpec> {
             .params("{handle} → {handle, flip}")
             .menu(MENU_DETAILS)
             .interactive(crate::detailtags::detailflip_machine),
+        CommandSpec::new("detailsave", "Save Detail", crate::detaillib::detailsave)
+            .params("{viewId?, to?: project|company, type?: folder name, overwrite?: bool} → {path, name, type}")
+            .noundo()
+            .menu(MENU_DETAILS)
+            .interactive(crate::detaillib::detailsave_machine),
+        CommandSpec::new("detaillibrary", "Detail Library", crate::detaillib::detaillibrary)
+            .params("{company?: folder path|null} → {project, company, details: [{name, direction, type, path, library}]}")
+            .noundo()
+            .menu(MENU_DETAILS)
+            .interactive(crate::detaillib::detaillibrary_machine),
         CommandSpec::new("outsidepoint", "Outside Point", crate::outside::outsidepoint)
             .params("{point:{x,y}}")
             .interactive(crate::outside::outsidepoint_machine),
@@ -1226,7 +1237,7 @@ mod tests {
             ("Levels & Cuts", &["level", "levelline", "cutline", "viewhole", "gridname"]),
             ("Display", &["refpane", "underlay", "detailsnap", "panelock", "ucsalign", "ghosthide", "ghostshow"]),
             ("Links", &["link", "unlink", "showlinks"]),
-            ("Details", &["detailtag", "detailtags", "detailref", "repeat", "detailflip"]),
+            ("Details", &["detailtag", "detailtags", "detailref", "repeat", "detailflip", "detailsave", "detaillibrary"]),
             ("Walls & Framing", &["assemblyplan", "assemblyview", "wallrun", "wallfit", "wallconflicts", "studgrid", "studmove", "resolve"]),
             ("Line Roles", &["setrole", "layerrole", "accept"]),
         ];
