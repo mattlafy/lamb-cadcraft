@@ -375,8 +375,8 @@ mod tests {
         let r = rows(&s)?;
         assert_eq!(
             cells(&r),
-            [(gf, Some(false), None), (aa, None, None), (bb, Some(false), Some(false))],
-            "a section's parallel sibling is also an underlay candidate"
+            [(gf, Some(false), None), (aa, None, None), (bb, None, Some(false))],
+            "a section's parallel sibling is an underlay candidate, never a reference"
         );
         assert_eq!(r[1].cells[0].as_ref().map(|c| c.command.clone()), Some(("refpane".into(), json!({ "viewId": plan.0 }))));
 
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn vertical_rows_name_no_plan() -> R {
         let _g = crate::overlays::underlay::tests::lock();
-        let (mut s, _plan, a, b) = crate::refpane::tests::project()?;
+        let (mut s, plan, a, b) = crate::refpane::tests::project()?;
         s.execute("viewprops", &json!({ "mode": "rename", "viewId": b.0, "name": "North" }))?;
         s.execute("viewprops", &json!({ "mode": "intent", "viewId": b.0, "intent": "elevation" }))?;
         s.execute("editview", &json!({ "viewId": a.0 }))?;
@@ -397,8 +397,9 @@ mod tests {
         assert_eq!(r[2].label, "A-A");
         assert_eq!(r[3].label, "North");
         assert_eq!(r[3].fields, ["", ""], "a placed elevation on no sheet has empty fields");
-        assert_eq!(r[3].cells[0].as_ref().map(|c| c.tip.as_str()), Some("Show North — Elevation in the reference pane"));
         assert_eq!(r[3].cells[1].as_ref().map(|c| c.tip.as_str()), Some("Underlay North — Elevation"));
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        assert_eq!(rows(&s)?[3].cells[0].as_ref().map(|c| c.tip.as_str()), Some("Show North — Elevation in the reference pane"));
         Ok(())
     }
 
@@ -510,7 +511,7 @@ mod tests {
     #[test]
     fn a_sheet_field_leaves_the_cell_tips_alone() -> R {
         let _g = crate::overlays::underlay::tests::lock();
-        let (mut s, _plan, a, b) = crate::refpane::tests::project()?;
+        let (mut s, plan, a, b) = crate::refpane::tests::project()?;
         s.execute("editview", &json!({ "viewId": a.0 }))?;
         s.execute("sheetset", &json!({}))?;
         s.execute("editview", &json!({ "viewId": a.0 }))?;
@@ -518,8 +519,9 @@ mod tests {
         let bb = r.iter().find(|r| r.command == Some(("editview".into(), json!({ "viewId": b.0 })))).ok_or("no B-B")?;
         assert_eq!(bb.label, "B-B");
         assert!(!bb.fields[1].is_empty(), "{bb:?}");
-        assert_eq!(bb.cells[0].as_ref().map(|c| c.tip.as_str()), Some("Show B-B — Section in the reference pane"));
         assert_eq!(bb.cells[1].as_ref().map(|c| c.tip.as_str()), Some("Underlay B-B — Section"));
+        let gf = r.iter().find(|r| r.command == Some(("editview".into(), json!({ "viewId": plan.0 })))).ok_or("no plan")?;
+        assert_eq!(gf.cells[0].as_ref().map(|c| c.tip.as_str()), Some("Show Ground Floor — Plan in the reference pane"));
         Ok(())
     }
 
