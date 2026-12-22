@@ -24,7 +24,7 @@ pub enum SolidForm {
 #[serde(rename_all = "camelCase")]
 pub struct SynthesizedSolid {
     /// The outline entity, then the entities of its holes (in entity order), then — for a plan
-    /// solid — its linked vertical partners.
+    /// solid — the same outline drawn in other plans, then its linked vertical partners.
     pub entity_ids: Vec<Id>,
     pub provenance: ProvenanceKind,
     /// Planar closed loops, project-global mm, first vertex not repeated.
@@ -56,29 +56,50 @@ pub fn most_doubtful(kinds: &[ProvenanceKind]) -> ProvenanceKind {
 /// Extrude a planar loop along `axis`, offsets measured from the given loop. Bottom cap reversed
 /// so both caps wind outward.
 pub fn prism_from_loop(base_loop: &[Point3], axis: Point3, from: f64, to: f64) -> Vec<Vec<Point3>> {
-    prism_with_holes(base_loop, &[], base_loop, axis, from, to)
+    prism_with_holes(base_loop, &[], [base_loop, base_loop], axis, from, to)
 }
 
-/// [`prism_from_loop`] with holes: side walls round `outer` and round each hole (a hole winding
-/// opposite to `outer`, so its walls face into the void), and caps from `cap` — the outline with
-/// every hole bridged in (`bridge_holes`), or `outer` itself when there are none.
-pub fn prism_with_holes(outer: &[Point3], holes: &[Vec<Point3>], cap: &[Point3], axis: Point3, from: f64, to: f64) -> Vec<Vec<Point3>> {
-    if outer.len() < 3 || cap.len() < 3 {
+/// A void in a prism: its loop, wound opposite to the outline so its walls face into the void, and
+/// the stretch of the prism's axis it occupies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrismHole {
+    pub base_loop: Vec<Point3>,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// [`prism_from_loop`] with holes, each inside `from..to`. `caps` are the bottom and top end faces:
+/// the outline with every hole that reaches that end bridged in (`bridge_holes`), or `outer` itself
+/// when none does. A hole that stops short of an end is closed there by a cap of its own, facing
+/// into the void; short at both ends, it is a closed inner shell.
+pub fn prism_with_holes(outer: &[Point3], holes: &[PrismHole], caps: [&[Point3]; 2], axis: Point3, from: f64, to: f64) -> Vec<Vec<Point3>> {
+    let [bottom_cap, top_cap] = caps;
+    if outer.len() < 3 || bottom_cap.len() < 3 || top_cap.len() < 3 {
         return Vec::new();
     }
     let a = normalize3(axis);
     let lift = |lp: &[Point3], by: f64| lp.iter().map(|&p| add3(p, scale3(a, by))).collect::<Vec<_>>();
-    let mut faces = Vec::new();
-    for lp in std::iter::once(outer).chain(holes.iter().map(Vec::as_slice)).filter(|lp| lp.len() >= 3) {
+    let walls = |lp: &[Point3], from: f64, to: f64| -> Vec<Vec<Point3>> {
         let (bottom, top) = (lift(lp, from), lift(lp, to));
-        let n = lp.len();
-        faces.extend((0..n).map(|i| {
-            let j = (i + 1) % n;
-            vec![bottom[i], bottom[j], top[j], top[i]]
-        }));
+        let next = |v: &[Point3]| v.iter().copied().cycle().skip(1).take(v.len()).collect::<Vec<_>>();
+        let (bottom_next, top_next) = (next(&bottom), next(&top));
+        bottom.into_iter().zip(bottom_next).zip(top_next.into_iter().zip(top)).map(|((b0, b1), (t1, t0))| vec![b0, b1, t1, t0]).collect()
+    };
+    let mut faces = walls(outer, from, to);
+    let holes = || holes.iter().filter(|h| h.base_loop.len() >= 3);
+    for h in holes() {
+        faces.extend(walls(&h.base_loop, h.from, h.to));
     }
-    faces.push(lift(cap, from).into_iter().rev().collect());
-    faces.push(lift(cap, to));
+    for h in holes() {
+        if h.from > from {
+            faces.push(lift(&h.base_loop, h.from).into_iter().rev().collect());
+        }
+        if h.to < to {
+            faces.push(lift(&h.base_loop, h.to));
+        }
+    }
+    faces.push(lift(bottom_cap, from).into_iter().rev().collect());
+    faces.push(lift(top_cap, to));
     faces
 }
 
@@ -90,8 +111,8 @@ pub struct VerticalPrism {
 }
 
 /// A closed shape drawn in a placed vertical view, extruded symmetrically about its cut plane along
-/// the (unflipped) gaze direction. `holes` and `cap` are as [`prism_with_holes`] takes them, in the
-/// view's local space; `cap` is ignored when there are no holes.
+/// the (unflipped) gaze direction. `holes` run the full depth, wound as [`PrismHole`] says, and `cap`
+/// has them all bridged in, both in the view's local space; `cap` is ignored when there are none.
 pub fn vertical_prism(
     view: &ViewRef<'_>,
     host_view: &ViewRef<'_>,
@@ -108,8 +129,10 @@ pub fn vertical_prism(
     let faces = if holes.is_empty() {
         prism_from_loop(&base_loop, axis, -depth_mm / 2.0, depth_mm / 2.0)
     } else {
-        let holes3 = holes.iter().map(|h| to3(h)).collect::<Result<Vec<_>, _>>()?;
-        prism_with_holes(&base_loop, &holes3, &to3(cap)?, axis, -depth_mm / 2.0, depth_mm / 2.0)
+        let (from, to) = (-depth_mm / 2.0, depth_mm / 2.0);
+        let holes3 = holes.iter().map(|h| Ok(PrismHole { base_loop: to3(h)?, from, to })).collect::<Result<Vec<_>, String>>()?;
+        let cap = to3(cap)?;
+        prism_with_holes(&base_loop, &holes3, [&cap, &cap], axis, from, to)
     };
     Ok(VerticalPrism { faces, base_loop, axis })
 }
