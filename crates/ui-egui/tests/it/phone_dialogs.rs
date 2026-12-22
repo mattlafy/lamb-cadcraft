@@ -52,7 +52,7 @@ fn open(h: &mut App, dialog: &str) -> Id {
         _ => {
             for i in 0..12 {
                 let drawing = format!("A house with a rather long drawing name {i}.dxf");
-                app.recovery.items.push(Recoverable { path: format!("missing{i}.sv$").into(), drawing, modified: 0, bytes: 2048 });
+                app.recovery.items.push(Recoverable { path: format!("missing{i}.sv$"), drawing, modified: 0, bytes: 2048 });
             }
             "cc_drawing_recovery"
         }
@@ -77,7 +77,7 @@ fn click(h: &mut App, at: Pos2) {
 
 /// Where `label`'s button in `within` is.
 fn button(h: &App, within: Rect, label: &str) -> Rect {
-    h.query_all_by_role_and_label(Role::Button, label).map(|n| n.rect()).filter(|r| within.x_range().contains(r.center().x)).last().unwrap()
+    h.query_all_by_role_and_label(Role::Button, label).map(|n| n.rect()).filter(|r| within.x_range().contains(r.center().x)).next_back().unwrap()
 }
 
 /// Scroll the window at `at` to its end.
@@ -146,7 +146,7 @@ fn a_name_typed_before_a_selection_is_kept_until_one_is_made() {
         let name = |h: &App| {
             h.query_all_by_role(Role::TextInput)
                 .filter(|n| r.contains(n.rect().center()))
-                .last()
+                .next_back()
                 .map(|n| (n.rect(), n.value().unwrap_or_default()))
                 .unwrap()
         };
@@ -166,7 +166,7 @@ fn the_focused_text_box_stays_in_view_as_the_keyboard_opens() {
     let mut h = harness(PORTRAIT, true);
     let id = open(&mut h, "rename");
     let field =
-        |h: &App, r: Rect| h.query_all_by_role(Role::TextInput).map(|n| n.rect()).filter(|b| r.x_range().contains(b.center().x)).last().unwrap();
+        |h: &App, r: Rect| h.query_all_by_role(Role::TextInput).map(|n| n.rect()).filter(|b| r.x_range().contains(b.center().x)).next_back().unwrap();
     let before = area(&h, id);
     let at = field(&h, before).center();
     click(&mut h, at);
