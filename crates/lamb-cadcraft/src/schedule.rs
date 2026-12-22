@@ -16,9 +16,11 @@
 //! nearest to the crossing's `u`, no further from it than the plan's wall is wide, whose sill
 //! stands on the row's level (the level's floor up to the next
 //! floor, so a window above another in one cut is read at its own level). Height is head z minus
-//! sill z, Sill is sill z minus the floor. No such section, or no such bridge in it, shows `—` in
-//! both; nothing is guessed from defaults. Elevations are read for marks only, and blocks used as
-//! openings are not read.
+//! sill z, Sill is sill z minus the floor. With no such section, or no such opening in it, they come
+//! from the jambs' links to an elevation (LAMB T722, [`jamb_extent`]): the vertical extent of the
+//! plan's jamb caps, the straight segments square to the bridge at its ends. One linked cap is
+//! enough; caps that disagree read nothing. An opening neither reads shows `—` in both; nothing is
+//! guessed from defaults, and blocks used as openings are not read.
 //!
 //! [`crate::annotations`] writes each [`plan_marks`] entry into the plan's annotation block, so the
 //! plan and the schedule agree, and each [`elevation_marks`] entry into its elevation's (LAMB T710).
@@ -45,12 +47,13 @@ use cadcraft_geom::Vec3;
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
 use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_basis, vertical_gaze_dir, vertical_local_to_uz, vertical_uz_to_local};
 use lamb_core::derivation::read::ProjectRead;
+use lamb_core::derivation::resolve::{ProvenanceKind, VerticalExtent, resolve_cut_segment};
 use lamb_core::derivation::wall_junctions::{RunEnd, wall_graph};
 use lamb_core::derivation::wall_spaces::outside_on_left;
 use lamb_core::derivation::walls::{RunCurve, WallRun};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::point::{add2, cross2, dist2, dot2, lerp2, normalize2, sub2};
-use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, resolved_segments};
+use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, Id, Level, Placement, VerticalIntent};
 use serde_json::{Value, json};
@@ -65,7 +68,7 @@ use crate::schema::read_document;
 pub const OPENING_TITLE: &str = "Opening Schedule";
 pub(crate) const DEFAULT_LAYOUT: &str = "A602";
 const NONE: &str = "—";
-/// An elevation's mark height above the floor for an opening no section reads (LAMB T710).
+/// An elevation's mark height above the floor for an opening with no height or sill read (LAMB T710).
 pub const UNREAD_MARK_Z_MM: f64 = 1200.0;
 /// How near in `u` a nearer facing opening hides one behind it on an elevation.
 pub const HIDE_U_MM: f64 = 300.0;
@@ -289,6 +292,45 @@ fn opening_clusters(p: &DrawingProject<'_>, view: Id, layers: &[String]) -> Vec<
     groups
 }
 
+/// The vertical extent the jamb caps of opening `o` take from their links to an elevation (LAMB
+/// T722). A cap is a straight segment of any entity of the opening's plan, within
+/// `TOLERANCE.grouping_mm` of either end of the bridge (a point on the wall's centreline) and square
+/// to it within `TOLERANCE.angle_deg`. `None` when no cap has one authored or proposed extent, or
+/// when two differ by more than `TOLERANCE.height_agreement_mm`.
+fn jamb_extent(p: &DrawingProject<'_>, o: &Opening) -> Option<VerticalExtent> {
+    let along = normalize2(sub2(o.to, o.from));
+    let square = TOLERANCE.angle_deg.to_radians().sin();
+    let is_cap = |s: &ResolvedSegment| {
+        let len = dist2(s.from, s.to);
+        !is_arc(s.bulge)
+            && len > TOLERANCE.coincidence_mm
+            && dot2(sub2(s.to, s.from), along).abs() <= square * len
+            && [o.from, o.to].iter().any(|end| closest_point_on_segment(s, *end).distance <= TOLERANCE.grouping_mm)
+    };
+    let mut read: Option<VerticalExtent> = None;
+    for e in p.entities(o.mark.plan) {
+        let Some(poly) = e.polyline.as_deref() else { continue };
+        for s in resolved_segments(poly).iter().filter(|s| is_cap(s)) {
+            let spans = resolve_cut_segment(p, &e, s.index).unwrap_or_default();
+            let [span] = spans.as_slice() else { continue };
+            if !matches!(span.provenance, ProvenanceKind::Authored | ProvenanceKind::Proposed) {
+                continue;
+            }
+            let Some(extent) = span.extent else { continue };
+            match &read {
+                Some(first) => {
+                    let agree = |a: f64, b: f64| (a - b).abs() <= TOLERANCE.height_agreement_mm;
+                    if !agree(first.top, extent.top) || !agree(first.bottom, extent.bottom) {
+                        return None;
+                    }
+                }
+                None => read = Some(extent),
+            }
+        }
+    }
+    read
+}
+
 /// Every opening of every placed plan, in row order.
 pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
     let (found, levels) = openings(d);
@@ -306,17 +348,22 @@ pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
         let cuts = compute_cut_lines_for_view(&p, o.mark.plan).unwrap_or_default();
         let crossing =
             cuts.iter().filter(|c| is_section(c.source_view_id)).find_map(|c| crossing_u(c.from, c.to, o.from, o.to).map(|u| (c.source_view_id, u)));
-        let cut = crossing.zip(level).and_then(|((section, u), level)| {
+        // (height, sill above the floor)
+        let read = level.and_then(|level| {
             let floor = level.floor_elevation.value;
             let next = levels.iter().map(|l| l.floor_elevation.value).filter(|z| *z > floor + TOLERANCE.coincidence_mm).fold(f64::INFINITY, f64::min);
             let on_level = |sill: f64| sill >= floor - TOLERANCE.coincidence_mm && sill < next - TOLERANCE.coincidence_mm;
-            sections
-                .entry(section)
-                .or_insert_with(|| section_openings(&p, section))
-                .iter()
-                .filter(|(at, sill, _, _)| (at - u).abs() <= o.wall_width && on_level(*sill))
-                .min_by(|a, b| (a.0 - u).abs().total_cmp(&(b.0 - u).abs()))
-                .map(|(_, sill, head, _)| (head - sill, sill - floor))
+            let cut = crossing.and_then(|(section, u)| {
+                sections
+                    .entry(section)
+                    .or_insert_with(|| section_openings(&p, section))
+                    .iter()
+                    .filter(|(at, sill, _, _)| (at - u).abs() <= o.wall_width && on_level(*sill))
+                    .min_by(|a, b| (a.0 - u).abs().total_cmp(&(b.0 - u).abs()))
+                    .map(|(_, sill, head, _)| (*sill, *head))
+            });
+            let seen = || jamb_extent(&p, &o).map(|e| (e.bottom, e.top)).filter(|(sill, _)| on_level(*sill));
+            cut.or_else(seen).map(|(sill, head)| (head - sill, sill - floor))
         });
         let assembly = opening_assembly(d, o.mark.plan).unwrap_or_default();
         let jamb_detail = assembly.iter().find(|a| a.bridge == o.bridge && a.end.is_none()).and_then(|a| a.detail).and_then(name_of);
@@ -325,8 +372,8 @@ pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
             kind: if o.door { "Door" } else { "Window" }.to_owned(),
             level: level.map_or_else(|| NONE.to_owned(), |l| l.name.clone()),
             width: dist2(o.from, o.to),
-            height: cut.map(|c| c.0),
-            sill: cut.map(|c| c.1),
+            height: read.map(|c| c.0),
+            sill: read.map(|c| c.1),
             jamb_detail,
         });
     }
@@ -979,6 +1026,68 @@ pub(crate) mod tests {
             marks,
             [ElevationMark { view: south, mark: "W01".to_owned(), at: Point2 { x: 3000.0, y: UNREAD_MARK_Z_MM }, u: 3000.0, floor: 0.0, row: 0 }]
         );
+        Ok(())
+    }
+
+    /// `window_south` cut at 1200 with WALL-EXT caps closing both jambs, and a South elevation
+    /// (u = x + 500) with a WALL-EXT line at each `(plan x, sill, head)`. The plan edited.
+    fn jambs_in_elevation(jambs: &[(f64, f64, f64)]) -> T<(Session, Id, Id)> {
+        let (mut s, plan) = window_south()?;
+        s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": 1200 }))?;
+        layer(&mut s, "WALL-EXT")?;
+        for x in [2000.0, 3000.0] {
+            s.execute("line", &json!({ "points": [[x, 0.0], [x, 200.0]] }))?;
+        }
+        let south = elevation(&mut s, plan, "South", (-500.0, -1000.0), (5500.0, -1000.0))?;
+        s.execute("editview", &json!({ "viewId": south.0 }))?;
+        layer(&mut s, "WALL-EXT")?;
+        for &(x, sill, head) in jambs {
+            let ends = {
+                let p = DrawingProject::new(s.doc()?)?;
+                let v = p.view(south).ok_or("no elevation")?;
+                [sill, head].map(|z| vertical_uz_to_local(&v, Uz { u: x + 500.0, z })).map(|q| [q.x, q.y])
+            };
+            s.execute("line", &json!({ "points": ends }))?;
+        }
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        Ok((s, plan, south))
+    }
+
+    /// W01's Height and Sill cells.
+    fn height_and_sill(s: &Session) -> T<(String, String)> {
+        let r = rows(s)?;
+        let [w] = r.as_slice() else { return Err(format!("{r:?}").into()) };
+        Ok((w[4].clone(), w[5].clone()))
+    }
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_owned(), b.to_owned())
+    }
+
+    #[test]
+    fn a_window_no_section_cuts_reads_its_jambs_in_the_elevation() -> R {
+        let (s, _, south) = jambs_in_elevation(&[(2000.0, 900.0, 2100.0), (3000.0, 900.0, 2100.0)])?;
+        assert_eq!(height_and_sill(&s)?, pair("1200", "900"));
+        assert_eq!(mark_texts(&s, south)?, [("W01".to_owned(), 3000.0, 1500.0)]);
+        assert!(crate::annotations::settled(s.doc()?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn one_linked_jamb_is_enough_and_two_that_disagree_read_nothing() -> R {
+        let (s, ..) = jambs_in_elevation(&[(3000.0, 900.0, 2100.0)])?;
+        assert_eq!(height_and_sill(&s)?, pair("1200", "900"));
+        let (s, _, south) = jambs_in_elevation(&[(2000.0, 900.0, 2100.0), (3000.0, 1000.0, 2100.0)])?;
+        assert_eq!(height_and_sill(&s)?, pair(NONE, NONE));
+        assert_eq!(mark_texts(&s, south)?, [("W01".to_owned(), 3000.0, UNREAD_MARK_Z_MM)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_section_through_the_window_wins_over_its_elevation() -> R {
+        let (mut s, plan, _) = jambs_in_elevation(&[(2000.0, 900.0, 2100.0), (3000.0, 900.0, 2100.0)])?;
+        section_through(&mut s, plan, &[(800.0, 2300.0)], 3000.0)?;
+        assert_eq!(height_and_sill(&s)?, pair("1500", "800"));
         Ok(())
     }
 }
