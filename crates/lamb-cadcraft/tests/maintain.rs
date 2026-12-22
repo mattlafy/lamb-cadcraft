@@ -2371,3 +2371,112 @@ fn a_circle_picked_by_a_box_is_still_picked_after_a_grip_edit() -> R {
     assert!(s.travel().is_empty());
     Ok(())
 }
+
+// ------------------------- LAMB T756: every view previews the lines that follow the one placed --
+
+/// The preview is process-global: one test at a time.
+static PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The lines drawn as following in view `name`, rounded to a thousandth.
+fn followers(s: &Session, name: &str, min_dash: f64) -> Result<Vec<Vec<[f64; 2]>>, Box<dyn std::error::Error>> {
+    let space = cadcraft_doc::Space::Block(lamb_cadcraft::schema::view_block_name(named(s, name, 0)?.0));
+    let opts = cadcraft_render::Options { min_dash, view_height: 6000.0, ..Default::default() };
+    let list = lamb_cadcraft::overlays::lamb_overlay(s.doc()?, &space, &opts);
+    let r = |v: f64| (v * 1e3).round() / 1e3 + 0.0;
+    let mine = list.prims.iter().filter(|p| p.handle == Handle(0) && p.color == cadcraft_color::Rgb(0, 190, 255));
+    Ok(mine.map(|p| list.points(p).iter().map(|p| [r(p.x), r(p.y)]).collect()).collect())
+}
+
+/// Makes the grip of line `name` 0 at `at` hot, with only that line selected and its view edited.
+fn grab(s: &mut Session, name: &str, at: Corner) -> R {
+    let (view, line) = named(s, name, 0)?;
+    s.execute("editview", &json!({"viewId": view.0}))?;
+    let line = Handle(line.0);
+    s.set_selection(vec![line]);
+    let d = s.doc()?;
+    let grips = cadcraft_engine::grips::shown_grips(d, d.entity(line).ok_or("no line")?, s.anno_view());
+    let i = grips.iter().position(|g| (g.x - at.0).hypot(g.y - at.1) < 1e-6).ok_or("no grip there")?;
+    s.start_grip_edit(&[(line, i)])?;
+    Ok(())
+}
+
+#[test]
+fn a_dragged_wall_previews_its_section_line_and_the_wall_above() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = two_circles()?;
+    let to = cadcraft_geom::Vec2::new(5100.0, 2000.0);
+    grab(&mut s, "P0", (5000.0, 2000.0))?;
+    s.preview(to);
+    let (section, above) = (vec![vec![[5100.0, 0.0], [5100.0, 6000.0]]], vec![vec![[5100.0, 0.0], [5100.0, 4000.0]]]);
+    let shown = |s: &Session| -> Result<_, Box<dyn std::error::Error>> { Ok((followers(s, "S0", 2.0)?, followers(s, "P1", 2.0)?)) };
+    assert_eq!(shown(&s)?, (section.clone(), above.clone()));
+    assert!(followers(&s, "P0", 2.0)?.is_empty(), "the dragged wall has its own preview");
+    assert!(followers(&s, "S0", 0.0)?.is_empty(), "never plotted");
+    s.toggle_grip_links();
+    s.preview(to);
+    assert_eq!(shown(&s)?, (vec![], vec![]), "left behind");
+    s.toggle_grip_links();
+    s.preview(to);
+    assert_eq!(shown(&s)?, (section, above));
+    s.cancel();
+    assert_eq!(shown(&s)?, (vec![], vec![]), "Esc");
+    Ok(())
+}
+
+#[test]
+fn a_move_previews_only_the_picked_circles_line() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = two_circles()?;
+    idle_box(&mut s, LOW, false)?;
+    s.start("move")?;
+    points(&mut s, &[(0.0, 0.0)])?;
+    s.drag(cadcraft_geom::Vec2::new(100.0, 0.0));
+    assert_eq!(followers(&s, "P0", 2.0)?, [[[5100.0, 0.0], [5100.0, 4000.0]]]);
+    assert!(followers(&s, "P1", 2.0)?.is_empty());
+    points(&mut s, &[(100.0, 0.0)])?;
+    assert_eq!(walls(&s)?, (5100.0, 5000.0, 1));
+    assert!(followers(&s, "P0", 2.0)?.is_empty(), "placed");
+    Ok(())
+}
+
+/// In every grip mode, what each other view previews is what the pick then leaves there.
+#[test]
+fn the_preview_is_what_the_pick_produces() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut followed = 0;
+    for (mode, to) in [(5130.0, 2000.0), (5130.0, 2040.0), (5400.0, 2700.0), (5001.0, 2000.2), (5010.0, 2900.0)].into_iter().enumerate() {
+        let mut s = two_circles()?;
+        let before = [vertices(&s, "S0", 0)?, vertices(&s, "P1", 0)?];
+        grab(&mut s, "P0", (5000.0, 2000.0))?;
+        for _ in 0..mode {
+            s.input(cadcraft_engine::Input::Enter)?;
+        }
+        s.preview(cadcraft_geom::Vec2::new(to.0, to.1));
+        let shown = [followers(&s, "S0", 2.0)?, followers(&s, "P1", 2.0)?];
+        points(&mut s, &[to])?;
+        assert!(s.running.is_none());
+        for ((name, was), shown) in ["S0", "P1"].into_iter().zip(before).zip(shown) {
+            let now = vertices(&s, name, 0)?;
+            assert_eq!(shown, if now == was { vec![] } else { vec![now] }, "mode {mode}, {name}");
+            followed += shown.len();
+        }
+    }
+    assert!(followed >= 4, "{followed}");
+    Ok(())
+}
+
+/// The line's lower end pulled up past the lower circle: that link breaks though it was carried.
+#[test]
+fn a_link_broken_while_carried_gets_no_ctrl_advice() -> R {
+    for (taps, echo) in [(0, "Links: 1 link broken"), (1, "Links: 1 link broken (tap Ctrl while dragging to carry it)")] {
+        let mut s = two_circles()?;
+        grab(&mut s, "S0", (5000.0, 0.0))?;
+        for _ in 0..taps {
+            s.toggle_grip_links();
+        }
+        let mark = s.log_mark();
+        points(&mut s, &[(5000.0, 2000.0)])?;
+        assert_eq!(s.log_since(mark).iter().find(|l| l.starts_with("Links: ")).map(String::as_str), Some(echo));
+    }
+    Ok(())
+}

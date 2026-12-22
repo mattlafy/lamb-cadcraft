@@ -246,6 +246,8 @@ pub struct Session {
     pub grip_carries_links: bool,
     /// The travel set the running grip edit put aside ([`travel::GripLinks`]).
     grip_links: Option<travel::GripLinks>,
+    /// What the moved-objects observer was last told ([`travel::MovedObserver`]).
+    moved_told: std::cell::RefCell<travel::MovedTold>,
 }
 
 impl Default for Session {
@@ -318,6 +320,7 @@ impl Session {
             pick_hint: None,
             grip_carries_links: true,
             grip_links: None,
+            moved_told: Default::default(),
         }
     }
 

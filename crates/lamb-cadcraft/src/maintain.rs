@@ -71,6 +71,7 @@ use std::sync::Arc;
 use cadcraft_doc::{Drawing, EntityKind, Handle};
 use cadcraft_engine::Session;
 use cadcraft_engine::travel::SelBox;
+use cadcraft_geom::Vec2;
 use lamb_core::derivation::linking::{find_auto_links, find_link_for_marker, link_still_coincides};
 use lamb_core::derivation::markers::{
     Marker, MarkerShape, compute_link_markers_for_view, compute_markers_for_view, compute_seen_markers_for_vertical_view,
@@ -135,8 +136,9 @@ impl MaintenanceReport {
     }
 
     /// The one line saying what the command did across its links; `None` when it did nothing.
-    /// `grip`: it was a grip edit, where Ctrl decides whether links come along (LAMB T754).
-    pub fn links_line(&self, grip: bool) -> Option<String> {
+    /// `grip`: it was a grip edit, and whether it carried its links along or left them behind, which
+    /// Ctrl decides (LAMB T754). A link that broke while carried gets no advice.
+    pub fn links_line(&self, grip: Option<bool>) -> Option<String> {
         let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
         let mut parts = Vec::new();
         if self.travelled_lines > 0 {
@@ -147,7 +149,8 @@ impl MaintenanceReport {
         }
         match self.separated.len() {
             0 => {}
-            n if grip => {
+            n if grip == Some(true) => parts.push(format!("{} broken", count(n, "link"))),
+            n if grip == Some(false) => {
                 let them = if n == 1 { "it" } else { "them" };
                 parts.push(format!("{} broken (tap Ctrl while dragging to carry {them})", count(n, "link")));
             }
@@ -380,6 +383,22 @@ fn travel(before_entities: &EntityMap, after: &mut Drawing, travel_set: &[Id], r
     report.travelled_lines = moved.iter().map(|t| t.lines).sum();
     report.travelled_views = moved.iter().map(|t| t.view_id).collect::<BTreeSet<_>>().len();
     apply_travels(after, &travels)
+}
+
+/// The lines that travel when `moved` (each object as the command would leave it) is applied to `d`:
+/// their views and new geometry, by the same steps as the command's own maintenance up to step 0.
+pub(crate) fn preview_travel(d: &Drawing, moved: &[(Handle, EntityKind)], travel_set: &[Id]) -> Result<Vec<(Id, Polyline2)>, SchemaError> {
+    let before = entity_map(&DrawingProject::new(d)?);
+    let mut after = d.clone();
+    for (h, kind) in moved {
+        after.modify_entity(*h, |e| e.kind = kind.clone()).map_err(|e| derivation_error(e.to_string()))?;
+    }
+    crate::corners::maintain_corners(d, &mut after)?;
+    let mut report = MaintenanceReport::default();
+    travel(&before, &mut after, travel_set, &mut report)?;
+    let p = DrawingProject::new(&after)?;
+    let line = |id: &Id| Some((p.entity_view_id(*id)?, p.entity(*id)?.polyline?.into_owned()));
+    Ok(report.travelled.iter().filter_map(line).collect())
 }
 
 /// Writes every travelled entity's geometry and keeps the links on them true: ends past an inserted
@@ -903,7 +922,8 @@ pub fn link_observer(s: &mut Session, before: &Arc<Drawing>) {
     let travel_set: Vec<Id> = s.travel().into_iter().map(Id).collect();
     match maintain_links(before, &mut after, &now(), &travel_set) {
         Ok(report) => {
-            for line in report.links_line(s.grip_edit_has_links()).into_iter().chain(report.unreachable_lines()) {
+            let grip = s.grip_edit_has_links().then_some(s.grip_carries_links);
+            for line in report.links_line(grip).into_iter().chain(report.unreachable_lines()) {
                 s.echo(line);
             }
             if !report.is_empty()
@@ -967,10 +987,16 @@ fn box_takes(bx: &SelBox, m: &Marker, r: f64) -> bool {
     }
     // The box's point nearest the centre; the axes scale apart, so it is nearest in the ellipse's
     // (or the diamond's) own measure too.
-    let (dx, dy) = (c.x.max(lo.x).min(hi.x) - c.x, c.y.max(lo.y).min(hi.y) - c.y);
+    marker_measure(m, r, Vec2::new(c.x.max(lo.x).min(hi.x), c.y.max(lo.y).min(hi.y))) <= 1.0
+}
+
+/// How far out `p` is from the centre of marker `m` drawn at radius `r`: 0 there, 1 on its outline.
+pub(crate) fn marker_measure(m: &Marker, r: f64, p: Vec2) -> f64 {
+    let (a, b) = semi_axes(m.shape, r);
+    let (x, y) = ((p.x - m.position.x) / a, (p.y - m.position.y) / b);
     match m.shape {
-        MarkerShape::Diamond => (dx / a).abs() + (dy / b).abs() <= 1.0,
-        _ => (dx / a).powi(2) + (dy / b).powi(2) <= 1.0,
+        MarkerShape::Diamond => x.abs() + y.abs(),
+        _ => x.hypot(y),
     }
 }
 

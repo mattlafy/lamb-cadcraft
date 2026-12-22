@@ -89,7 +89,7 @@ pub fn set_layer_hatch(l: &mut Layer, spec: Option<&LayerHatch>) -> std::result:
 }
 
 /// The points of a converted entity, arcs flattened to chords of at most 10°.
-fn flattened(poly: &lamb_core::geometry::Polyline2) -> Vec<Vec2> {
+pub(crate) fn flattened(poly: &lamb_core::geometry::Polyline2) -> Vec<Vec2> {
     let mut out = vec![Vec2::new(poly.start.x, poly.start.y)];
     let mut segs = resolved_segments(poly);
     if poly.closed

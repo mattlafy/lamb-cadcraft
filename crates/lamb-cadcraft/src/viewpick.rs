@@ -14,19 +14,25 @@
 //! of the selection's travel set instead (TS T110 `toggleTravelLink`); the selection stays. The
 //! engine's travel observer mirrors the set into [`travelling`], which the overlay provider reads
 //! to ring each travelling link's markers — process-global in the same way as [`highlighted`].
+//!
+//! While a linked line is being placed, the engine's moved observer mirrors the lines that would
+//! travel with it into [`following`], and the overlay provider draws each in its own view
+//! (LAMB T756).
 
 use std::sync::{Mutex, PoisonError};
 
-use cadcraft_doc::{Handle, Space};
+use cadcraft_doc::{EntityKind, Handle, Space};
 use cadcraft_engine::Session;
 use cadcraft_engine::idle_pick::IdlePicked;
 use cadcraft_geom::Vec2;
 use lamb_core::derivation::linking::find_link_for_marker;
-use lamb_core::derivation::markers::{Marker, compute_cut_lines_for_view, compute_markers_for_view};
+use lamb_core::derivation::markers::{Marker, compute_cut_lines_for_view, compute_link_markers_for_view};
+use lamb_core::geometry::Polyline2;
 use lamb_core::geometry::point::Point2;
 use lamb_core::model::Id;
 
-use crate::overlays::{marker_radius_at, semi_axes, view_id, view_of};
+use crate::maintain::{marker_measure, preview_travel};
+use crate::overlays::{marker_radius_at, view_id, view_of};
 use crate::schema::view_block_name;
 
 /// Distance from `p` to segment `a`–`b` (TS `distToSegment`).
@@ -58,10 +64,8 @@ pub fn pick_cut_line(s: &mut Session, p: Vec2, aperture: f64) -> Option<String> 
 /// outline (TS `findMarkerAt` hits within the drawn outline). Within `aperture` of the centre
 /// always counts as 0..1.
 fn marker_hit(m: &Marker, r: f64, p: Vec2, aperture: f64) -> Option<f64> {
-    let (a, b) = semi_axes(m.shape, r);
-    let (dx, dy) = (p.x - m.position.x, p.y - m.position.y);
-    let k = ((dx / a).powi(2) + (dy / b).powi(2)).sqrt();
-    let near = (dx * dx + dy * dy).sqrt() <= aperture;
+    let k = marker_measure(m, r, p);
+    let near = (p.x - m.position.x).hypot(p.y - m.position.y) <= aperture;
     (k <= 1.0 || near).then_some(k.min(1.0))
 }
 
@@ -81,7 +85,7 @@ fn toggle_travel_link(s: &mut Session, p: Vec2, aperture: f64) -> bool {
     let link = {
         let Ok(d) = s.doc() else { return false };
         let Some((dp, view)) = view_of(d, &space) else { return false };
-        let Ok(markers) = compute_markers_for_view(&dp, view) else { return false };
+        let Ok(markers) = compute_link_markers_for_view(&dp, view) else { return false };
         markers
             .iter()
             .filter(|m| m.filled)
@@ -155,12 +159,41 @@ pub(crate) fn travelling() -> Vec<Id> {
     TRAVEL.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The lines that would travel with what the running command moves, each with its view, mirrored out
+/// of the engine for the overlay provider.
+static FOLLOWING: Mutex<Vec<(Id, Polyline2)>> = Mutex::new(Vec::new());
+
+/// The engine's moved observer: work out what travels, and redraw the overlays when that changed. A
+/// failure previews nothing; the command's own maintenance reports it.
+fn mirror_moved(s: &Session, moved: &[(Handle, EntityKind)]) {
+    let lines = match s.doc() {
+        Ok(d) if !moved.is_empty() => {
+            let travel: Vec<Id> = s.travel().into_iter().map(Id).collect();
+            preview_travel(d, moved, &travel).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let mut following = FOLLOWING.lock().unwrap_or_else(PoisonError::into_inner);
+    if *following != lines {
+        *following = lines;
+        drop(following);
+        cadcraft_render::bump_overlays();
+    }
+}
+
+/// The lines of `view` that would travel with what the running command moves, as they would end up.
+pub(crate) fn following(view: Id) -> Vec<Polyline2> {
+    let all = FOLLOWING.lock().unwrap_or_else(PoisonError::into_inner);
+    all.iter().filter(|(v, _)| *v == view).map(|(_, line)| line.clone()).collect()
+}
+
 /// Register [`idle_pick`] as the engine's idle-pick hook, [`mirror_pick`] as its picked-object
-/// observer and [`mirror_travel`] as its travel observer.
+/// observer, [`mirror_travel`] as its travel observer and [`mirror_moved`] as its moved observer.
 pub(crate) fn register() -> Result<(), &'static str> {
     cadcraft_engine::idle_pick::register_idle_pick(idle_pick)?;
     cadcraft_engine::idle_pick::register_picked_observer(mirror_pick)?;
-    cadcraft_engine::travel::register_travel_observer(mirror_travel)
+    cadcraft_engine::travel::register_travel_observer(mirror_travel)?;
+    cadcraft_engine::travel::register_moved_observer(mirror_moved)
 }
 
 #[cfg(test)]
