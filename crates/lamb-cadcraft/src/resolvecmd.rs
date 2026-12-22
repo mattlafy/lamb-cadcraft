@@ -2,7 +2,8 @@
 //! conflicting data in the drawing, then the gaps in its drawing set. Reported: lamb-core's
 //! [`find_issues`] conflicts and stale links, each plan polyline whose linked lines disagree on its
 //! height ([`polyline_height_conflict`], which takes a sloped line as a plane), each marker with more
-//! than one same-layer line through it ([`crowded_marker_issues`], LAMB T650), then the assembly
+//! than one same-layer line through it ([`crowded_marker_issues`], LAMB T650), each view the 3D does
+//! not reproduce when sliced there ([`view_mismatch_issues`], LAMB T751), then the assembly
 //! plans' own gaps ([`wall_issues`], LAMB T393: width conflicts and junctions with no corner
 //! detail, then runs with no detail (LAMB T471), for plans that have an assembly block). Not
 //! reported: a segment with no height of its own, whether defaulted or between two crossings: one
@@ -19,9 +20,11 @@
 use cadcraft_doc::{Handle, Space};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step, View};
 use cadcraft_geom::Vec2;
+use lamb_core::derivation::consistency::view_mismatches;
 use lamb_core::derivation::issues::{Issue, IssueKind, find_issues};
 use lamb_core::derivation::read::{ProjectRead, ViewKind};
 use lamb_core::derivation::resolve::polyline_height_conflict;
+use lamb_core::derivation::synthesis::synthesize;
 use lamb_core::model::LineRole;
 use serde_json::{Value, json};
 
@@ -40,9 +43,37 @@ fn issues(s: &Session) -> Result<Vec<Issue>> {
     let conflicts = polyline_conflicts(&dp, &list)?;
     list.extend(conflicts);
     list.extend(crowded_marker_issues(d).map_err(other)?);
+    list.extend(view_mismatch_issues(&dp)?);
     list.sort_by_key(|i| i.priority);
     list.extend(wall_issues(d).map_err(other)?);
     Ok(list)
+}
+
+/// One issue per place a view and the 3D sliced at its cut plane disagree.
+fn view_mismatch_issues(dp: &DrawingProject<'_>) -> Result<Vec<Issue>> {
+    let synthesis = synthesize(dp).map_err(other)?;
+    let kind = IssueKind::ViewMismatch;
+    Ok(view_mismatches(dp, &synthesis)
+        .map_err(other)?
+        .into_iter()
+        .map(|m| {
+            let ids: Vec<String> = m.entity_ids.iter().map(ToString::to_string).collect();
+            let (side, note) = if m.missing {
+                ("missing", "The 3D does not reproduce this outline.")
+            } else {
+                ("extra", "The 3D shows an edge here that this view does not draw.")
+            };
+            Issue {
+                id: format!("view_mismatch:{}:{side}:{}", m.view_id, ids.join(",")),
+                kind,
+                view_id: m.view_id,
+                location: m.location,
+                entity_ids: m.entity_ids,
+                priority: kind.priority(),
+                note: note.to_owned(),
+            }
+        })
+        .collect())
 }
 
 /// One issue per plan polyline whose linked lines disagree on its height, leaving out a polyline
@@ -476,6 +507,32 @@ mod tests {
         assert_eq!(got.len(), 1, "{r}");
         assert_eq!(got[0]["kind"], json!("conflicted_extent"));
         assert_eq!(got[0]["location"], json!({ "x": 8000.0, "y": 2000.0 }));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_steps_to_a_section_the_3d_does_not_reproduce() -> R {
+        let _g = crate::overlays::underlay::tests::lock();
+        set_attention(None);
+        let (mut s, plan) = new_project()?;
+        s.execute("layer.new", &json!({ "name": "WALL-EXT", "current": true }))?;
+        let outline = new_pline(&mut s, plan, json!([[0, 0], [5000, 0], [5000, 4000], [0, 4000]]), true)?;
+        let section = new_section(&mut s, plan, "A-A", [-1000.0, 2000.0], [9000.0, 2000.0])?;
+        // u = x + 1000: the section draws the shape 500 wider than the plan does.
+        let profile = new_pline(&mut s, section, json!([[1000, 0], [1000, 2700], [6500, 2700], [6500, 0]]), true)?;
+        link(&mut s, (outline, 3, 0.5), (profile, 0.0))?;
+        let found = issues(&s)?;
+        let n = found.iter().position(|i| i.kind == IssueKind::ViewMismatch && i.entity_ids == [profile]).ok_or("no mismatch")?;
+        let issue = &found[n];
+        assert_eq!((issue.view_id, issue.location, issue.priority), (section, lamb_core::geometry::Point2 { x: 6500.0, y: 1350.0 }, 2));
+        assert_eq!(issue.note, "The 3D does not reproduce this outline.");
+        s.start("resolve")?;
+        for _ in 0..n {
+            s.input(Input::Keyword("Next".into()))?;
+        }
+        assert!(at(&s, issue)?, "the section, centred on the edge");
+        assert_eq!(current_attention(), Some((view_block_name(section), vec![Handle(profile.0)])));
+        s.input(Input::Cancel)?;
         Ok(())
     }
 

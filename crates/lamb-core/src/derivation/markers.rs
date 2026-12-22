@@ -429,13 +429,13 @@ fn is_zero(n: &usize) -> bool {
 pub const SOLID_CUT_PROPOSAL_PREFIX: &str = "solidcut:";
 
 /// How a point on a view's cut plane maps back into the view's local 2D.
-enum ToLocal<'a> {
+pub(super) enum ToLocal<'a> {
     Plan(ViewRef<'a>),
     Vertical(ViewRef<'a>, VerticalBasis),
 }
 
 impl ToLocal<'_> {
-    fn map(&self, p: Point3) -> Result<Point2, String> {
+    pub(super) fn map(&self, p: Point3) -> Result<Point2, String> {
         match self {
             ToLocal::Plan(view) => plan_global_to_local_xy(view, Point2 { x: p.x, y: p.y }),
             ToLocal::Vertical(view, basis) => Ok(vertical_uz_to_local(view, Uz { u: project_to_u(basis, Point2 { x: p.x, y: p.y }), z: p.z })),
@@ -444,7 +444,7 @@ impl ToLocal<'_> {
 }
 
 /// A placed view's cut plane in global 3D; `None` for a floating or detail view.
-fn cut_plane_for_view<'a>(doc: &'a impl ProjectRead, view: ViewRef<'a>) -> Result<Option<(HalfSpace, ToLocal<'a>)>, String> {
+pub(super) fn cut_plane_for_view<'a>(doc: &'a impl ProjectRead, view: ViewRef<'a>) -> Result<Option<(HalfSpace, ToLocal<'a>)>, String> {
     match view.kind {
         ViewKind::Plan => {
             let Some(d) = plan_cut_elevation(&view) else { return Ok(None) };
