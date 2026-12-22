@@ -71,7 +71,9 @@ use cadcraft_doc::{Drawing, EntityKind, Handle};
 use cadcraft_engine::Session;
 use cadcraft_engine::travel::SelBox;
 use lamb_core::derivation::linking::{find_auto_links, find_link_for_marker, link_still_coincides};
-use lamb_core::derivation::markers::{Marker, compute_link_markers_for_view, compute_markers_for_view, compute_seen_markers_for_vertical_view};
+use lamb_core::derivation::markers::{
+    Marker, MarkerShape, compute_link_markers_for_view, compute_markers_for_view, compute_seen_markers_for_vertical_view,
+};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::read::{EntityRef, ViewKind};
 use lamb_core::derivation::travel::{FaceTravel, SegmentMove, index_past_connectors, travel_faces, travel_segment_move};
@@ -912,9 +914,12 @@ fn box_takes(bx: &SelBox, m: &Marker, r: f64) -> bool {
         return lo.x <= c.x - a && c.x + a <= hi.x && lo.y <= c.y - b && c.y + b <= hi.y;
     }
     // The box's point nearest the centre; the axes scale apart, so it is nearest in the ellipse's
-    // own measure too.
+    // (or the diamond's) own measure too.
     let (dx, dy) = (c.x.max(lo.x).min(hi.x) - c.x, c.y.max(lo.y).min(hi.y) - c.y);
-    (dx / a).powi(2) + (dy / b).powi(2) <= 1.0
+    match m.shape {
+        MarkerShape::Diamond => (dx / a).abs() + (dy / b).abs() <= 1.0,
+        _ => (dx / a).powi(2) + (dy / b).powi(2) <= 1.0,
+    }
 }
 
 /// Registers [`crate::flatz::flatz_observer`] (every view block entity flattened to Z = 0, LAMB T588,
@@ -1089,6 +1094,28 @@ mod tests {
             layer(&mut fx.s, "WALL-EXT")?;
             let (a, b) = (at(&fx.s, fx.elev, 2500.0, 900.0)?, at(&fx.s, fx.elev, 2500.0, 2100.0)?);
             line(&mut fx.s, a, b)
+        }
+
+        #[test]
+        fn a_box_takes_a_diamond_by_its_drawn_outline() -> R {
+            use super::super::{SelBox, box_takes};
+            let fx = fixture(true)?;
+            let dp = DrawingProject::new(fx.s.doc()?)?;
+            let m = compute_link_markers_for_view(&dp, fx.elev)?.into_iter().find(|m| Some(m.source_entity_id) == fx.cap).ok_or("no marker")?;
+            // Corners in marker radii from the centre, the radius 100.
+            let takes = |crossing: bool, lo: (f64, f64), hi: (f64, f64)| {
+                let mut bounds = cadcraft_geom::Bounds2::EMPTY;
+                for (x, y) in [lo, hi] {
+                    bounds.add(cadcraft_geom::Vec2::new(m.position.x + 100.0 * x, m.position.y + 100.0 * y));
+                }
+                box_takes(&SelBox { bounds, crossing, removing: false }, &m, 100.0)
+            };
+            assert!(takes(true, (0.9, -0.05), (2.0, 0.05)), "over a tip");
+            assert!(takes(true, (0.45, 0.45), (2.0, 2.0)), "over a side");
+            assert!(!takes(true, (0.6, 0.6), (2.0, 2.0)), "inside a circle's outline, clear of the diamond's side");
+            assert!(takes(false, (-1.1, -1.1), (1.1, 1.1)), "enclosed");
+            assert!(!takes(false, (-1.1, -1.1), (0.9, 1.1)), "a tip outside");
+            Ok(())
         }
 
         fn cap_points(s: &Session, cap: Id) -> T<Vec<(f64, f64)>> {

@@ -37,6 +37,8 @@ pub enum MarkerShape {
     Circle,
     Ellipse2,
     Ellipse5,
+    /// A seen marker ([`compute_seen_markers_for_vertical_view`]); every other shape is a cut marker.
+    Diamond,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,7 +288,7 @@ pub fn compute_seen_markers_for_vertical_view(doc: &impl ProjectRead, view: &Vie
                     source_segment_param: t,
                     position: world_to_local2(transform, Point2 { x: u, y: z }),
                     theta_deg,
-                    shape: MarkerShape::Circle,
+                    shape: MarkerShape::Diamond,
                     filled: marker_filled(doc, entity.id, &segments, view.id, point_at_param(seg, t)),
                     assumed_z,
                 });
@@ -297,8 +299,8 @@ pub fn compute_seen_markers_for_vertical_view(doc: &impl ProjectRead, view: &Vie
 }
 
 /// The markers a line in `view_id` links through: [`compute_markers_for_view`] plus an
-/// elevation's seen markers (LAMB T720, §5b; sections are deferred). Only linking and link
-/// maintenance use it; every other caller keeps cut markers only.
+/// elevation's seen markers (LAMB T720, §5b; sections are deferred): what a view
+/// draws, snaps to, links and reviews.
 pub fn compute_link_markers_for_view(doc: &impl ProjectRead, view_id: Id) -> Result<Vec<Marker>, String> {
     let mut markers = compute_markers_for_view(doc, view_id)?;
     if let Some(view) = doc.view(view_id).filter(|v| v.kind == ViewKind::Vertical) {
@@ -857,7 +859,7 @@ mod seen_marker_tests {
         let m = seen(&p)?;
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!((m[0].position.x, m[0].position.y, m[0].source_segment_param), (2500.0, 1200.0, 0.0));
-        assert_eq!(m[0].shape, MarkerShape::Circle);
+        assert_eq!(m[0].shape, MarkerShape::Diamond);
         assert!(!m[0].filled);
         assert_eq!(compute_link_markers_for_view(&p, ELEV)?, m, "no cut marker: the segment never reaches the cut line");
         // Drawn the other way, the near end is the segment's end.
@@ -872,7 +874,8 @@ mod seen_marker_tests {
         assert!(seen(&project((2000.0, 0.0), (2200.0, 200.0), VerticalIntent::Elevation, false))?.is_empty(), "at 45°");
         let crossing = project((2000.0, -1500.0), (2000.0, 200.0), VerticalIntent::Elevation, false);
         assert!(seen(&crossing)?.is_empty(), "crossing the cut line");
-        assert_eq!(compute_link_markers_for_view(&crossing, ELEV)?.len(), 1, "only its cut marker");
+        let cut = compute_link_markers_for_view(&crossing, ELEV)?;
+        assert_eq!(cut.iter().map(|m| m.shape).collect::<Vec<_>>(), [MarkerShape::Circle], "only its cut marker");
         let sec = project((2000.0, 0.0), (2000.0, 200.0), VerticalIntent::Section, false);
         assert!(seen(&sec)?.is_empty(), "a section");
         assert!(compute_link_markers_for_view(&sec, ELEV)?.is_empty());

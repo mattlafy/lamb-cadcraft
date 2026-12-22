@@ -12,7 +12,8 @@
 //! other lines meet at the same marker, and a pair UNLINK told it to leave, whose memory LINK clears.
 //!
 //! A link only exists where two lines cross, which is where a marker is drawn, so LINK never leaves
-//! the edited view: the marker names the far end, the clicked line the near one. Crossings stacked
+//! the edited view (a marker is a cut marker's circle or, in an elevation, a seen marker's diamond,
+//! LAMB T721): the marker names the far end, the clicked line the near one. Crossings stacked
 //! at one marker position are a drawing error and are refused, never resolved by choosing one;
 //! [`crowded_marker_issues`] names them in Review Issues.
 
@@ -22,7 +23,7 @@ use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step}
 use cadcraft_geom::Vec2;
 use lamb_core::derivation::issues::{Issue, IssueKind};
 use lamb_core::derivation::linking::find_link_for_marker;
-use lamb_core::derivation::markers::{Marker, compute_markers_for_view, is_near_marker};
+use lamb_core::derivation::markers::{Marker, compute_link_markers_for_view, is_near_marker};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::polyline::{closest_point_on_segment, resolved_segments};
@@ -72,7 +73,7 @@ const MISSES: &str = "That line does not pass through the marker";
 /// The one marker of `view` under `p`, or the refusal to echo.
 fn marker_under(s: &Session, view: Id, p: Vec2) -> Result<std::result::Result<Marker, &'static str>> {
     let dp = DrawingProject::new(s.doc()?).map_err(other)?;
-    let markers = compute_markers_for_view(&dp, view).map_err(other)?;
+    let markers = compute_link_markers_for_view(&dp, view).map_err(other)?;
     let q = Point2 { x: p.x, y: p.y };
     let near: Vec<&Marker> = markers.iter().filter(|m| is_near_marker(m, q, pick_aperture(s))).collect();
     let Some(first) = near.first() else { return Ok(Err(NO_MARKER)) };
@@ -188,7 +189,7 @@ impl Interactive for Unlink {
         };
         let link_id = {
             let dp = DrawingProject::new(s.doc()?).map_err(other)?;
-            let markers = compute_markers_for_view(&dp, view).map_err(other)?;
+            let markers = compute_link_markers_for_view(&dp, view).map_err(other)?;
             let q = Point2 { x: p.x, y: p.y };
             match markers.iter().find(|m| is_near_marker(m, q, pick_aperture(s))) {
                 None => Err("No marker near click"),
@@ -229,7 +230,7 @@ pub(crate) fn crowded_marker_issues(d: &Drawing) -> std::result::Result<Vec<Issu
     let mut issues = Vec::new();
     for view in p.views() {
         let mut reported: Vec<(Id, Point2)> = Vec::new();
-        for m in compute_markers_for_view(&p, view.id)? {
+        for m in compute_link_markers_for_view(&p, view.id)? {
             if p.entity(m.source_entity_id).is_none_or(|e| is_proposal(&e)) {
                 continue;
             }
@@ -324,7 +325,7 @@ mod tests {
 
     /// Where `source` crosses `view`'s cut, in `view`'s local space.
     fn marker_at(s: &Session, view: Id, source: Id) -> E<Vec2> {
-        let markers = compute_markers_for_view(&DrawingProject::new(s.doc()?)?, view)?;
+        let markers = compute_link_markers_for_view(&DrawingProject::new(s.doc()?)?, view)?;
         let m = markers.iter().find(|m| m.source_entity_id == source).ok_or("no marker")?;
         Ok(Vec2::new(m.position.x, m.position.y))
     }
@@ -333,7 +334,7 @@ mod tests {
     const SECOND: &str = "Select the line through it";
 
     fn filled(s: &Session, view: Id, source: Id) -> E<bool> {
-        let markers = compute_markers_for_view(&DrawingProject::new(s.doc()?)?, view)?;
+        let markers = compute_link_markers_for_view(&DrawingProject::new(s.doc()?)?, view)?;
         Ok(markers.iter().find(|m| m.source_entity_id == source).ok_or("no marker")?.filled)
     }
 
@@ -438,7 +439,7 @@ mod tests {
         let linked = links(s)?;
         let link = linked.last().ok_or("no link")?.clone();
 
-        let markers = compute_markers_for_view(&DrawingProject::new(s.doc()?)?, f.section)?;
+        let markers = compute_link_markers_for_view(&DrawingProject::new(s.doc()?)?, f.section)?;
         let at = |id: Id| markers.iter().find(|m| m.source_entity_id == id).map(|m| Vec2::new(m.position.x, m.position.y)).ok_or("no marker");
         let (filled, empty) = (at(f.plan_line)?, at(f.other_line)?);
 
@@ -535,7 +536,7 @@ mod tests {
         let before: Vec<_> = s.doc()?.block(&block).map(|b| b.entities.iter().map(|e| e.handle).collect()).unwrap_or_default();
         s.execute("pline", &json!({ "points": [[0, 0], [3000, 0], [6000, 3000]] }))?;
         let corner = s.doc()?.block(&block).and_then(|b| b.entities.iter().map(|e| e.handle).find(|h| !before.contains(h))).ok_or("no pline")?;
-        let markers = compute_markers_for_view(&DrawingProject::new(s.doc()?)?, f.section)?;
+        let markers = compute_link_markers_for_view(&DrawingProject::new(s.doc()?)?, f.section)?;
         assert_eq!(markers.iter().filter(|m| m.source_entity_id == Id(corner.0)).count(), 2, "one marker per segment");
         let list = crowded_list(s)?;
         assert_eq!(list.len(), 1, "{list:?}");
@@ -551,6 +552,53 @@ mod tests {
         s.execute("properties.set", &json!({ "handles": [cadcraft_doc::Handle(upright.0).hex()], "layer": "X" }))?;
         let list = crowded_list(s)?;
         assert!(list.is_empty(), "{list:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn link_and_unlink_pick_a_seen_marker_in_an_elevation() -> R {
+        let (mut s, _, elev, cap, at) = crate::overlays::tests::seen_cap()?;
+        crate::schedule::tests::layer(&mut s, "TRIM")?;
+        let trim = crate::overlays::tests::upright(&mut s, at, 300.0, 900.0)?;
+        let joins = |s: &Session| -> E<usize> {
+            let ends = |l: &LinkRecord| [l.a.entity_id, l.b.entity_id];
+            Ok(links(s)?.iter().filter(|l| ends(l).contains(&trim) && ends(l).contains(&cap)).count())
+        };
+        assert_eq!(joins(&s)?, 0, "another layer never links by itself");
+        assert!(!filled(&s, elev, cap)?);
+
+        s.start("link")?;
+        s.input(Input::Point(at))?;
+        assert_eq!(prompt(&s).as_deref(), Some(SECOND));
+        s.input(Input::Point(Vec2::new(at.x, at.y + 600.0)))?;
+        s.input(Input::Enter)?;
+        assert_eq!(joins(&s)?, 1, "{:?}", s.log);
+        assert!(filled(&s, elev, cap)?);
+
+        s.start("unlink")?;
+        s.input(Input::Point(at))?;
+        s.input(Input::Enter)?;
+        assert_eq!(s.log.last().map(String::as_str), Some("Unlinked"));
+        assert_eq!(joins(&s)?, 0);
+        // Later edits leave the pair unlinked: along the line, still through the marker.
+        s.execute("move", &json!({ "handles": [cadcraft_doc::Handle(trim.0).hex()], "delta": [0, 50] }))?;
+        assert_eq!(joins(&s)?, 0, "stays unlinked");
+        assert!(!filled(&s, elev, cap)?, "hollow again");
+        Ok(())
+    }
+
+    #[test]
+    fn a_crowded_seen_marker_is_one_issue() -> R {
+        let (mut s, plan, elev, _, at) = crate::overlays::tests::seen_cap()?;
+        enter_space(&mut s, Space::Block(view_block_name(plan)))?;
+        crate::schedule::tests::layer(&mut s, "TRIM")?;
+        let jamb = new_entity(&mut s, plan, json!([[2000, 0], [2000, 200]]))?;
+        enter_space(&mut s, Space::Block(view_block_name(elev)))?;
+        // One command draws both, so neither has the marker to itself.
+        s.execute("line", &json!({ "points": [[at.x - 500.0, at.y], [at.x + 500.0, at.y], [at.x, at.y + 900.0], [at.x, at.y - 300.0]] }))?;
+        let list = crowded_list(&s)?;
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!((list[0].view_id, list[0].entity_ids.last()), (elev, Some(&jamb)));
         Ok(())
     }
 }
