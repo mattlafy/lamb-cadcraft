@@ -630,11 +630,20 @@ struct ExportStats {
 
 /// (module#export, test) of cases a later ruling deliberately departs from; fixtures are not edited.
 /// LAMB T599: a segment with no crossing inherits the height its polyline's other segments agree on,
-/// so this fixture's uncrossed segments are no longer defaulted.
-const RULED_DIVERGENCES: &[(&str, &str)] = &[(
-    "derivation-engine/synthesis#synthesize",
-    "T57 — a closed plan loop closes into a capped prism > falls back to ribbons when any span is tilted",
-)];
+/// so the tilted fixture's uncrossed segments are no longer defaulted.
+/// LAMB T671: a section outline linked to a plan solid is a view of it, never a second solid, so the
+/// two T89 fixtures give one solid.
+const RULED_DIVERGENCES: &[(&str, &str)] = &[
+    ("derivation-engine/synthesis#synthesize", "T57 — a closed plan loop closes into a capped prism > falls back to ribbons when any span is tilted"),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T89 — linked plan and section shapes resolve to their intersection > leaves both alone when either loop is not convex",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T89 — linked plan and section shapes resolve to their intersection > leaves both alone when linked shapes do not overlap in space",
+    ),
+];
 
 #[test]
 fn golden_fixtures() {

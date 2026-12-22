@@ -401,11 +401,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn two_voids_are_reported_in_the_section() {
-        let found = check(&two_voids());
-        assert!(found.iter().all(|m| m.view_id == SECTION), "{found:?}");
-        let missing: Vec<Id> = found.iter().filter(|m| m.missing).flat_map(|m| m.entity_ids.clone()).collect();
-        assert_eq!(missing, vec![Id(11), Id(12), Id(13)], "the floors between and round the voids: {found:?}");
-        assert!(found.iter().any(|m| !m.missing), "the rings run through them: {found:?}");
+    fn two_voids_agree_in_every_view() {
+        assert_eq!(check(&two_voids()), vec![]);
     }
 }

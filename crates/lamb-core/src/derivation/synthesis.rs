@@ -9,7 +9,7 @@ use super::markers::SOLID_CUT_PROPOSAL_PREFIX;
 use super::projection::plan_local_to_global_xy;
 use super::read::{EntityRef, ProjectRead, ViewKind, ViewRef};
 use super::resolve::{ProvenanceKind, ResolvedSpan, VerticalExtent, resolve_cut_segment, resolve_cut_segment_inherited, resolve_seen_z};
-use super::solids::{SolidForm, SynthesizedSolid, intersect_solids, most_doubtful, prism_half_spaces, prism_with_holes, vertical_prism};
+use super::solids::{PrismHole, SolidForm, SynthesizedSolid, intersect_solids, most_doubtful, prism_half_spaces, prism_with_holes, vertical_prism};
 use crate::geometry::polyline::{is_arc, point_at_param, resolved_segments, tangent_at_param};
 use crate::geometry::tolerance::{TOLERANCE, deg_to_rad};
 use crate::geometry::triangulate::{bridge_holes, is_convex_loop, point_in_loop, polygon_area_signed};
@@ -124,11 +124,8 @@ pub fn synthesize(doc: &impl ProjectRead) -> Result<SynthesisResult, String> {
     let solids = pair_solids(doc, &plan_solids, &vertical_solids);
     // Solids that survived pairing, not merely entities whose plan loop closed.
     let surviving_ids: HashSet<Id> = solids.iter().flat_map(|s| s.entity_ids.iter().copied()).collect();
-    let closed_entity_ids: HashSet<Id> = plan_solids
-        .iter()
-        .filter(|r| surviving_ids.contains(&r.entity_id))
-        .flat_map(|r| std::iter::once(r.entity_id).chain(r.hole_ids.iter().copied()))
-        .collect();
+    let closed_entity_ids: HashSet<Id> =
+        plan_solids.iter().filter(|r| surviving_ids.contains(&r.entity_id)).flat_map(|r| r.solid.entity_ids.iter().copied()).collect();
 
     for view in doc.views() {
         let Some(contour_z) = plan_cut_elevation(&view) else { continue };
@@ -190,9 +187,10 @@ struct SolidRecord {
     /// Entities of the loops subtracted from it (odd nesting depth, this outline their smallest
     /// container).
     hole_ids: Vec<Id>,
-    /// Segment count of the source polyline: what a link's `segment_index` indexes.
-    segment_count: usize,
-    /// The loop in its own view's 2D space: what `is_convex_loop` is asked about.
+    /// Every entity drawing the outline (`entity_id` first, then the same outline in other plans)
+    /// with its segment count: what a link's `segment_index` indexes.
+    outlines: Vec<(Id, usize)>,
+    /// The outline in 2D (a plan's in global XY, a vertical view's in its own space): what `is_convex_loop` is asked about.
     loop2: Vec<Point2>,
     base_loop: Vec<Point3>,
     axis: Point3,
@@ -242,46 +240,155 @@ pub(super) fn closed_loops<'a>(doc: &'a impl ProjectRead, view: Id) -> Vec<Close
         .collect()
 }
 
-/// Loop `b` lies inside loop `a`: every vertex of `b` inside `a` by even–odd, and `b` smaller.
-fn loop_inside(b: &[Point2], a: &[Point2]) -> bool {
-    polygon_area_signed(b).abs() < polygon_area_signed(a).abs() && b.iter().all(|&p| point_in_loop(a, p))
+/// A loop as nesting compares it, with its area and bounds worked out once.
+struct Shape<'a> {
+    layer: &'a str,
+    lp: &'a [Point2],
+    area: f64,
+    min: Point2,
+    max: Point2,
 }
 
-/// Even/odd nesting (T540): per loop, its depth — how many loops of the same layer contain it —
-/// and the smallest of those. Even depth is solid, odd depth a void inside its container.
-fn nesting(loops: &[ClosedLoop<'_>]) -> Vec<(usize, Option<usize>)> {
-    let area = |i: usize| polygon_area_signed(&loops[i].loop2).abs();
-    loops
+impl<'a> Shape<'a> {
+    fn new(layer: &'a str, lp: &'a [Point2]) -> Self {
+        let (mut min, mut max) = (Point2 { x: f64::INFINITY, y: f64::INFINITY }, Point2 { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY });
+        for p in lp {
+            min = Point2 { x: min.x.min(p.x), y: min.y.min(p.y) };
+            max = Point2 { x: max.x.max(p.x), y: max.y.max(p.y) };
+        }
+        Self { layer, lp, area: polygon_area_signed(lp).abs(), min, max }
+    }
+
+    fn bounds_meet(&self, o: &Shape<'_>) -> bool {
+        self.min.x <= o.max.x && o.min.x <= self.max.x && self.min.y <= o.max.y && o.min.y <= self.max.y
+    }
+
+    /// Every vertex inside `outer` by even–odd, and smaller.
+    fn inside(&self, outer: &Shape<'_>) -> bool {
+        self.area < outer.area && self.bounds_meet(outer) && self.lp.iter().all(|&p| point_in_loop(outer.lp, p))
+    }
+
+    /// The same loop, whatever its start vertex or direction: every vertex coincident.
+    fn same(&self, o: &Shape<'_>) -> bool {
+        let n = self.lp.len();
+        if n != o.lp.len() || !self.bounds_meet(o) {
+            return false;
+        }
+        let close = |(p, q): (&Point2, &Point2)| (p.x - q.x).hypot(p.y - q.y) <= TOLERANCE.coincidence_mm;
+        (0..n).any(|k| self.lp.iter().zip(o.lp.iter().cycle().skip(k)).all(close) || self.lp.iter().zip(o.lp.iter().rev().cycle().skip(k)).all(close))
+    }
+
+    /// The two share an area, not only an edge or a corner.
+    fn overlaps(&self, o: &Shape<'_>) -> bool {
+        self.bounds_meet(o) && (self.edge_runs_in(o) || o.edge_runs_in(self))
+    }
+
+    /// Some stretch of this loop's edges has this loop's inside and `o`'s on the same side. Each edge
+    /// is cut where it meets `o`, and tested just inside the middle of every piece.
+    fn edge_runs_in(&self, o: &Shape<'_>) -> bool {
+        let nudge = 2.0 * TOLERANCE.coincidence_mm;
+        let side = if polygon_area_signed(self.lp) >= 0.0 { nudge } else { -nudge };
+        loop_edges(self.lp).any(|(a, b)| {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let len = dx.hypot(dy);
+            if len <= nudge {
+                return false;
+            }
+            let off = |p: Point2| (dx * (p.y - a.y) - dy * (p.x - a.x)) / len;
+            let mut cuts = vec![0.0, 1.0];
+            for (p, q) in loop_edges(o.lp) {
+                let (d0, d1) = (off(p), off(q));
+                if (d0 > 0.0) != (d1 > 0.0) {
+                    let t = d0 / (d0 - d1);
+                    let x = Point2 { x: p.x + t * (q.x - p.x), y: p.y + t * (q.y - p.y) };
+                    cuts.push((((x.x - a.x) * dx + (x.y - a.y) * dy) / (len * len)).clamp(0.0, 1.0));
+                }
+                // An edge lying along this one ends without crossing it.
+                cuts.extend(
+                    [p, q]
+                        .into_iter()
+                        .filter(|&v| off(v).abs() <= nudge)
+                        .map(|v| (((v.x - a.x) * dx + (v.y - a.y) * dy) / (len * len)).clamp(0.0, 1.0)),
+                );
+            }
+            cuts.sort_by(f64::total_cmp);
+            cuts.iter().zip(cuts.iter().skip(1)).filter(|(t0, t1)| (*t1 - *t0) * len > 2.0 * nudge).any(|(t0, t1)| {
+                let t = (t0 + t1) / 2.0;
+                let p = Point2 { x: a.x + t * dx - dy / len * side, y: a.y + t * dy + dx / len * side };
+                point_in_loop(o.lp, p) && point_in_loop(self.lp, p)
+            })
+        })
+    }
+}
+
+fn loop_edges(lp: &[Point2]) -> impl Iterator<Item = (Point2, Point2)> + '_ {
+    lp.iter().copied().zip(lp.iter().copied().cycle().skip(1))
+}
+
+/// A stretch of height, bottom and top.
+type Reach = (f64, f64);
+
+/// The height two stretches share, when it is more than the heights' own tolerance.
+fn shared_reach(a: Reach, b: Reach) -> Option<Reach> {
+    let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
+    (hi - lo > TOLERANCE.height_agreement_mm).then_some((lo, hi))
+}
+
+/// Even/odd nesting (T540): per loop, its depth — how many loops of the same layer contain it — and
+/// the smallest of those. `reach(b, a)` is the height at which `a` could contain `b`, `None` when they
+/// never meet. Containers at different heights do not add up: the depth is the most at any one
+/// height, and a loop passing through several containers in turn has one smallest for each.
+fn nesting(shapes: &[Shape<'_>], reach: impl Fn(usize, usize) -> Option<Reach>) -> Vec<(usize, Vec<usize>)> {
+    shapes
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            let containers: Vec<usize> = loops
+            let containers: Vec<(&Shape<'_>, usize, Reach)> = shapes
                 .iter()
                 .enumerate()
-                .filter(|(j, a)| *j != i && a.entity.layer_id == b.entity.layer_id && loop_inside(&b.loop2, &a.loop2))
-                .map(|(j, _)| j)
+                .filter(|(j, a)| *j != i && a.layer == b.layer)
+                .filter_map(|(j, a)| reach(i, j).filter(|_| b.inside(a)).map(|r| (a, j, r)))
                 .collect();
-            let smallest = containers.iter().copied().min_by(|&x, &y| area(x).total_cmp(&area(y)));
-            (containers.len(), smallest)
+            let mut depth = 0;
+            let mut parents: Vec<usize> = Vec::new();
+            for &(_, _, (z, _)) in &containers {
+                let here = || containers.iter().filter(|(_, _, (lo, hi))| *lo <= z && *hi > z + TOLERANCE.height_agreement_mm);
+                let count = here().count();
+                if count > depth {
+                    depth = count;
+                    parents.clear();
+                }
+                if count == depth
+                    && let Some((_, j, _)) = here().min_by(|x, y| x.0.area.total_cmp(&y.0.area))
+                    && !parents.contains(j)
+                {
+                    parents.push(*j);
+                }
+            }
+            (depth, parents)
         })
         .collect()
 }
 
-/// The solid loops of a view: each even-depth loop's index and the indices of its holes.
-pub(super) fn solids_with_holes(loops: &[ClosedLoop<'_>]) -> Vec<(usize, Vec<usize>)> {
-    let nest = nesting(loops);
+/// Each even-depth loop's index and the indices of its holes.
+fn nested_solids(nest: &[(usize, Vec<usize>)]) -> Vec<(usize, Vec<usize>)> {
     nest.iter()
         .enumerate()
         .filter(|(_, (depth, _))| depth % 2 == 0)
-        .map(|(i, _)| (i, nest.iter().enumerate().filter(|(_, (d, parent))| d % 2 == 1 && *parent == Some(i)).map(|(j, _)| j).collect()))
+        .map(|(i, _)| (i, nest.iter().enumerate().filter(|(_, (d, parents))| d % 2 == 1 && parents.contains(&i)).map(|(j, _)| j).collect()))
         .collect()
 }
 
-/// A holed outline in 2D: the holes wound opposite to `outer`, and the cap loop — every hole
-/// bridged in — wound like it.
-fn holed_loops(outer: &[Point2], holes: &[&[Point2]]) -> (Vec<Vec<Point2>>, Vec<Point2>) {
+/// The solid loops of one view as it is drawn, heights ignored.
+pub(super) fn solids_with_holes(loops: &[ClosedLoop<'_>]) -> Vec<(usize, Vec<usize>)> {
+    let shapes: Vec<Shape<'_>> = loops.iter().map(|l| Shape::new(l.entity.layer_id, &l.loop2)).collect();
+    nested_solids(&nesting(&shapes, |_, _| Some((f64::NEG_INFINITY, f64::INFINITY))))
+}
+
+/// `holes`, each wound opposite to `outer`.
+fn wound_against(outer: &[Point2], holes: &[&[Point2]]) -> Vec<Vec<Point2>> {
     let ccw = polygon_area_signed(outer) >= 0.0;
-    let holes: Vec<Vec<Point2>> = holes
+    holes
         .iter()
         .map(|h| {
             let mut h = h.to_vec();
@@ -290,9 +397,15 @@ fn holed_loops(outer: &[Point2], holes: &[&[Point2]]) -> (Vec<Vec<Point2>>, Vec<
             }
             h
         })
-        .collect();
+        .collect()
+}
+
+/// A holed outline in 2D: the holes wound opposite to `outer`, and the cap loop — every hole
+/// bridged in — wound like it.
+fn holed_loops(outer: &[Point2], holes: &[&[Point2]]) -> (Vec<Vec<Point2>>, Vec<Point2>) {
+    let holes = wound_against(outer, holes);
     let mut cap = if holes.is_empty() { outer.to_vec() } else { bridge_holes(outer, &holes) };
-    if !ccw && !holes.is_empty() {
+    if polygon_area_signed(outer) < 0.0 && !holes.is_empty() {
         cap.reverse();
     }
     (holes, cap)
@@ -334,67 +447,195 @@ fn loop_extent(doc: &impl ProjectRead, contour_z: f64, spans: &[ResolvedSpan]) -
     LoopExtentResult { extent, conflict: false }
 }
 
-/// Closed `cut` loops in placed plan views, capped top and bottom, minus the loops nested inside
-/// them by even/odd parity.
-fn plan_solid_records(doc: &impl ProjectRead) -> Result<(Vec<SolidRecord>, HashSet<Id>), String> {
-    let mut out = Vec::new();
-    let mut conflicted = HashSet::new();
+/// A closed `cut` loop of a placed plan, or one loop drawn the same in several.
+struct PlanLoop {
+    /// The entities drawing it and their segment counts, first drawn first.
+    drawn_by: Vec<(Id, usize)>,
+    views: Vec<Id>,
+    layer_id: String,
+    /// Global XY.
+    lp: Vec<Point2>,
+    contour_z: f64,
+    kinds: Vec<ProvenanceKind>,
+    height: LoopExtentResult,
+}
+
+impl PlanLoop {
+    fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.drawn_by.iter().map(|(id, _)| *id)
+    }
+
+    fn shares_view(&self, o: &PlanLoop) -> bool {
+        self.views.iter().any(|v| o.views.contains(v))
+    }
+
+    fn extent(&self) -> Option<Reach> {
+        self.height.extent.map(|e| (e.bottom, e.top))
+    }
+
+    /// The height the drawing gives it; `None` when it only has the default one, or none it agrees on.
+    fn own_height(&self) -> Option<Reach> {
+        self.extent().filter(|_| self.kinds.iter().any(|k| *k != ProvenanceKind::Defaulted))
+    }
+
+    /// The height at which `outer` could contain this loop. Drawn in the same plan, a loop without a
+    /// height of its own takes its container's, and one that cannot close contains at any height.
+    fn reach_in(&self, outer: &PlanLoop) -> Option<Reach> {
+        const ALWAYS: Reach = (f64::NEG_INFINITY, f64::INFINITY);
+        if self.shares_view(outer) {
+            shared_reach(self.own_height().unwrap_or(ALWAYS), outer.extent().unwrap_or(ALWAYS))
+        } else {
+            shared_reach(self.extent()?, outer.extent()?)
+        }
+    }
+
+    fn shape(&self) -> Shape<'_> {
+        Shape::new(&self.layer_id, &self.lp)
+    }
+}
+
+/// Every closed `cut` loop of every placed plan, the same outline at the same height in two plans
+/// being one loop.
+fn plan_loops(doc: &impl ProjectRead) -> Result<Vec<PlanLoop>, String> {
+    let mut out: Vec<PlanLoop> = Vec::new();
     for view in doc.views() {
         let Some(contour_z) = plan_cut_elevation(&view) else { continue };
-        let loops = closed_loops(doc, view.id);
-
-        for (oi, hole_idx) in solids_with_holes(&loops) {
-            let outline = &loops[oi];
-            let entity = &outline.entity;
+        for l in closed_loops(doc, view.id) {
             let mut spans = Vec::new();
-            for seg in &outline.segs {
-                spans.extend(resolve_cut_segment(doc, entity, seg.index)?);
+            for seg in &l.segs {
+                spans.extend(resolve_cut_segment(doc, &l.entity, seg.index)?);
             }
-            let result = loop_extent(doc, contour_z, &spans);
-            if result.conflict {
-                conflicted.insert(entity.id);
-            }
-            let Some(extent) = result.extent else { continue };
-
-            // Hole spans only fold into provenance; a hole's own extent is not computed.
-            let mut kinds: Vec<ProvenanceKind> = spans.iter().map(|s| s.provenance).collect();
-            for &hi in &hole_idx {
-                for seg in &loops[hi].segs {
-                    kinds.extend(resolve_cut_segment(doc, &loops[hi].entity, seg.index)?.iter().map(|s| s.provenance));
-                }
-            }
-
-            let hole2: Vec<&[Point2]> = hole_idx.iter().map(|&hi| loops[hi].loop2.as_slice()).collect();
-            let (holes, cap) = holed_loops(&outline.loop2, &hole2);
-            let to3 = |lp: &[Point2]| {
-                lp.iter().map(|&p| plan_local_to_global_xy(&view, p).map(|g| Point3 { x: g.x, y: g.y, z: contour_z })).collect::<Result<Vec<_>, _>>()
+            let mut new = PlanLoop {
+                drawn_by: vec![(l.entity.id, l.segs.len())],
+                views: vec![view.id],
+                layer_id: l.entity.layer_id.to_string(),
+                lp: l.loop2.iter().map(|&p| plan_local_to_global_xy(&view, p)).collect::<Result<_, _>>()?,
+                contour_z,
+                kinds: spans.iter().map(|s| s.provenance).collect(),
+                height: loop_extent(doc, contour_z, &spans),
             };
-            let base_loop = to3(&outline.loop2)?;
-            let holes3 = holes.iter().map(|h| to3(h)).collect::<Result<Vec<_>, _>>()?;
-            let axis = Point3 { x: 0.0, y: 0.0, z: 1.0 };
-            let faces = prism_with_holes(&base_loop, &holes3, &to3(&cap)?, axis, extent.bottom - contour_z, extent.top - contour_z);
-            if faces.is_empty() {
-                continue;
+            let agree = |a: Option<Reach>, b: Option<Reach>| {
+                a.zip(b)
+                    .is_some_and(|(a, b)| (a.0 - b.0).abs() <= TOLERANCE.height_agreement_mm && (a.1 - b.1).abs() <= TOLERANCE.height_agreement_mm)
+            };
+            let twin = out
+                .iter_mut()
+                .find(|o| o.layer_id == new.layer_id && !o.shares_view(&new) && agree(o.extent(), new.extent()) && o.shape().same(&new.shape()));
+            match twin {
+                Some(o) => {
+                    o.drawn_by.append(&mut new.drawn_by);
+                    o.views.append(&mut new.views);
+                    o.kinds.append(&mut new.kinds);
+                }
+                None => out.push(new),
             }
-
-            let hole_ids: Vec<Id> = hole_idx.iter().map(|&hi| loops[hi].entity.id).collect();
-            out.push(SolidRecord {
-                solid: SynthesizedSolid {
-                    entity_ids: std::iter::once(entity.id).chain(hole_ids.iter().copied()).collect(),
-                    provenance: most_doubtful(&kinds),
-                    faces,
-                    form: SolidForm::Shell,
-                    layer_id: entity.layer_id.to_string(),
-                },
-                entity_id: entity.id,
-                hole_ids,
-                segment_count: outline.segs.len(),
-                loop2: outline.loop2.clone(),
-                base_loop,
-                axis,
-                layer_id: entity.layer_id.to_string(),
-            });
         }
+    }
+    Ok(out)
+}
+
+/// A void of one plan solid, clipped to it.
+struct PlanVoid<'a> {
+    source: &'a PlanLoop,
+    reach: Reach,
+}
+
+/// The voids of `outline`, whose extent is `(bottom, top)`: each at its own height or else the
+/// outline's, an end within tolerance of the outline's put on it, and one shape stacked on itself
+/// joined into a single void.
+fn plan_voids<'a>(holes: &[&'a PlanLoop], (bottom, top): Reach) -> Vec<PlanVoid<'a>> {
+    let tol = TOLERANCE.height_agreement_mm;
+    let mut voids: Vec<PlanVoid<'a>> = holes
+        .iter()
+        .filter_map(|h| {
+            let (lo, hi) = shared_reach(h.own_height().unwrap_or((bottom, top)), (bottom, top))?;
+            let reach = (if lo - bottom <= tol { bottom } else { lo }, if top - hi <= tol { top } else { hi });
+            Some(PlanVoid { source: h, reach })
+        })
+        .collect();
+    voids.sort_by(|a, b| a.reach.0.total_cmp(&b.reach.0));
+    let mut out: Vec<PlanVoid<'a>> = Vec::new();
+    for v in voids {
+        match out.iter_mut().find(|o| v.reach.0 <= o.reach.1 + tol && o.source.shape().same(&v.source.shape())) {
+            Some(o) => o.reach.1 = o.reach.1.max(v.reach.1),
+            None => out.push(v),
+        }
+    }
+    out
+}
+
+/// Closed `cut` loops in placed plan views, capped top and bottom, minus the loops nested inside
+/// them by even/odd parity, across plans. The second value is the outlines whose own spans disagree.
+fn plan_solid_records(doc: &impl ProjectRead) -> Result<(Vec<SolidRecord>, HashSet<Id>), String> {
+    let loops = plan_loops(doc)?;
+    let shapes: Vec<Shape<'_>> = loops.iter().map(PlanLoop::shape).collect();
+    let nest = nesting(&shapes, |b, a| loops.get(b).zip(loops.get(a)).and_then(|(b, a)| b.reach_in(a)));
+    let solids: Vec<(&PlanLoop, Vec<&PlanLoop>)> = nested_solids(&nest)
+        .into_iter()
+        .filter_map(|(oi, holes)| Some((loops.get(oi)?, holes.into_iter().filter_map(|h| loops.get(h)).collect())))
+        .collect();
+
+    // Two plans claiming the same space with different outlines contradict each other.
+    let contradicts = |a: &PlanLoop, ar: Reach, b: &PlanLoop, br: Reach| {
+        let (sa, sb) = (a.shape(), b.shape());
+        a.layer_id == b.layer_id && !a.shares_view(b) && shared_reach(ar, br).is_some() && !sa.inside(&sb) && !sb.inside(&sa) && sa.overlaps(&sb)
+    };
+
+    let mut out = Vec::new();
+    let mut conflicted = HashSet::new();
+    for (oi, (outline, holes)) in solids.iter().enumerate() {
+        let Some(&(entity_id, _)) = outline.drawn_by.first() else { continue };
+        if outline.height.conflict {
+            conflicted.extend(outline.ids());
+        }
+        let Some((bottom, top)) = outline.extent() else { continue };
+
+        let mut kinds: Vec<ProvenanceKind> = outline.kinds.iter().chain(holes.iter().flat_map(|h| &h.kinds)).copied().collect();
+        let voids = plan_voids(holes, (bottom, top));
+        let outline_clash =
+            solids.iter().enumerate().any(|(j, (other, _))| j != oi && other.extent().is_some_and(|r| contradicts(outline, (bottom, top), other, r)));
+        let void_clash = voids.iter().enumerate().any(|(i, a)| voids.iter().skip(i + 1).any(|b| contradicts(a.source, a.reach, b.source, b.reach)));
+        if outline_clash || void_clash {
+            kinds.push(ProvenanceKind::Conflicted);
+        }
+
+        let z = outline.contour_z;
+        let to3 = |lp: &[Point2]| lp.iter().map(|p| Point3 { x: p.x, y: p.y, z }).collect::<Vec<_>>();
+        let cap = |reaches: &dyn Fn(&PlanVoid<'_>) -> bool| {
+            let at_end: Vec<&[Point2]> = voids.iter().filter(|v| reaches(v)).map(|v| v.source.lp.as_slice()).collect();
+            to3(&holed_loops(&outline.lp, &at_end).1)
+        };
+        let (bottom_cap, top_cap) = (cap(&|v| v.reach.0 <= bottom), cap(&|v| v.reach.1 >= top));
+        let void_loops: Vec<&[Point2]> = voids.iter().map(|v| v.source.lp.as_slice()).collect();
+        let holes3: Vec<PrismHole> = wound_against(&outline.lp, &void_loops)
+            .iter()
+            .zip(&voids)
+            .map(|(lp, v)| PrismHole { base_loop: to3(lp), from: v.reach.0 - z, to: v.reach.1 - z })
+            .collect();
+        let base_loop = to3(&outline.lp);
+        let axis = Point3 { x: 0.0, y: 0.0, z: 1.0 };
+        let faces = prism_with_holes(&base_loop, &holes3, [&bottom_cap, &top_cap], axis, bottom - z, top - z);
+        if faces.is_empty() {
+            continue;
+        }
+
+        let hole_ids: Vec<Id> = holes.iter().flat_map(|h| h.ids()).collect();
+        out.push(SolidRecord {
+            solid: SynthesizedSolid {
+                entity_ids: std::iter::once(entity_id).chain(hole_ids.iter().copied()).chain(outline.ids().skip(1)).collect(),
+                provenance: most_doubtful(&kinds),
+                faces,
+                form: SolidForm::Shell,
+                layer_id: outline.layer_id.clone(),
+            },
+            entity_id,
+            hole_ids,
+            outlines: outline.drawn_by.clone(),
+            loop2: outline.lp.clone(),
+            base_loop,
+            axis,
+            layer_id: outline.layer_id.clone(),
+        });
     }
     Ok((out, conflicted))
 }
@@ -434,7 +675,7 @@ fn vertical_solid_records(doc: &impl ProjectRead) -> Result<Vec<SolidRecord>, St
                 },
                 entity_id: entity.id,
                 hole_ids,
-                segment_count: outline.segs.len(),
+                outlines: vec![(entity.id, outline.segs.len())],
                 loop2: outline.loop2.clone(),
                 base_loop: prism.base_loop,
                 axis: prism.axis,
@@ -450,18 +691,23 @@ fn entities_are_linked(doc: &impl ProjectRead, entity_id: Id, segment_count: usi
     (0..segment_count).any(|i| doc.links_for_segment(entity_id, i).iter().any(|l| l.other.entity_id == other_entity_id))
 }
 
-/// A plan solid linked to one or more convex vertical solids resolves to their intersection.
-/// Unlinked shapes that merely overlap keep their own solids, as do concave or holed ones.
+/// A plan solid linked to one or more convex vertical solids resolves to their intersection. Any
+/// other section outline linked to a plan solid, by its outline or a void of it, is a view of that
+/// solid: it adds its entities and makes no solid of its own. Unlinked shapes that merely overlap keep
+/// their own solids.
 fn pair_solids(doc: &impl ProjectRead, plan_solids: &[SolidRecord], vertical_solids: &[SolidRecord]) -> Vec<SynthesizedSolid> {
     let mut consumed: HashSet<usize> = HashSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<SynthesizedSolid> = Vec::new();
+    let mut standing = Vec::new();
+
+    let linked = |plan: &SolidRecord, vert: &SolidRecord| plan.outlines.iter().any(|&(id, n)| entities_are_linked(doc, id, n, vert.entity_id));
 
     for plan in plan_solids {
         let mut current: Option<SynthesizedSolid> = None;
         let mut partners: Vec<usize> = Vec::new();
 
         for (vi, vert) in vertical_solids.iter().enumerate() {
-            if !entities_are_linked(doc, plan.entity_id, plan.segment_count, vert.entity_id) {
+            if !linked(plan, vert) {
                 continue;
             }
             // Convex only: a concave or holed loop's half-space set is not the shape.
@@ -471,7 +717,7 @@ fn pair_solids(doc: &impl ProjectRead, plan_solids: &[SolidRecord], vertical_sol
             // The vertical prism contributes no depth caps.
             let Some(clipped) = intersect_solids(current.as_ref().unwrap_or(&plan.solid), &prism_half_spaces(&vert.base_loop, vert.axis, None))
             else {
-                continue; // no overlap in space -> both solids stand
+                continue; // no overlap in space
             };
             current = Some(clipped);
             partners.push(vi);
@@ -497,10 +743,23 @@ fn pair_solids(doc: &impl ProjectRead, plan_solids: &[SolidRecord], vertical_sol
     }
 
     for (vi, vert) in vertical_solids.iter().enumerate() {
-        if !consumed.contains(&vi) {
-            out.push(vert.solid.clone());
+        if consumed.contains(&vi) {
+            continue;
+        }
+        let mut is_view = false;
+        // `out` holds one solid per plan record so far, in order.
+        for (plan, solid) in plan_solids.iter().zip(out.iter_mut()) {
+            let segments = vert.outlines.iter().map(|&(_, n)| n).sum();
+            if plan.solid.entity_ids.iter().any(|&id| entities_are_linked(doc, vert.entity_id, segments, id)) {
+                is_view = true;
+                solid.entity_ids.extend(vert.solid.entity_ids.iter().copied());
+            }
+        }
+        if !is_view {
+            standing.push(vert.solid.clone());
         }
     }
+    out.extend(standing);
     out
 }
 
@@ -534,8 +793,12 @@ fn plane_extent_for(doc: &impl ProjectRead, contour_z: f64, span: &ResolvedSpan,
 mod nested_loop_tests {
     //! T540: closed cut loops nested on one layer synthesize by even/odd parity.
     use super::*;
+    use std::collections::HashMap;
+
+    use crate::derivation::consistency::tests::two_voids;
     use crate::derivation::solids::solid_triangles;
-    use crate::geometry::point::{cross3, sub3};
+    use crate::geometry::halfspace::{HalfSpace, section_polyhedron};
+    use crate::geometry::point::{cross3, dot3, sub3};
     use crate::geometry::transform2d::IDENTITY_TRANSFORM;
     use crate::geometry::{PolySegment, Polyline2};
     use crate::model::{AnyView, DrawingEntity, EntityGeometry, PlanView, Project, VerticalIntent, VerticalView, empty_project};
@@ -664,5 +927,124 @@ mod nested_loop_tests {
         assert_eq!(solids[0].entity_ids, vec![Id(11), Id(12)]);
         // 4 outer walls + 4 hole walls + 2 caps.
         assert_eq!(solids[0].faces.len(), 10);
+    }
+
+    /// Signed volume enclosed by the faces, positive when they face outward.
+    fn volume(solid: &SynthesizedSolid) -> f64 {
+        solid_triangles(solid).chunks(3).map(|t| dot3(t[0], cross3(t[1], t[2])) / 6.0).sum()
+    }
+
+    fn assert_watertight(solid: &SynthesizedSolid) {
+        let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v * 1000.0).round() as i64);
+        let mut count: HashMap<_, usize> = HashMap::new();
+        for f in &solid.faces {
+            for (i, &p) in f.iter().enumerate() {
+                *count.entry((key(p), key(f[(i + 1) % f.len()]))).or_default() += 1;
+            }
+        }
+        for (&(a, b), &n) in &count {
+            assert_eq!((n, count.get(&(b, a)).copied()), (1, Some(1)), "edge {a:?} -> {b:?}");
+        }
+    }
+
+    fn z_range(solid: &SynthesizedSolid) -> (f64, f64) {
+        solid.faces.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)))
+    }
+
+    fn loops_at(solid: &SynthesizedSolid, z: f64) -> usize {
+        section_polyhedron(&solid.faces, HalfSpace { n: Point3 { x: 0.0, y: 0.0, z: 1.0 }, d: z }).len()
+    }
+
+    fn assert_volume(solid: &SynthesizedSolid, want: f64) {
+        let got = volume(solid);
+        assert!((got - want).abs() <= want * 1e-4, "volume {got}, want {want}");
+    }
+
+    const PLATE: f64 = 10000.0 * 8000.0;
+    const ROOM: f64 = 9600.0 * 7600.0;
+
+    /// Moves the bottom (segment 0) or top (segment 2) of a section rectangle.
+    fn set_section_z(p: &mut Project, id: u64, bottom: f64, top: f64) {
+        let e = p.views.iter_mut().find_map(|v| match v {
+            AnyView::Vertical(v) => v.entities.iter_mut().find(|e| e.id == Id(id)),
+            _ => None,
+        });
+        let EntityGeometry::Polyline { geometry: g } = &mut e.expect("section rectangle").geometry else { panic!("not a polyline") };
+        g.start.y = bottom;
+        for (s, y) in g.segments.iter_mut().zip([bottom, top, top, bottom]) {
+            s.to.y = y;
+        }
+    }
+
+    #[test]
+    fn two_storeys_of_void_in_one_outline_make_one_solid() {
+        let solids = synthesize(&two_voids()).expect("synth").solids;
+        assert_eq!(solids.len(), 1);
+        let s = &solids[0];
+        assert_eq!(s.entity_ids, [1, 2, 4, 3, 11, 12, 13].map(Id));
+        assert_ne!(s.provenance, ProvenanceKind::Conflicted);
+        assert_eq!(z_range(s), (-300.0, 6300.0));
+        assert_volume(s, PLATE * 6600.0 - 2.0 * ROOM * 2700.0);
+        assert_watertight(s);
+        assert_eq!((loops_at(s, 1000.0), loops_at(s, 3000.0), loops_at(s, 4000.0)), (2, 1, 2));
+    }
+
+    #[test]
+    fn a_void_open_at_the_top_is_watertight() {
+        let mut p = two_voids();
+        // Past the outline's top, so clipped to it.
+        set_section_z(&mut p, 13, 3300.0, 7000.0);
+        let solids = synthesize(&p).expect("synth").solids;
+        assert_eq!(solids.len(), 1);
+        assert_eq!(z_range(&solids[0]), (-300.0, 6300.0));
+        assert_volume(&solids[0], PLATE * 6600.0 - ROOM * (2700.0 + 3000.0));
+        assert_watertight(&solids[0]);
+    }
+
+    #[test]
+    fn one_void_stacked_on_itself_joins() {
+        let mut p = two_voids();
+        set_section_z(&mut p, 13, 2700.0, 6000.0);
+        let solids = synthesize(&p).expect("synth").solids;
+        assert_eq!(solids.len(), 1);
+        assert_volume(&solids[0], PLATE * 6600.0 - ROOM * 6000.0);
+        assert_watertight(&solids[0]);
+    }
+
+    /// A second plan at 3000, inside the default 1000..3700 height of the first.
+    fn second_plan(mut p: Project, entities: Vec<DrawingEntity>) -> Project {
+        let placement = Placement::Plan { level_id: Id(1), cut_elevation: 3000.0, transform: IDENTITY_TRANSFORM };
+        p.views.push(AnyView::Plan(PlanView { id: Id(101), name: "upper".into(), entities, placement: Some(placement) }));
+        p
+    }
+
+    #[test]
+    fn outlines_of_two_plans_that_cross_are_conflicted() {
+        let wall = |id, view, w, h, x| ent(id, view, "layer-0", closed_rect(w, h, x, 0.0));
+        let kinds = |upper| {
+            let p = second_plan(plan_project(vec![wall(1, PLAN, 5000.0, 200.0, 0.0)]), vec![upper]);
+            synthesize(&p).expect("synth").solids.iter().map(|s| s.provenance).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(wall(2, Id(101), 200.0, 5000.0, 1000.0)), [ProvenanceKind::Conflicted; 2], "crossing");
+        assert_eq!(kinds(wall(2, Id(101), 5000.0, 200.0, 0.0)), [ProvenanceKind::Conflicted; 2], "same outline, other height");
+        assert_eq!(kinds(wall(2, Id(101), 200.0, 5000.0, 2600.0)), [ProvenanceKind::Defaulted; 2], "side by side");
+    }
+
+    #[test]
+    fn a_shaft_through_two_stacked_solids_is_a_void_in_both() {
+        let shapes = [closed_rect(10.0, 10.0, 0.0, 0.0), closed_rect(10.0, 10.0, 0.0, 0.0), closed_rect(4.0, 4.0, 0.0, 0.0)]
+            .map(|g| sample_closed_loop(&resolved_segments(&g)));
+        let shapes: Vec<Shape<'_>> = shapes.iter().map(|lp| Shape::new("l", lp)).collect();
+        let reach = [(0.0, 3000.0), (3000.0, 6000.0), (0.0, 6000.0)];
+        let nest = nesting(&shapes, |b, a| shared_reach(reach[b], reach[a]));
+        assert_eq!(nested_solids(&nest), vec![(0, vec![2]), (1, vec![2])]);
+    }
+
+    #[test]
+    fn an_unlinked_section_outline_still_extrudes() {
+        let mut p = two_voids();
+        p.links.retain(|l| l.b.entity_id != Id(11));
+        let solids = synthesize(&p).expect("synth").solids;
+        assert_eq!(solids.last().expect("solids").entity_ids, [11, 12, 13].map(Id));
     }
 }
