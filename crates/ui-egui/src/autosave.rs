@@ -223,33 +223,68 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     let mut open = None;
     let mut discard = None;
     let mut later = false;
+    // LAMB (fork, T750): on a phone all but Later scrolls, and a drawing's buttons go under its name.
+    let phone = app.phone_layout();
+    let frame = egui::Frame::popup(&ctx.global_style());
+    let width = crate::phone::fit_width(phone, ctx, &frame, 460.0);
     crate::modal::instant(ctx, egui::Id::unique("cc_drawing_recovery")).show(ctx, |ui| {
-        ui.set_width(460.0);
-        ui.label(RichText::new("Drawing Recovery").strong());
-        ui.add_space(4.0);
-        ui.label("CADCraft did not close normally. These drawings were autosaved:");
-        ui.add_space(6.0);
-        egui::Grid::new("cc_recovery_list").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-            for (i, item) in app.recovery.items.iter().enumerate() {
-                ui.label(&item.drawing);
-                ui.label(RichText::new(format!("{} UTC · {} KB", utc(item.modified), item.bytes.div_ceil(1024))).color(t.text_dim));
+        ui.set_width(width);
+        let mut body = |ui: &mut egui::Ui| {
+            ui.label(RichText::new("Drawing Recovery").strong());
+            ui.add_space(4.0);
+            ui.label("CADCraft did not close normally. These drawings were autosaved:");
+            ui.add_space(6.0);
+            let about =
+                |item: &Recoverable| RichText::new(format!("{} UTC · {} KB", utc(item.modified), item.bytes.div_ceil(1024))).color(t.text_dim);
+            let mut buttons = |ui: &mut egui::Ui, i: usize| {
                 if ui.button("Open").clicked() {
                     open = Some(i);
                 }
                 if ui.button("Discard").clicked() {
                     discard = Some(i);
                 }
-                ui.end_row();
+            };
+            if phone {
+                for (i, item) in app.recovery.items.iter().enumerate() {
+                    ui.label(&item.drawing);
+                    ui.label(about(item));
+                    ui.horizontal(|ui| buttons(ui, i));
+                    ui.add_space(6.0);
+                }
+            } else {
+                egui::Grid::new("cc_recovery_list").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+                    for (i, item) in app.recovery.items.iter().enumerate() {
+                        ui.label(&item.drawing);
+                        ui.label(about(item));
+                        buttons(ui, i);
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(6.0);
             }
-        });
-        ui.add_space(6.0);
-        ui.label(RichText::new("Opened drawings have no file name: save them to keep them.").color(t.text_dim));
+            ui.label(RichText::new("Opened drawings have no file name: save them to keep them.").color(t.text_dim));
+        };
+        if phone {
+            let later_h =
+                8.0 + ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y);
+            let room = (crate::phone::dialog_height(ctx, &frame) - later_h - 2.0 * ui.spacing().item_spacing.y).max(0.0);
+            egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).auto_shrink([false, true]).show(ui, |ui| body(ui));
+        } else {
+            body(ui);
+        }
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let mut footer = |ui: &mut egui::Ui| {
             if ui.button("Later").on_hover_text("Keep the files and ask again next time").clicked() {
                 later = true;
             }
-        });
+        };
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        if phone {
+            // A row just as tall as the button (a plain right-to-left layout takes the rest).
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), layout, |ui| footer(ui));
+        } else {
+            ui.with_layout(layout, |ui| footer(ui));
+        }
         if crate::framework::escape_pressed(ui.ctx()) {
             later = true;
         }
@@ -276,13 +311,14 @@ pub fn gpu_notice(app: &mut CadApp, ctx: &egui::Context) {
     let Some(n) = &app.gpu_notice else { return };
     let t = Tokens::get();
     let mut dismiss = false;
+    let width = crate::phone::fit_width(app.phone_layout(), ctx, &egui::Frame::window(&ctx.global_style()), 440.0);
     egui::Window::new("Graphics error")
         .id(egui::Id::unique("cc_gpu_notice"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 48.0))
         .show(ctx, |ui| {
-            ui.set_width(440.0);
+            ui.set_width(width);
             if n.fault.lost {
                 ui.label("The graphics device stopped working (a driver reset or a GPU that stopped responding). CADCraft can't draw again until it restarts.");
             } else {
@@ -318,13 +354,14 @@ pub fn failure_notice(app: &mut CadApp, ctx: &egui::Context) {
     let Some(n) = app.autosave_notice.as_ref().filter(|n| !n.dismissed) else { return };
     let t = Tokens::get();
     let mut dismiss = false;
+    let width = crate::phone::fit_width(app.phone_layout(), ctx, &egui::Frame::window(&ctx.global_style()), 440.0);
     egui::Window::new("Autosave failed")
         .id(egui::Id::unique("cc_autosave_notice"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 48.0))
         .show(ctx, |ui| {
-            ui.set_width(440.0);
+            ui.set_width(width);
             ui.label("CADCraft could not write a recovery copy, so recent changes would be lost if the app stopped now.");
             ui.label(RichText::new("Save your work. Autosave tries again after the SAVETIME interval; its folder is in Options.").strong());
             ui.add_space(4.0);

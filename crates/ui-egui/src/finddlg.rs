@@ -171,90 +171,95 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let mut do_replace: Option<Option<usize>> = None;
     let mut do_select_all = false;
     let mut pick: Option<usize> = None;
-    egui::Window::new(crate::tl!("Find and Replace"))
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Find and Replace"))
         .id(egui::Id::unique("Find and Replace"))
         .open(open)
         .collapsible(false)
         .resizable(true)
         .default_width(480.0)
-        .default_height(400.0)
-        .show(ctx, |ui| {
-            egui::Grid::new("find_fields").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
-                ui.label(crate::tl!("Find what:"));
-                let r = ui.add(egui::TextEdit::singleline(&mut st.find).desired_width(f32::INFINITY).hint_text(crate::tl!("Text to find")));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    do_search = true;
-                }
-                ui.end_row();
-                ui.label(crate::tl!("Replace with:"));
-                ui.add(egui::TextEdit::singleline(&mut st.replace).desired_width(f32::INFINITY).hint_text(crate::tl!("Replacement text")));
-                ui.end_row();
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut st.match_case, crate::tl!("Match case"));
-                ui.checkbox(&mut st.whole_word, crate::tl!("Whole words"));
-            });
-            ui.label(RichText::new(crate::tl!("Searches the current space.")).color(t.text_faint).small());
-            ui.add_space(2.0);
-            ui.separator();
-            let found = if st.rows.is_empty() { crate::tl!("Nothing found").to_string() } else { st.rows.len().to_string() };
-            ui.label(RichText::new(format!("{} · {found}", crate::tl!("Results"))).color(t.text_dim).small());
-            let body_h = (ui.available_height() - 76.0).clamp(80.0, 280.0);
-            egui::Frame::NONE.fill(t.field).corner_radius(3).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for (i, row) in st.rows.iter().enumerate() {
-                        let bg = if st.current == Some(i) { t.select_bg } else { Color32::TRANSPARENT };
-                        let inner = egui::Frame::NONE.fill(bg).corner_radius(2).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(crate::i18n::t(&row.kind)).color(t.text_dim).small());
-                                ui.label(RichText::new(row.handle.as_str()).color(t.text_faint).small().monospace());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("×{}", row.count)).color(t.text_faint).small());
-                                });
-                            });
-                            let (before, hit, after) = row.pieces();
-                            let mut job = egui::text::LayoutJob::default();
-                            let plain = TextFormat { font_id: theme::small(), color: t.text, ..Default::default() };
-                            let marked = TextFormat { font_id: theme::mono(), color: accent(), ..Default::default() };
-                            job.append(&before, 0.0, plain.clone());
-                            job.append(&hit, 0.0, marked);
-                            job.append(&after, 0.0, plain);
-                            ui.add(egui::Label::new(job).wrap());
-                        });
-                        let click = ui.interact(inner.response.rect, ui.scope_id().with(("find_row", i)), Sense::click());
-                        if click.clicked() {
-                            st.current = Some(i);
-                            pick = Some(i);
-                        }
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button(crate::tl!("Find All")).clicked() {
-                    do_search = true;
-                }
-                let has = !st.rows.is_empty();
-                if ui.add_enabled(has, egui::Button::new(crate::tl!("Select All"))).clicked() {
-                    do_select_all = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // An empty replacement is deleting the matched text, which is a legitimate
-                    // replacement, so the buttons care only about having something to act on.
-                    if ui.add_enabled(has, egui::Button::new(crate::tl!("Replace All"))).clicked() {
-                        do_replace = Some(None);
-                    }
-                    if ui.add_enabled(st.current.is_some(), egui::Button::new(crate::tl!("Replace"))).clicked() {
-                        do_replace = Some(st.current);
-                    }
-                });
-            });
-            if !st.message.is_empty() {
-                ui.label(RichText::new(st.message.as_str()).color(t.text_faint).small());
+        .default_height(400.0);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        egui::Grid::new("find_fields").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
+            ui.label(crate::tl!("Find what:"));
+            let r = ui.add(egui::TextEdit::singleline(&mut st.find).desired_width(f32::INFINITY).hint_text(crate::tl!("Text to find")));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                do_search = true;
             }
+            ui.end_row();
+            ui.label(crate::tl!("Replace with:"));
+            ui.add(egui::TextEdit::singleline(&mut st.replace).desired_width(f32::INFINITY).hint_text(crate::tl!("Replacement text")));
+            ui.end_row();
         });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut st.match_case, crate::tl!("Match case"));
+            ui.checkbox(&mut st.whole_word, crate::tl!("Whole words"));
+        });
+        ui.label(RichText::new(crate::tl!("Searches the current space.")).color(t.text_faint).small());
+        ui.add_space(2.0);
+        ui.separator();
+        let found = if st.rows.is_empty() { crate::tl!("Nothing found").to_string() } else { st.rows.len().to_string() };
+        ui.label(RichText::new(format!("{} · {found}", crate::tl!("Results"))).color(t.text_dim).small());
+        // On a phone the whole window scrolls, so its contents have no height of their own to fill:
+        // the list takes what the screen leaves beside the fields and the buttons.
+        let room = if phone { ctx.content_rect().height() - 180.0 } else { ui.available_height() };
+        let body_h = (room - 76.0).clamp(80.0, 280.0);
+        egui::Frame::NONE.fill(t.field).corner_radius(3).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (i, row) in st.rows.iter().enumerate() {
+                    let bg = if st.current == Some(i) { t.select_bg } else { Color32::TRANSPARENT };
+                    let inner = egui::Frame::NONE.fill(bg).corner_radius(2).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(crate::i18n::t(&row.kind)).color(t.text_dim).small());
+                            ui.label(RichText::new(row.handle.as_str()).color(t.text_faint).small().monospace());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format!("×{}", row.count)).color(t.text_faint).small());
+                            });
+                        });
+                        let (before, hit, after) = row.pieces();
+                        let mut job = egui::text::LayoutJob::default();
+                        let plain = TextFormat { font_id: theme::small(), color: t.text, ..Default::default() };
+                        let marked = TextFormat { font_id: theme::mono(), color: accent(), ..Default::default() };
+                        job.append(&before, 0.0, plain.clone());
+                        job.append(&hit, 0.0, marked);
+                        job.append(&after, 0.0, plain);
+                        ui.add(egui::Label::new(job).wrap());
+                    });
+                    let click = ui.interact(inner.response.rect, ui.scope_id().with(("find_row", i)), Sense::click());
+                    if click.clicked() {
+                        st.current = Some(i);
+                        pick = Some(i);
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button(crate::tl!("Find All")).clicked() {
+                do_search = true;
+            }
+            let has = !st.rows.is_empty();
+            if ui.add_enabled(has, egui::Button::new(crate::tl!("Select All"))).clicked() {
+                do_select_all = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // An empty replacement is deleting the matched text, which is a legitimate
+                // replacement, so the buttons care only about having something to act on.
+                if ui.add_enabled(has, egui::Button::new(crate::tl!("Replace All"))).clicked() {
+                    do_replace = Some(None);
+                }
+                if ui.add_enabled(st.current.is_some(), egui::Button::new(crate::tl!("Replace"))).clicked() {
+                    do_replace = Some(st.current);
+                }
+            });
+        });
+        if !st.message.is_empty() {
+            ui.label(RichText::new(st.message.as_str()).color(t.text_faint).small());
+        }
+        crate::phone::follow_focus(phone, ui);
+    });
     if let Some(i) = pick {
         reveal(app, &st, i);
     }

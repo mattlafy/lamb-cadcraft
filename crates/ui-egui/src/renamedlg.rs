@@ -88,7 +88,9 @@ pub(super) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     };
     let mut apply = false;
     let mut close = false;
-    egui::Window::new(crate::tl!("Rename")).id(egui::Id::unique("rename_objects")).open(open).show(ctx, |ui| {
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Rename")).id(egui::Id::unique("rename_objects")).open(open);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         ui.columns(2, |cols| {
             for &(table, label) in TABLES {
                 if cols[0].selectable_label(st.table == table, crate::i18n::t(label)).clicked() && st.table != table {
@@ -103,7 +105,8 @@ pub(super) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             let label = ui.label(crate::tl!("Filter"));
             ui.text_edit_singleline(&mut st.filter).labelled_by(label.id);
             let entries = names(d, st.table, &st.filter);
-            if !entries.contains(&st.selected.as_str()) {
+            // A name typed before anything is selected stays.
+            if !st.selected.is_empty() && !entries.contains(&st.selected.as_str()) {
                 st.selected.clear();
                 st.new_name.clear();
             }
@@ -128,6 +131,7 @@ pub(super) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 || (ready && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             close = ui.button(crate::tl!("Close")).clicked();
         });
+        crate::phone::follow_focus(phone, ui);
     });
     if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *open = false;
