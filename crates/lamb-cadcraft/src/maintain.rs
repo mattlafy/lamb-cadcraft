@@ -14,9 +14,10 @@
 //!    left to step 2, which drops it once its lines no longer cross (LAMB T514). A segment two faces
 //!    would move differently stays put (held). An entity the command changed, a locked layer's line
 //!    and an unaccepted AI line never travel — the after-command sweep ([`crate::sweeps`]) re-seats
-//!    the last on its slot instead. A segment turned or scaled by a similarity (ROTATE, SCALE) carries
-//!    only its direct partner (`travel_segment_move`). Partners slide along their neighbours
-//!    (`selection-and-link-editing.md` §4b); a slide that doubles a vertex at a collinear neighbour
+//!    the last on its slot instead. A straight segment put on another line (a corner dragged, ROTATE,
+//!    SCALE) turns its whole face the same way (LAMB T755, [`relined`], `travel_turned_faces`); an arc
+//!    that ROTATE or SCALE changed carries only its direct partner (`travel_segment_move`). Partners
+//!    slide along their neighbours (`selection-and-link-editing.md` §4b); a slide that doubles a vertex at a collinear neighbour
 //!    (LAMB T573) inserts a connector segment, and every link end on that partner past it shifts up
 //!    one. Link ends on travelled polylines are then re-seated on their crossings ([`reseat`]);
 //! 0b. re-anchors: a link end whose entity the command replaced (TRIM, BREAK erase the original
@@ -62,7 +63,7 @@
 //!    the new layer, stopping at explicit links (TS SETLAYER, [`crate::relayer`]).
 //!
 //! [`install`] registers [`link_observer`] on a `Session`, so all of this lands in the command's own
-//! undo step. Out of scope: turning a whole face, Tier 2 declarations.
+//! undo step. Out of scope: Tier 2 declarations.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -76,8 +77,8 @@ use lamb_core::derivation::markers::{
 };
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::read::{EntityRef, ViewKind};
-use lamb_core::derivation::travel::{FaceTravel, SegmentMove, index_past_connectors, travel_faces, travel_segment_move};
-use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, point_at_param, resolved_segments, virtual_corner_entries};
+use lamb_core::derivation::travel::{FaceTravel, SegmentMove, index_past_connectors, travel_segment_move, travel_turned_faces};
+use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, point_at_param, resolved_segments, virtual_corner_entries};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::{Point2, Polyline2};
 use lamb_core::model::{Actor, AnyView, Id, LineRole, LinkAnchor, LinkRecord, resolve_entity_role};
@@ -103,7 +104,8 @@ pub struct MaintenanceReport {
     /// How many of their segments moved, and in how many views.
     pub travelled_lines: usize,
     pub travelled_views: usize,
-    /// Segments reached by faces that would move them differently, left where they were.
+    /// Segments reached by faces that would move them differently, or whose neighbours could not meet
+    /// their turned line, left where they were.
     pub held: usize,
     /// Links moved onto the piece of an entity holding their anchor (TRIM, BREAK).
     pub reanchored: Vec<Id>,
@@ -233,31 +235,69 @@ fn similarity_delta(before: &Polyline2, after: &Polyline2, index: usize, param: 
     if (d_from.x - d_to.x).hypot(d_from.y - d_to.y) <= tol {
         return moved.then_some(d);
     }
-    if before.closed != after.closed || before.segments.iter().zip(&after.segments).any(|(b, a)| (a.bulge - b.bulge).abs() > 1e-9) {
-        return None;
+    (moved && is_similar(before, after)).then_some(d)
+}
+
+fn vertices(p: &Polyline2) -> Vec<Point2> {
+    std::iter::once(p.start).chain(p.segments.iter().map(|s| s.to)).collect()
+}
+
+/// One similarity maps the whole of `before` onto `after`, vertex for vertex.
+fn is_similar(before: &Polyline2, after: &Polyline2) -> bool {
+    let tol = TOLERANCE.coincidence_mm;
+    if before.segments.len() != after.segments.len()
+        || before.closed != after.closed
+        || before.segments.iter().zip(&after.segments).any(|(b, a)| (a.bulge - b.bulge).abs() > 1e-9)
+    {
+        return false;
     }
-    let verts = |p: &Polyline2| std::iter::once(p.start).chain(p.segments.iter().map(|s| s.to)).collect::<Vec<_>>();
-    let (bv, av) = (verts(before), verts(after));
-    let (b0, a0) = (bv[0], av[0]);
-    let far = (0..bv.len()).max_by(|&i, &j| {
-        let d = |k: usize| (bv[k].x - b0.x).hypot(bv[k].y - b0.y);
-        d(i).total_cmp(&d(j))
-    })?;
-    let (bx, by) = (bv[far].x - b0.x, bv[far].y - b0.y);
+    let (bv, av) = (vertices(before), vertices(after));
+    let (b0, a0) = (before.start, after.start);
+    let off = |p: &Point2| (p.x - b0.x).hypot(p.y - b0.y);
+    let Some((bf, af)) = bv.iter().zip(&av).max_by(|(i, _), (j, _)| off(i).total_cmp(&off(j))) else { return false };
+    let (bx, by) = (bf.x - b0.x, bf.y - b0.y);
     let den = bx * bx + by * by;
     // z as (re, im); a degenerate (all-coincident) polyline can only translate.
     let z = if den.sqrt() <= tol {
         (1.0, 0.0)
     } else {
-        let (ax, ay) = (av[far].x - a0.x, av[far].y - a0.y);
+        let (ax, ay) = (af.x - a0.x, af.y - a0.y);
         ((ax * bx + ay * by) / den, (ay * bx - ax * by) / den)
     };
-    let maps = bv.iter().zip(&av).all(|(b, a)| {
+    bv.iter().zip(&av).all(|(b, a)| {
         let (dx, dy) = (b.x - b0.x, b.y - b0.y);
         let m = Point2 { x: a0.x + z.0 * dx - z.1 * dy, y: a0.y + z.0 * dy + z.1 * dx };
         (m.x - a.x).hypot(m.y - a.y) <= tol
-    });
-    (maps && moved).then_some(d)
+    })
+}
+
+/// `after` has the vertices of `before` in another order (a reversal, a new start vertex): the lines
+/// are where they were, and an index names another one.
+fn is_reordered(before: &Polyline2, after: &Polyline2) -> bool {
+    let (bv, av) = (vertices(before), vertices(after));
+    let within = |of: &[Point2], all: &[Point2]| of.iter().all(|p| all.iter().any(|q| (p.x - q.x).hypot(p.y - q.y) <= 1e-6));
+    bv.len() == av.len() && within(&bv, &av) && within(&av, &bv)
+}
+
+/// The command put straight segment `index` on another line without translating it: it moved some
+/// vertices of the polyline by one delta and left the rest (a dragged corner, STRETCH), or mapped the
+/// whole by a similarity (ROTATE, SCALE). Any other edit that keeps the vertex count is no move.
+fn relined(before: &Polyline2, after: &Polyline2, index: usize) -> bool {
+    let nth = |p: &Polyline2| resolved_segments(p).into_iter().nth(index);
+    let (Some(b), Some(a)) = (nth(before), nth(after)) else { return false };
+    if is_arc(a.bulge) || is_arc(b.bulge) || before.segments.len() != after.segments.len() || before.closed != after.closed {
+        return false;
+    }
+    let (dx, dy) = (b.to.x - b.from.x, b.to.y - b.from.y);
+    let len = dx.hypot(dy);
+    let off = |p: Point2| ((p.x - b.from.x) * dy - (p.y - b.from.y) * dx).abs();
+    if len <= TOLERANCE.coincidence_mm || off(a.from).max(off(a.to)) <= 1e-6 * len {
+        return false;
+    }
+    let mut shifts =
+        vertices(before).into_iter().zip(vertices(after)).map(|(b, a)| Point2 { x: a.x - b.x, y: a.y - b.y }).filter(|d| d.x.hypot(d.y) > 1e-6);
+    let one_delta = shifts.next().is_some_and(|first| shifts.all(|d| (d.x - first.x).hypot(d.y - first.y) <= 1e-6));
+    one_delta || is_similar(before, after)
 }
 
 /// Segment `index` was translated: both its ends moved by one delta.
@@ -270,8 +310,9 @@ fn is_translation(before: &Polyline2, after: &Polyline2, index: usize) -> bool {
 }
 
 /// Step 0, travel. Every segment the command translated that has a link in `travel_set` moves its
-/// whole face ([`travel_faces`]). A segment it turned or scaled ([`similarity_delta`], not a
-/// translation) slides only its direct partner, by `travel_segment_move`, each partner at most once,
+/// whole face, and so does every straight one it put on another line ([`relined`],
+/// [`travel_turned_faces`]). An arc it turned or scaled ([`similarity_delta`], not a translation)
+/// slides only its direct partner, by `travel_segment_move`, each partner at most once,
 /// in `doc.links` order. The new geometry goes into `after`, keeping each entity's handle, layer and
 /// `ext`. A partial slide (`unreachable`) is applied too, and reported with its unachieved length.
 fn travel(before_entities: &EntityMap, after: &mut Drawing, travel_set: &[Id], report: &mut MaintenanceReport) -> Result<(), SchemaError> {
@@ -287,22 +328,33 @@ fn travel(before_entities: &EntityMap, after: &mut Drawing, travel_set: &[Id], r
         };
         let changed = |id: Id| pair(&id).is_none_or(|(b, a)| b != a);
         let mut moves: Vec<SegmentMove> = Vec::new();
-        let mut turned: Vec<(&LinkRecord, &LinkAnchor, &LinkAnchor, Point2)> = Vec::new();
+        let mut turned: Vec<(Id, usize)> = Vec::new();
+        let mut arcs: Vec<(&LinkRecord, &LinkAnchor, &LinkAnchor, Point2)> = Vec::new();
         for link in p.document().links.iter().filter(|l| travel_set.contains(&l.id)) {
             for (mine, other) in [(&link.a, &link.b), (&link.b, &link.a)] {
-                let Some((bp, ap)) = pair(&mine.entity_id).filter(|(b, a)| b != a) else { continue };
+                let Some((bp, ap)) = pair(&mine.entity_id).filter(|(b, a)| b != a && !is_reordered(b, a)) else { continue };
+                let at = (mine.entity_id, mine.segment_index);
+                let translated = is_translation(bp, ap, mine.segment_index);
+                if !translated && relined(bp, ap, mine.segment_index) {
+                    if !turned.contains(&at) {
+                        turned.push(at);
+                    }
+                    continue;
+                }
                 let Some(delta) = similarity_delta(bp, ap, mine.segment_index, mine.segment_param) else { continue };
-                if !is_translation(bp, ap, mine.segment_index) {
-                    turned.push((link, mine, other, delta));
-                } else if !moves.iter().any(|m| (m.entity_id, m.segment_index) == (mine.entity_id, mine.segment_index)) {
+                if !translated {
+                    if ap.segments.get(mine.segment_index).is_some_and(|s| is_arc(s.bulge)) {
+                        arcs.push((link, mine, other, delta));
+                    }
+                } else if !moves.iter().any(|m| (m.entity_id, m.segment_index) == at) {
                     moves.push(SegmentMove { entity_id: mine.entity_id, segment_index: mine.segment_index, delta });
                 }
             }
         }
-        let walk = travel_faces(&p, &moves, |id| travel_set.contains(&id), changed);
+        let walk = travel_turned_faces(&p, &moves, &turned, |id| travel_set.contains(&id), changed);
         report.held = walk.held.len();
         let mut travels = walk.moved;
-        for (link, mine, other, delta) in turned {
+        for (link, mine, other, delta) in arcs {
             // An unaccepted AI line is the sweep's to move (`crate::sweeps`); travelling it would
             // read as a user edit and accept it by divergence.
             if changed(other.entity_id)

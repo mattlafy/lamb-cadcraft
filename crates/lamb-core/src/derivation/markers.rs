@@ -19,7 +19,7 @@ use super::resolve::{ProvenanceKind, resolve_seen_z};
 use super::solids::SynthesizedSolid;
 use super::synthesis::synthesize;
 use crate::geometry::halfspace::{HalfSpace, section_polyhedron};
-use crate::geometry::intersect::{crossing_angle_deg, intersect_segment_with_infinite_line, intersect_segments, tangent_at_hit};
+use crate::geometry::intersect::{IntersectionHit, crossing_angle_deg, intersect_segment_with_infinite_line, intersect_segments, tangent_at_hit};
 use crate::geometry::point::{dot2, normalize2, sub2};
 use crate::geometry::polyline::{point_at_param, resolved_segments};
 use crate::geometry::tolerance::TOLERANCE;
@@ -73,7 +73,7 @@ fn marker_id(view_id: Id, entity_id: Id, seg_index: usize, t_a: f64) -> String {
     format!("{}:{}:{}:{}", view_id, entity_id, seg_index, js_to_fixed(t_a, 6))
 }
 
-fn plan_cut_elevation(view: &ViewRef<'_>) -> Option<f64> {
+pub(super) fn plan_cut_elevation(view: &ViewRef<'_>) -> Option<f64> {
     match view.placement? {
         Placement::Plan { cut_elevation, .. } => Some(*cut_elevation),
         Placement::Vertical { .. } => None,
@@ -224,6 +224,36 @@ pub fn compute_markers_for_plan_view(doc: &impl ProjectRead, plan_view: &ViewRef
     Ok(markers)
 }
 
+/// Where the infinite line of a vertical view's cut crosses a plan segment, both in project-global XY.
+fn cut_hits(basis: &VerticalBasis, seg: &ResolvedSegment) -> Vec<IntersectionHit> {
+    let along = Point2 { x: basis.origin_xy.x + basis.c_hat.x, y: basis.origin_xy.y + basis.c_hat.y };
+    intersect_segment_with_infinite_line(seg, basis.origin_xy, along, INTERSECT_EPS)
+}
+
+/// The near end (param 0 or 1) an elevation sees a straight plan segment at, and its angle to the
+/// cut line; `None` when it has no seen marker ([`compute_seen_markers_for_vertical_view`]).
+fn seen_end(basis: &VerticalBasis, seg: &ResolvedSegment) -> Option<(f64, f64)> {
+    let theta_deg = crossing_angle_deg(sub2(seg.to, seg.from), basis.c_hat);
+    if !cut_hits(basis, seg).is_empty() || theta_deg < TOLERANCE.marker_circle_min_deg {
+        return None;
+    }
+    let gaze = vertical_gaze_dir(basis.c_hat, basis.flipped);
+    let depth = |p: Point2| dot2(sub2(p, basis.origin_xy), gaze);
+    let (d_from, d_to) = (depth(seg.from), depth(seg.to));
+    let (t, near) = if d_from <= d_to { (0.0, d_from) } else { (1.0, d_to) };
+    (near > TOLERANCE.coincidence_mm).then_some((t, theta_deg))
+}
+
+/// The u where vertical view `view` marks a straight plan segment (project-global XY): its crossing
+/// with the cut line, or for an elevation its seen near end. `None`: no marker.
+pub(super) fn marked_u(view: &ViewRef<'_>, basis: &VerticalBasis, seg: &ResolvedSegment) -> Option<f64> {
+    if let Some(hit) = cut_hits(basis, seg).first() {
+        return Some(project_to_u(basis, hit.point));
+    }
+    let (t, _) = seen_end(basis, seg).filter(|_| view.elevation)?;
+    Some(project_to_u(basis, if t == 0.0 { seg.from } else { seg.to }))
+}
+
 /// Seen markers in a placed elevation (LAMB T720, §5b): one at the near end of every straight plan
 /// `cut`/`seen` segment that does not reach the cut line, points away from it within
 /// `marker_circle_min_deg` of the gaze, and lies in front of the view. Empty for any other view —
@@ -235,9 +265,6 @@ pub fn compute_seen_markers_for_vertical_view(doc: &impl ProjectRead, view: &Vie
     let Some(transform) = view.transform() else { return Ok(Vec::new()) };
     let Some(host_view) = view.host_view_id().and_then(|h| doc.view(h)) else { return Ok(Vec::new()) };
     let basis = vertical_basis(view, &host_view)?;
-    let cut_line_from = basis.origin_xy;
-    let cut_line_to = Point2 { x: basis.origin_xy.x + basis.c_hat.x, y: basis.origin_xy.y + basis.c_hat.y };
-    let gaze = vertical_gaze_dir(basis.c_hat, view.flipped());
 
     let mut markers = Vec::new();
     for other_view in doc.views() {
@@ -259,19 +286,8 @@ pub fn compute_seen_markers_for_vertical_view(doc: &impl ProjectRead, view: &Vie
                     to: plan_local_to_global_xy(&other_view, seg.to)?,
                     bulge: 0.0,
                 };
-                if !intersect_segment_with_infinite_line(&global_seg, cut_line_from, cut_line_to, INTERSECT_EPS).is_empty() {
-                    continue;
-                }
-                let theta_deg = crossing_angle_deg(sub2(global_seg.to, global_seg.from), basis.c_hat);
-                if theta_deg < TOLERANCE.marker_circle_min_deg {
-                    continue;
-                }
-                let d_from = dot2(sub2(global_seg.from, basis.origin_xy), gaze);
-                let d_to = dot2(sub2(global_seg.to, basis.origin_xy), gaze);
-                let (end, t, depth) = if d_from <= d_to { (global_seg.from, 0.0, d_from) } else { (global_seg.to, 1.0, d_to) };
-                if depth <= TOLERANCE.coincidence_mm {
-                    continue;
-                }
+                let Some((t, theta_deg)) = seen_end(&basis, &global_seg) else { continue };
+                let end = if t == 0.0 { global_seg.from } else { global_seg.to };
                 let (z, assumed_z) = if role == LineRole::Cut {
                     (cut_elevation, false)
                 } else {

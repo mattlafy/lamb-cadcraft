@@ -7,17 +7,23 @@
 //!
 //! [`travel_faces`] (LAMB T752) is the translation case for whole faces: a linked pair of lines is one
 //! face in 3D, and every line drawn on it, in every view its links reach, takes the face's one
-//! displacement.
+//! displacement. [`travel_turned_faces`] (LAMB T755) adds faces the command turned: every line on one
+//! goes to where the new face crosses its view.
 //! Pure. Source: LAMB's `docs/06-ui-ux/selection-and-link-editing.md` §4b.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use super::projection::vertical_basis;
+use super::markers::{marked_u, plan_cut_elevation};
+use super::projection::{
+    VerticalBasis, plan_global_to_local_xy, plan_local_to_global_xy, project_to_u, vertical_basis, vertical_local_to_global3, vertical_local_to_uz,
+};
 use super::read::{EntityRef, ProjectRead, ViewKind, ViewRef};
-use crate::geometry::point::dot2;
-use crate::geometry::polyline::{resolved_segments, slide_segment_by_delta, tangent_at_param};
+use crate::geometry::point::{add2, cross2, dot2, normalize2, scale2, sub2};
+use crate::geometry::polyline::{
+    ResolvedSegment, is_arc, point_at_param, resolved_segments, set_segment_lines, slide_segment_by_delta, tangent_at_param,
+};
 use crate::geometry::tolerance::TOLERANCE;
 use crate::geometry::transform2d::{local_to_world_dir2, world_to_local_dir2};
 use crate::geometry::{Point2, Point3, Polyline2, Transform2D};
@@ -54,13 +60,18 @@ fn plan_transform<'a>(view: &ViewRef<'a>) -> Result<&'a Transform2D, String> {
 
 /// A vertical view's transform and its cut line's global direction.
 fn vertical_frame<'a, P: ProjectRead>(project: &P, view: &ViewRef<'a>) -> Result<(&'a Transform2D, Point2), String> {
+    placed_basis(project, view).map(|(t, basis)| (t, basis.c_hat))
+}
+
+/// A vertical view's transform and basis.
+fn placed_basis<'a, P: ProjectRead>(project: &P, view: &ViewRef<'a>) -> Result<(&'a Transform2D, VerticalBasis), String> {
     if view.kind != ViewKind::Vertical {
         return Err(format!("View {} is neither plan nor vertical", view.id.0));
     }
     let t = view.transform().ok_or_else(|| format!("Vertical view {} is floating; has no global position", view.id.0))?;
     let host_id = view.host_view_id().ok_or_else(|| format!("Vertical view {} has no vertical placement", view.id.0))?;
     let host = project.view(host_id).ok_or_else(|| format!("Vertical view {}'s host {} not found", view.id.0, host_id.0))?;
-    Ok((t, vertical_basis(view, &host)?.c_hat))
+    Ok((t, vertical_basis(view, &host)?))
 }
 
 /// A view-local 2D delta as a project-global 3D one. A plan delta has dz = 0; a vertical's local
@@ -159,7 +170,8 @@ pub struct FaceTravel {
 pub struct FaceWalk {
     /// In the order the walk reached them.
     pub moved: Vec<FaceTravel>,
-    /// Segments two faces asked to move differently; they stay put, and nothing is reached through them.
+    /// Segments two faces asked to move differently, or whose neighbours could not meet their turned
+    /// line; they stay put, and nothing is reached through them.
     pub held: Vec<(Id, usize)>,
 }
 
@@ -181,11 +193,36 @@ fn unit_cross(a: Point3, b: Point3) -> Option<Point3> {
 
 type Segment = (Id, usize);
 
-/// A face's displacement: `offset` along the unit normal.
+/// What became of a face; `normal` is a unit vector.
 #[derive(Clone, Copy)]
-struct Face {
-    normal: Point3,
-    offset: f64,
+enum Face {
+    /// Displaced by `offset` along `normal`.
+    Slid { normal: Point3, offset: f64 },
+    /// Now the plane through `at`.
+    Turned { normal: Point3, at: Point3 },
+}
+
+/// Where a reached segment goes, in its view's local space.
+#[derive(Clone, Copy)]
+enum Target {
+    Shift(Point2),
+    /// Onto the infinite line through a point, with a unit direction.
+    Line(Point2, Point2),
+}
+
+/// A turned plan line whose direction differs by less than this (sine) is only shifted.
+const SAME_HEADING: f64 = 1e-7;
+
+/// How often a turned walk is retaken with the lengths the last one gave its plan lines.
+const MAX_SETTLES: usize = 8;
+
+/// `seg` where `target` puts it, its ends taken straight across.
+fn placed(seg: &ResolvedSegment, target: Target) -> ResolvedSegment {
+    let put = |p: Point2| match target {
+        Target::Shift(d) => add2(p, d),
+        Target::Line(at, dir) => add2(at, scale2(dir, dot2(sub2(p, at), dir))),
+    };
+    ResolvedSegment { from: put(seg.from), to: put(seg.to), ..*seg }
 }
 
 struct Walker<'p, P: ProjectRead> {
@@ -209,34 +246,126 @@ impl<P: ProjectRead> Walker<'_, P> {
         }
     }
 
+    fn segment(&self, at: Segment) -> Option<ResolvedSegment> {
+        resolved_segments(self.entities.get(&at.0)?.0.polyline.as_deref()?).into_iter().nth(at.1)
+    }
+
     /// The segment's direction at the anchor, in project-global 3D.
     fn direction(&self, a: &LinkAnchor) -> Option<Point3> {
-        let (e, view) = self.entities.get(&a.entity_id)?;
-        let seg = resolved_segments(e.polyline.as_deref()?).into_iter().nth(a.segment_index)?;
+        let (_, view) = self.entities.get(&a.entity_id)?;
+        let seg = self.segment((a.entity_id, a.segment_index))?;
         moved_delta_to_global3(self.project, view, tangent_at_param(&seg, a.segment_param)).ok()
     }
 
     /// The face through both ends of a link whose `mine` end's segment moved by local `delta`.
-    fn face(&self, mine: &LinkAnchor, other: &LinkAnchor, delta: Point2) -> Option<Face> {
+    fn slid_face(&self, mine: &LinkAnchor, other: &LinkAnchor, delta: Point2) -> Option<Face> {
         let normal = unit_cross(self.direction(mine)?, self.direction(other)?)?;
         let (_, view) = self.entities.get(&mine.entity_id)?;
         let d = moved_delta_to_global3(self.project, view, delta).ok()?;
-        Some(Face { normal, offset: dot3(normal, d) })
+        Some(Face::Slid { normal, offset: dot3(normal, d) })
     }
 
-    /// The local shift of `other`'s segment when `face` moves, reached over a link from `mine`:
-    /// along the cut line of the vertical view at either end. `None`: the link is not crossed.
-    fn shift(&self, mine: &LinkAnchor, other: &LinkAnchor, face: Face) -> Option<Point2> {
+    /// The face through `mine`'s turned segment holding the direction of `other`'s.
+    fn turned_face(&self, mine: &LinkAnchor, other: &LinkAnchor) -> Option<Face> {
+        let normal = unit_cross(self.direction(mine)?, self.direction(other)?)?;
+        let (_, view) = self.entities.get(&mine.entity_id)?;
+        let from = self.segment((mine.entity_id, mine.segment_index))?.from;
+        let at = match view.kind {
+            ViewKind::Plan => {
+                let xy = plan_local_to_global_xy(view, from).ok()?;
+                Point3 { x: xy.x, y: xy.y, z: plan_cut_elevation(view)? }
+            }
+            _ => vertical_local_to_global3(view, &self.project.view(view.host_view_id()?)?, from).ok()?,
+        };
+        Some(Face::Turned { normal, at })
+    }
+
+    /// Where `other`'s segment goes, reached from `mine`'s over a link. `now` is `mine`'s segment as
+    /// this edit leaves it. `None`: the link is not crossed.
+    fn target(&self, mine: &LinkAnchor, other: &LinkAnchor, face: Face, now: &ResolvedSegment) -> Option<Target> {
+        match face {
+            Face::Slid { normal, offset } => self.shift(mine, other, normal, offset).map(Target::Shift),
+            Face::Turned { normal, at } => self.turned_target(mine, other, normal, at, now),
+        }
+    }
+
+    /// The local shift of `other`'s segment when a face moves by `offset` along `normal`: along the
+    /// cut line of the vertical view at either end.
+    fn shift(&self, mine: &LinkAnchor, other: &LinkAnchor, normal: Point3, offset: f64) -> Option<Point2> {
         let (_, from) = self.entities.get(&mine.entity_id)?;
         let (_, to) = self.entities.get(&other.entity_id)?;
         let (_, c) = vertical_frame(self.project, if to.kind == ViewKind::Vertical { to } else { from }).ok()?;
-        let c3 = Point3 { x: c.x, y: c.y, z: 0.0 };
-        let nc = dot3(face.normal, c3);
+        let nc = dot3(normal, Point3 { x: c.x, y: c.y, z: 0.0 });
         if nc.abs() < 1e-9 {
             return None;
         }
-        let s = face.offset / nc;
+        let s = offset / nc;
         global3_to_local_delta(self.project, to, Point3 { x: c.x * s, y: c.y * s, z: 0.0 }).ok()
+    }
+
+    /// Where the face through `at` puts `other`'s segment. A vertical view's line keeps its heading
+    /// and shifts along u to the wall's new crossing, and is not reached when the wall makes no
+    /// marker there any more; a straight plan line goes onto the face's cut by its plane, and an arc
+    /// shifts along the section's cut line.
+    fn turned_target(&self, mine: &LinkAnchor, other: &LinkAnchor, normal: Point3, at: Point3, now: &ResolvedSegment) -> Option<Target> {
+        let (_, from) = self.entities.get(&mine.entity_id)?;
+        let (_, to) = self.entities.get(&other.entity_id)?;
+        let seg = self.segment((other.entity_id, other.segment_index))?;
+        let seated = point_at_param(&seg, other.segment_param);
+
+        if to.kind == ViewKind::Vertical {
+            let (t, basis) = placed_basis(self.project, to).ok()?;
+            let z = plan_cut_elevation(from)?;
+            let global = |p: Point2| plan_local_to_global_xy(from, p).ok();
+            let wall = ResolvedSegment { from: global(now.from)?, to: global(now.to)?, ..*now };
+            let u = marked_u(to, &basis, &wall)?;
+            // The line's own u at the plan's height; a curve is taken where the link sits on it.
+            let (a, b) = (vertical_local_to_uz(to, seg.from), vertical_local_to_uz(to, seg.to));
+            let was = if is_arc(seg.bulge) || (b.z - a.z).abs() <= TOLERANCE.coincidence_mm {
+                vertical_local_to_uz(to, seated).u
+            } else {
+                a.u + (b.u - a.u) * (z - a.z) / (b.z - a.z)
+            };
+            return Some(Target::Shift(world_to_local_dir2(t, Point2 { x: u - was, y: 0.0 })));
+        }
+
+        let z = plan_cut_elevation(to)?;
+        // On the plan's plane the face is the line n·p = k.
+        let k = dot3(normal, at) - normal.z * z;
+        let n = Point2 { x: normal.x, y: normal.y };
+        if is_arc(seg.bulge) {
+            let (_, basis) = placed_basis(self.project, from).ok()?;
+            let nc = dot2(n, basis.c_hat);
+            if nc.abs() < 1e-9 {
+                return None;
+            }
+            let s = (k - dot2(n, basis.origin_xy)) / nc - project_to_u(&basis, plan_local_to_global_xy(to, seated).ok()?);
+            let d = Point3 { x: basis.c_hat.x * s, y: basis.c_hat.y * s, z: 0.0 };
+            return global3_to_local_delta(self.project, to, d).ok().map(Target::Shift);
+        }
+        let len = n.x.hypot(n.y);
+        if len < 1e-9 {
+            return None;
+        }
+        let start = plan_local_to_global_xy(to, seg.from).ok()?;
+        let on = plan_global_to_local_xy(to, add2(start, scale2(n, (k - dot2(n, start)) / (len * len)))).ok()?;
+        let dir = normalize2(world_to_local_dir2(plan_transform(to).ok()?, Point2 { x: -n.y, y: n.x }));
+        Some(if cross2(dir, normalize2(sub2(seg.to, seg.from))).abs() < SAME_HEADING {
+            Target::Shift(sub2(on, seg.from))
+        } else {
+            Target::Line(on, dir)
+        })
+    }
+
+    /// Two targets put `at`'s segment in the same place.
+    fn same_target(&self, at: Segment, a: Target, b: Target) -> bool {
+        if let (Target::Shift(a), Target::Shift(b)) = (a, b) {
+            return self.same_shift(at, a, b);
+        }
+        let Some(seg) = self.segment(at) else { return false };
+        let (a, b) = (placed(&seg, a), placed(&seg, b));
+        let dir = normalize2(sub2(b.to, b.from));
+        [a.from, a.to].iter().all(|p| cross2(dir, sub2(*p, b.from)).abs() <= TOLERANCE.coincidence_mm)
     }
 
     /// Two shifts put `at`'s segment in the same place. Views on one plan line give shifts along
@@ -258,62 +387,125 @@ impl<P: ProjectRead> Walker<'_, P> {
         apart <= TOLERANCE.coincidence_mm
     }
 
-    /// One breadth-first pass that never enters `held`: each reached segment's shift in reach
-    /// order, or the first segment reached with two different shifts. Only the first: what lies past
+    /// `at`'s segment in `laid`, the lines as an earlier pass left them.
+    fn laid_segment(&self, at: Segment, laid: &[FaceTravel]) -> Option<ResolvedSegment> {
+        let t = laid.iter().find(|t| t.entity_id == at.0)?;
+        resolved_segments(&t.geometry).into_iter().nth(index_past_connectors(at.1, &t.inserted))
+    }
+
+    /// One breadth-first pass that never enters `held`: each reached segment's target in reach
+    /// order, and the first segment reached with two different ones. Only the first: what lies past
     /// it was reached through it, and may not be in dispute once it is held.
     fn pass(
         &self,
-        moves: &[SegmentMove],
-        carried: &impl Fn(Id) -> bool,
+        starts: &[(Segment, usize, Face)],
         enterable: &impl Fn(Id) -> bool,
         held: &BTreeSet<Segment>,
-    ) -> Result<Vec<(Segment, Point2)>, Segment> {
+        laid: &[FaceTravel],
+    ) -> (Vec<(Segment, Target)>, Option<Segment>) {
         let mut order: Vec<Segment> = Vec::new();
-        let mut shifts: BTreeMap<Segment, Point2> = BTreeMap::new();
+        let mut targets: BTreeMap<Segment, Target> = BTreeMap::new();
+        let mut conflict = None;
         // (segment stood on, link to cross, its face)
-        let mut queue: VecDeque<(Segment, usize, Face)> = VecDeque::new();
-        for m in moves {
-            let from = (m.entity_id, m.segment_index);
-            for &i in self.by_segment.get(&from).into_iter().flatten() {
-                if self.links.get(i).is_some_and(|l| carried(l.id))
-                    && let Some((mine, other)) = self.ends(i, from)
-                    && let Some(face) = self.face(mine, other, m.delta)
-                {
-                    queue.push_back((from, i, face));
-                }
-            }
-        }
+        let mut queue: VecDeque<(Segment, usize, Face)> = starts.iter().copied().collect();
         while let Some((from, i, face)) = queue.pop_front() {
             let Some((mine, other)) = self.ends(i, from) else { continue };
             let to = (other.entity_id, other.segment_index);
             if held.contains(&to) || !enterable(to.0) {
                 continue;
             }
-            let Some(shift) = self.shift(mine, other, face) else { continue };
-            if let Some(&known) = shifts.get(&to) {
-                if !self.same_shift(to, known, shift) {
-                    return Err(to);
+            let Some(before) = self.segment(from) else { continue };
+            // A corner's final place is known only once every line of the pass is laid.
+            let now = self.laid_segment(from, laid).unwrap_or_else(|| targets.get(&from).map_or(before, |t| placed(&before, *t)));
+            let Some(target) = self.target(mine, other, face, &now) else { continue };
+            if let Some(&known) = targets.get(&to) {
+                if !self.same_target(to, known, target) {
+                    conflict = conflict.or(Some(to));
                 }
                 continue;
             }
-            shifts.insert(to, shift);
+            targets.insert(to, target);
             order.push(to);
+            // A turned plane says nothing about the rest of a curve it meets.
+            if matches!(face, Face::Turned { .. }) && self.segment(to).is_none_or(|s| is_arc(s.bulge)) {
+                continue;
+            }
             queue.extend(self.by_segment.get(&to).into_iter().flatten().filter(|&&next| next != i).map(|&next| (to, next, face)));
         }
-        Ok(order.into_iter().filter_map(|k| shifts.get(&k).map(|s| (k, *s))).collect())
+        (order.into_iter().filter_map(|k| targets.get(&k).map(|t| (k, *t))).collect(), conflict)
+    }
+
+    /// The geometry `reached` gives each entity, and the segments that could not take their line.
+    fn lay(&self, reached: &[(Segment, Target)]) -> (Vec<FaceTravel>, Vec<Segment>) {
+        let mut moved: Vec<FaceTravel> = Vec::new();
+        let mut stuck = Vec::new();
+        for &((id, segment), target) in reached {
+            if let Target::Shift(shift) = target
+                && shift.x.hypot(shift.y) <= 1e-9
+            {
+                continue;
+            }
+            let Some((e, view)) = self.entities.get(&id) else { continue };
+            let at = match moved.iter().position(|t| t.entity_id == id) {
+                Some(at) => at,
+                None => {
+                    let Some(poly) = e.polyline.as_deref() else { continue };
+                    // Every turned line of the entity at once, so two at a corner meet; the shifted
+                    // ones then slide along them.
+                    let lines: Vec<(usize, Point2, Point2)> = reached
+                        .iter()
+                        .filter(|((other, _), _)| *other == id)
+                        .filter_map(|&((_, i), t)| if let Target::Line(at, dir) = t { Some((i, at, dir)) } else { None })
+                        .collect();
+                    let turned = set_segment_lines(poly, &lines);
+                    let count = lines.len() - turned.held.len();
+                    stuck.extend(turned.held.into_iter().map(|i| (id, i)));
+                    let geometry = turned.poly;
+                    moved.push(FaceTravel { entity_id: id, view_id: view.id, geometry, lines: count, unreachable: Vec::new(), inserted: Vec::new() });
+                    moved.len() - 1
+                }
+            };
+            let (Some(t), Target::Shift(shift)) = (moved.get_mut(at), target) else { continue };
+            let slid = slide_segment_by_delta(&t.geometry, index_past_connectors(segment, &t.inserted), shift);
+            t.unreachable.extend(slid.unreachable);
+            if slid.poly != t.geometry {
+                t.lines += 1;
+                t.geometry = slid.poly;
+                t.inserted.extend(slid.inserted);
+            }
+        }
+        (moved, stuck)
     }
 }
 
-/// LAMB T752: moves every line drawn on the faces the command moved. `moves` are the segments it
-/// translated, already in place in `project`; a link on one of them is crossed only when `carried`,
-/// every link further on always. The face through a carried link's two lines has one normal N and one
-/// offset N·D; a line reached over a link with vertical view V shifts along V's cut direction c by
-/// (N·D)/(N·c), and a face the cut runs along (N·c = 0) is not followed there. Never entered: an
-/// entity the command `changed`, an unaccepted AI line, a line on a locked layer, an unplaced view.
+/// [`travel_turned_faces`] with nothing turned.
 pub fn travel_faces(project: &impl ProjectRead, moves: &[SegmentMove], carried: impl Fn(Id) -> bool, changed: impl Fn(Id) -> bool) -> FaceWalk {
-    let mut walk = FaceWalk::default();
-    if moves.is_empty() {
-        return walk;
+    travel_turned_faces(project, moves, &[], carried, changed)
+}
+
+/// LAMB T752, T755: moves every line drawn on the faces the command moved. `moves` are the segments
+/// it translated and `turned` the straight ones (entity, segment) it put on another line, both already
+/// in place in `project`; a link on one of them is crossed only when `carried`, every link further on
+/// always.
+///
+/// The face through a translated line and its partner has one normal N and one offset N·D; a line
+/// reached over a link with vertical view V shifts along V's cut direction c by (N·D)/(N·c), and a
+/// face the cut runs along (N·c = 0) is not followed there. A turned line's face becomes the plane
+/// through it that holds the partner's unchanged 3D direction. A line in a vertical view then shifts
+/// to the new crossing with its heading kept, and stays, with nothing reached through it, where the
+/// wall no longer makes a marker; a plan line goes onto the face's cut by that plan's plane.
+///
+/// Never entered: an entity the command `changed`, an unaccepted AI line, a line on a locked layer, an
+/// unplaced view.
+pub fn travel_turned_faces(
+    project: &impl ProjectRead,
+    moves: &[SegmentMove],
+    turned: &[(Id, usize)],
+    carried: impl Fn(Id) -> bool,
+    changed: impl Fn(Id) -> bool,
+) -> FaceWalk {
+    if moves.is_empty() && turned.is_empty() {
+        return FaceWalk::default();
     }
     let mut walker = Walker {
         project,
@@ -334,40 +526,38 @@ pub fn travel_faces(project: &impl ProjectRead, moves: &[SegmentMove], carried: 
                 .get(&id)
                 .is_some_and(|(e, _)| e.polyline.is_some() && !locked.contains(e.layer_id) && e.ai_origin.is_none_or(|o| o.accepted))
     };
-    // A held segment carries nothing on, so the walk is taken again without it.
-    let mut held = BTreeSet::new();
-    let reached = loop {
-        match walker.pass(moves, &carried, &enterable, &held) {
-            Ok(reached) => break reached,
-            Err(conflict) => held.insert(conflict),
-        };
-    };
-    walk.held = held.into_iter().collect();
-
-    for ((id, segment), shift) in reached {
-        if shift.x.hypot(shift.y) <= 1e-9 {
-            continue;
-        }
-        let Some((e, view)) = walker.entities.get(&id) else { continue };
-        let at = match walk.moved.iter().position(|t| t.entity_id == id) {
-            Some(at) => at,
-            None => {
-                let Some(poly) = e.polyline.as_deref() else { continue };
-                let geometry = poly.clone();
-                walk.moved.push(FaceTravel { entity_id: id, view_id: view.id, geometry, lines: 0, unreachable: Vec::new(), inserted: Vec::new() });
-                walk.moved.len() - 1
-            }
-        };
-        let Some(t) = walk.moved.get_mut(at) else { continue };
-        let slid = slide_segment_by_delta(&t.geometry, index_past_connectors(segment, &t.inserted), shift);
-        t.unreachable.extend(slid.unreachable);
-        if slid.poly != t.geometry {
-            t.lines += 1;
-            t.geometry = slid.poly;
-            t.inserted.extend(slid.inserted);
+    let mut starts: Vec<(Segment, usize, Face)> = Vec::new();
+    let sources = moves.iter().map(|m| ((m.entity_id, m.segment_index), Some(m.delta))).chain(turned.iter().map(|&at| (at, None)));
+    for (from, delta) in sources {
+        for &i in walker.by_segment.get(&from).into_iter().flatten().filter(|&&i| walker.links.get(i).is_some_and(|l| carried(l.id))) {
+            let face = walker.ends(i, from).and_then(|(mine, other)| match delta {
+                Some(delta) => walker.slid_face(mine, other, delta),
+                None => walker.turned_face(mine, other),
+            });
+            starts.extend(face.map(|face| (from, i, face)));
         }
     }
-    walk
+
+    // A held segment carries nothing on, so the walk is taken again without it. Where a turned wall
+    // crosses a section depends on its corners, so with one turned the walk is also taken again until
+    // the lines it lays agree with those it was given.
+    let mut held = BTreeSet::new();
+    let mut laid: Vec<FaceTravel> = Vec::new();
+    let mut settles = 0;
+    loop {
+        let (reached, conflict) = walker.pass(&starts, &enterable, &held, &laid);
+        let (moved, stuck) = walker.lay(&reached);
+        if !turned.is_empty() && moved != laid && settles < MAX_SETTLES {
+            laid = moved;
+            settles += 1;
+            continue;
+        }
+        if conflict.is_none() && stuck.is_empty() {
+            return FaceWalk { moved, held: held.into_iter().collect() };
+        }
+        held.extend(stuck.into_iter().chain(conflict));
+        settles = 0;
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +693,22 @@ mod tests {
                     assert!((a.from.x - b.from.x).hypot(a.from.y - b.from.y) < 1e-6, "{one:?} {got:?}");
                 }
             }
+        }
+    }
+
+    /// An elevation sees the wall end-on: its line follows the turned wall's near end, and stays once
+    /// the wall is turned too far to be seen end-on.
+    #[test]
+    fn a_turned_seen_wall_carries_its_elevation_line_by_its_near_end() {
+        for (near_x, want) in [(5100.0, Some(5100.0)), (6000.0, None)] {
+            let mut p = serde_json::to_value(project([[near_x, 1000.0], [5000.0, 5000.0]])).unwrap();
+            p["views"][1]["intent"] = json!("elevation");
+            p["links"][0]["a"]["segmentParam"] = json!(0);
+            let p: Project = serde_json::from_value(p).unwrap();
+            let w = travel_turned_faces(&p, &[], &[(Id(11), 0)], |_| true, |id| id == Id(11));
+            let got = w.moved.first().map(|t| resolved_segments(&t.geometry)[1].from.x);
+            assert!(w.held.is_empty());
+            assert_eq!(got.map(|x| x.round()), want, "{w:?}");
         }
     }
 
