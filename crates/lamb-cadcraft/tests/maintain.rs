@@ -250,8 +250,7 @@ fn all_hold(s: &Session, original: &[LinkRecord], travelled: &LinkRecord) -> R {
 }
 
 /// §13 phase 3 gate: STRETCH a linked plan line, its link in the travel set → the section follows in
-/// one undo step; the same from the section side. Moving both ends, or a non-rigid edit, travels
-/// nothing.
+/// one undo step; the same from the section side. Moving both ends travels nothing.
 #[test]
 fn rigid_move_travels_partner() -> R {
     register();
@@ -321,11 +320,13 @@ fn rigid_move_travels_partner() -> R {
     assert!(report.travelled.is_empty(), "{report:?}");
     assert!(poly(&after, plan_e)? != poly(&d, plan_e)? && poly(&after, sec_e)? != poly(&d, sec_e)?, "both ends really moved");
 
-    // A non-rigid edit (one endpoint of the plan segment) travels nothing.
+    // One endpoint of the plan segment moved: the wall turns, and the face follows its crossing (LAMB T755).
     let one_end = json!({"window": [[seg.to.x - 100.0, seg.to.y - 100.0], [seg.to.x + 100.0, seg.to.y + 100.0]], "delta": [0, 1000]});
     let (after, report) = raw_report(&d, plan_view, "stretch", &one_end, &[link.id])?;
-    assert!(report.travelled.is_empty(), "{report:?}");
-    assert_eq!(poly(&after, sec_e)?, poly(&d, sec_e)?);
+    assert_eq!(report.travelled, vec![sec_e], "{report:?}");
+    let kept = find_link(&read_document(&after)?.links, link.id)?;
+    assert_eq!((seg_on(&kept, plan_e), seg_on(&kept, sec_e)), (seg_on(&link, plan_e), seg_on(&link, sec_e)), "{report:?}");
+    assert!(link_still_coincides(&DrawingProject::new(&after)?, &kept)?);
     Ok(())
 }
 
@@ -2020,6 +2021,156 @@ fn a_link_whose_two_ends_both_changed_length_survives() -> R {
     assert_eq!(vertices(&s, "S0", 0)?, [[5100.0, 0.0], [5100.0, 5950.0], [3000.0, 7000.0]]);
     assert_eq!(vertices(&s, "P1", 0)?[1..3], [[4100.0, 1000.0], [7000.0, 3900.0]]);
     every_link_holds(&s, 2)
+}
+
+// ------------------------------------- LAMB T755: a turned wall turns its face in every view --
+
+/// STRETCH of the vertices of view `name` within 50 of `at`, the links on its line 0 carried or
+/// none; the `Links:` echo.
+fn drag_vertex(s: &mut Session, name: &str, at: [f64; 2], delta: [f64; 2], carry: bool) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let args = json!({"window": [[at[0] - 50.0, at[1] - 50.0], [at[0] + 50.0, at[1] + 50.0]], "delta": delta});
+    turn(s, name, "stretch", &args, carry)
+}
+
+fn turn(s: &mut Session, name: &str, cmd: &str, args: &serde_json::Value, carry: bool) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let (view, line) = named(s, name, 0)?;
+    s.execute("editview", &json!({"viewId": view.0}))?;
+    let mark = s.log_mark();
+    let travel = links(s)?.iter().filter(|l| carry && on(l, line)).map(|l| l.id.0).collect();
+    s.set_travel(travel);
+    s.execute(cmd, args)?;
+    Ok(s.log_since(mark).iter().find(|l| l.starts_with("Links: ")).cloned())
+}
+
+/// [`ROOM`] on two storeys. S0 (along X at y = 2000) crosses its right wall, S1 (along Y at x = 3000)
+/// its bottom one; `bottom` false leaves the bottom walls unlinked.
+fn cornered(bottom: bool) -> Result<Session, Box<dyn std::error::Error>> {
+    let t = |z: f64| z / 6000.0;
+    let mut links = vec![(("P0", 0, 1, 1.0 / 3.0), ("S0", 0, 0, t(1000.0))), (("P1", 0, 1, 1.0 / 3.0), ("S0", 0, 0, t(4000.0)))];
+    if bottom {
+        links.extend([(("P0", 0, 0, 0.4), ("S1", 0, 0, t(1000.0))), (("P1", 0, 0, 0.4), ("S1", 0, 0, t(4000.0)))]);
+    }
+    Ok(opened(building(
+        &[(1000.0, &[&ROOM]), (4000.0, &[&ROOM])],
+        &[
+            ([0.0, 2000.0], [9000.0, 2000.0], &[&[[6000.0, 0.0], [6000.0, 6000.0]]]),
+            ([3000.0, 0.0], [3000.0, 9000.0], &[&[[1000.0, 0.0], [1000.0, 6000.0]]]),
+        ],
+        &links,
+    )?))
+}
+
+const TURNED_ROOM: [[f64; 2]; 5] = [[1000.0, 1000.0], [6300.0, 800.0], [6000.0, 4000.0], [1000.0, 4000.0], [1000.0, 1000.0]];
+
+#[test]
+fn a_dragged_corner_turns_both_walls_on_every_floor() -> R {
+    let mut s = cornered(true)?;
+    let original = links(&s)?;
+    let echo = drag_vertex(&mut s, "P0", [6000.0, 1000.0], [300.0, -200.0], true)?;
+    assert_eq!(vertices(&s, "P0", 0)?, TURNED_ROOM);
+    assert_eq!(vertices(&s, "P1", 0)?, TURNED_ROOM, "the corner above lands on the same XY");
+    assert_eq!(vertices(&s, "S0", 0)?, [[6187.5, 0.0], [6187.5, 6000.0]]);
+    assert_eq!(vertices(&s, "S1", 0)?, [[924.528, 0.0], [924.528, 6000.0]]);
+    every_link_holds(&s, 4)?;
+    assert_eq!(links(&s)?.iter().map(|l| l.id).collect::<Vec<_>>(), original.iter().map(|l| l.id).collect::<Vec<_>>());
+    assert_eq!(echo.as_deref(), Some("Links: 4 lines moved in 3 views"));
+    s.undo()?;
+    for v in ["P0", "P1"] {
+        assert_eq!(vertices(&s, v, 0)?, ROOM, "one undo restores {v}");
+    }
+    assert_eq!(vertices(&s, "S0", 0)?[0], [6000.0, 0.0]);
+    assert_eq!(vertices(&s, "S1", 0)?[0], [1000.0, 0.0]);
+    assert_eq!(links(&s)?, original);
+
+    drag_vertex(&mut s, "P0", [6000.0, 1000.0], [300.0, -200.0], false)?;
+    assert_eq!(vertices(&s, "P0", 0)?, TURNED_ROOM);
+    assert_eq!(vertices(&s, "P1", 0)?, ROOM, "links left behind: nothing else changes");
+    assert_eq!(vertices(&s, "S0", 0)?[0], [6000.0, 0.0]);
+    assert_eq!(vertices(&s, "S1", 0)?[0], [1000.0, 0.0]);
+    every_link_holds(&s, 2)
+}
+
+/// The unlinked bottom wall above keeps its line, and the corner moves along it.
+#[test]
+fn an_unlinked_neighbour_above_only_changes_length() -> R {
+    let mut s = cornered(false)?;
+    drag_vertex(&mut s, "P0", [6000.0, 1000.0], [300.0, -200.0], true)?;
+    assert_eq!(vertices(&s, "P1", 0)?, [[1000.0, 1000.0], [6281.25, 1000.0], [6000.0, 4000.0], [1000.0, 4000.0], [1000.0, 1000.0]]);
+    assert_eq!(vertices(&s, "S0", 0)?[0], [6187.5, 0.0]);
+    Ok(())
+}
+
+#[test]
+fn a_neighbour_parallel_to_the_new_line_holds_it() -> R {
+    let mut s = opened(building(
+        &[(1000.0, &[&[[6000.0, 0.0], [6000.0, 4000.0]]]), (4000.0, &[&[[6000.0, 0.0], [6000.0, 3000.0], [7000.0, 7000.0]]])],
+        &[([0.0, 2000.0], [9000.0, 2000.0], &[&[[6000.0, 0.0], [6000.0, 6000.0]]])],
+        &[(("P0", 0, 0, 0.5), ("S0", 0, 0, 1.0 / 6.0)), (("P1", 0, 0, 2.0 / 3.0), ("S0", 0, 0, 4.0 / 6.0))],
+    )?);
+    let echo = drag_vertex(&mut s, "P0", [6000.0, 4000.0], [1000.0, 0.0], true)?;
+    assert_eq!(vertices(&s, "P1", 0)?, [[6000.0, 0.0], [6000.0, 3000.0], [7000.0, 7000.0]], "held");
+    assert_eq!(vertices(&s, "S0", 0)?[0], [6500.0, 0.0]);
+    assert_eq!(echo.as_deref(), Some("Links: 1 line moved in 1 view; 1 held; 1 link broken (select its circle to carry it)"));
+    every_link_holds(&s, 1)
+}
+
+/// A plumb wall 4000 long at x = 6000 on two plans, S0 through both at y = 2000.
+fn stacked_walls() -> Result<Session, Box<dyn std::error::Error>> {
+    let wall: Pts<'_> = &[[6000.0, 0.0], [6000.0, 4000.0]];
+    Ok(opened(building(
+        &[(1000.0, &[wall]), (4000.0, &[wall])],
+        &[([0.0, 2000.0], [9000.0, 2000.0], &[&[[6000.0, 0.0], [6000.0, 6000.0]]])],
+        &[(("P0", 0, 0, 0.5), ("S0", 0, 0, 1.0 / 6.0)), (("P1", 0, 0, 0.5), ("S0", 0, 0, 4.0 / 6.0))],
+    )?))
+}
+
+#[test]
+fn a_wall_turned_off_a_cut_leaves_its_section_line() -> R {
+    let mut s = stacked_walls()?;
+    let echo = drag_vertex(&mut s, "P0", [6000.0, 0.0], [1000.0, 2500.0], true)?;
+    assert_eq!(vertices(&s, "S0", 0)?[0], [6000.0, 0.0]);
+    assert_eq!(vertices(&s, "P1", 0)?, [[6000.0, 0.0], [6000.0, 4000.0]]);
+    assert_eq!(echo.as_deref(), Some("Links: 1 link broken (select its circle to carry it)"));
+    every_link_holds(&s, 1)
+}
+
+/// ROTATE about the crossing itself: the section line stays, the wall above still turns.
+#[test]
+fn rotating_a_wall_turns_the_wall_above() -> R {
+    for (base, u) in [([6000.0, 2000.0], 6000.0), ([6000.0, 0.0], 6000.0 - 2000.0 * 10f64.to_radians().tan())] {
+        let mut s = stacked_walls()?;
+        let wall = hex(named(&s, "P0", 0)?.1);
+        turn(&mut s, "P0", "rotate", &json!({"handles": [wall], "base": base, "angle": 10}), true)?;
+        assert!((vertices(&s, "S0", 0)?[0][0] - u).abs() < 0.01);
+        let slope = -(10f64.to_radians().tan());
+        for p in vertices(&s, "P1", 0)? {
+            assert!((p[0] - base[0] - slope * (p[1] - base[1])).abs() < 0.01, "{p:?}");
+        }
+        every_link_holds(&s, 2)?;
+    }
+    Ok(())
+}
+
+/// A section line leaned over leans the wall: each floor's line moves to where the face is at its cut.
+#[test]
+fn a_leaned_section_line_shifts_each_floor_by_its_height() -> R {
+    let mut s = stacked_walls()?;
+    drag_vertex(&mut s, "S0", [6000.0, 6000.0], [600.0, 0.0], true)?;
+    assert_eq!(vertices(&s, "P0", 0)?, [[6100.0, 0.0], [6100.0, 4000.0]]);
+    assert_eq!(vertices(&s, "P1", 0)?, [[6400.0, 0.0], [6400.0, 4000.0]]);
+    every_link_holds(&s, 2)
+}
+
+/// Reversing a polyline names its other walls by the same indices; that is no move.
+#[test]
+fn a_reversed_polyline_carries_nothing() -> R {
+    let mut s = cornered(true)?;
+    let wall = hex(named(&s, "P0", 0)?.1);
+    turn(&mut s, "P0", "pedit", &json!({"handle": wall, "option": "reverse"}), true)?;
+    assert_ne!(vertices(&s, "P0", 0)?, ROOM);
+    assert_eq!(vertices(&s, "P1", 0)?, ROOM);
+    assert_eq!(vertices(&s, "S0", 0)?[0], [6000.0, 0.0]);
+    every_link_holds(&s, 4)
 }
 
 // ------------------------------- LAMB T753: a box picks circles, only they carry their links --
