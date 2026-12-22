@@ -704,6 +704,21 @@ fn visible_lines(app: &CadApp, canvas: Rect, bar: Rect) -> usize {
     app.ui.history_lines.min(MAX_LINES).min(available)
 }
 
+/// LAMB (fork, T750): how far into the typed text `buffer` its caret is, and how far the row scrolls
+/// left: `end_shift`, which shows the row's end, or less. On a phone the caret is the hidden field's,
+/// which the arrow keys move within the text, and the row scrolls back to it; `before` is the width
+/// left of the text. Elsewhere, and with composition text showing, the caret is at the end.
+fn caret_and_shift(app: &CadApp, buffer: &egui::Galley, before: f32, end_shift: f32) -> (f32, f32) {
+    let phone = app.phone_layout() && app.cmd.preedit.is_empty();
+    match app.phone.command_caret(&app.cmd.buffer).filter(|_| phone) {
+        Some(n) => {
+            let caret_in = buffer.pos_from_cursor(egui::text::CCursor::new(n)).left();
+            (caret_in, end_shift.min((before + caret_in - 16.0).max(0.0)))
+        }
+        None => (buffer.size().x, end_shift),
+    }
+}
+
 /// Draw the floating command bar and its history over the bottom-centre of `canvas`; the bar is 48 % of the canvas width, clamped to 360–760 points and never wider than the canvas minus 8 points.
 pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     let t = Tokens::get();
@@ -774,15 +789,8 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     let buffer = p.layout_no_wrap(app.cmd.buffer.clone(), font.clone(), t.text);
     let preedit = (!app.cmd.preedit.is_empty()).then(|| p.layout_no_wrap(app.cmd.preedit.clone(), font, t.text));
     let row_w = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad + buffer.size().x + preedit.as_ref().map_or(0.0, |g| g.size().x) + 2.0;
-    let mut shift = (row_w - (right - left)).max(0.0);
-    // LAMB (fork, T750): on a phone the caret is the hidden field's, which the arrow keys move within
-    // the text; the row then scrolls back to it. Composition text keeps it at the end.
-    let in_text = if app.phone_layout() && preedit.is_none() { app.phone.command_caret(&app.cmd.buffer) } else { None };
-    let caret_in = in_text.map_or(buffer.size().x, |n| buffer.pos_from_cursor(egui::text::CCursor::new(n)).left());
-    if in_text.is_some() {
-        let at = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad + caret_in;
-        shift = shift.min((at - 16.0).max(0.0));
-    }
+    let before = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad;
+    let (caret_in, shift) = caret_and_shift(app, &buffer, before, (row_w - (right - left)).max(0.0));
     let row_clip = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
     let rp = p.with_clip_rect(p.clip_rect().intersect(row_clip));
     let mut x = left - shift;
