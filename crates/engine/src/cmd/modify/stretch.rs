@@ -3,6 +3,7 @@ use super::{
     Accept, Entity, EntityKind, Handle, Input, Interactive, Mat3, Prompt, Result, SelectKind, SelectMode, Session, Step, Value, Vec2, bad, json,
     line, points_param,
 };
+use crate::travel::SelBox;
 use cadcraft_geom::Arc;
 
 /// An area whose vertices STRETCH moves: a window's box, or a polygon closed back to its first
@@ -249,13 +250,20 @@ impl StretchM {
             _ => None,
         };
         let whole = area.is_none();
+        let closed = match &area {
+            Some(StretchArea::Box(bounds)) => Some(SelBox { bounds: *bounds, crossing, removing: self.removing }),
+            _ => None,
+        };
         if let (Some(a), true, false) = (&area, crossing, self.removing) {
             add_mline_vertex_hits(s, a, &mut hs);
         }
         if let (Some(a), false) = (area, self.removing) {
             self.windows.push(a);
         }
-        self.add(s, hs, whole);
+        self.add(s, hs.clone(), whole);
+        if let Some(bx) = closed {
+            s.tell_box(&hs, bx);
+        }
         Ok(())
     }
 
@@ -296,7 +304,8 @@ impl StretchM {
                         }
                         self.windows.push(StretchArea::Box(bx));
                     }
-                    self.add(s, hs, false);
+                    self.add(s, hs.clone(), false);
+                    s.tell_box(&hs, SelBox { bounds: bx, crossing: p.x < c.x, removing: self.removing });
                 }
                 None => {
                     let aperture = s.pixel_size() * s.settings.pickbox.max(1.0) * 1.5;
@@ -379,6 +388,8 @@ impl Interactive for StretchM {
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         s.set_selection(Vec::new());
+        // What the dropped selection carried goes with it ([`crate::travel`]).
+        s.drop_travel_if_unselected();
         s.echo("Select objects to stretch by crossing-window or crossing-polygon...");
         Ok(Step::Continue)
     }

@@ -34,7 +34,7 @@ impl Session {
         // A click comes after the value the frames are working out, as every input does.
         self.lisp_settle_answer();
         let r = self.idle_click_inner(p, shift);
-        self.drop_travel_if_unselected();
+        self.settle_travel();
         r
     }
 
@@ -46,9 +46,10 @@ impl Session {
         }
         if let Some(pw) = self.pending_window.take() {
             let crossing = self.window_is_crossing(pw.corner, p);
-            let hs = select::select_window_in(self.doc()?, &space, self.viewport_frozen(), Bounds2::new(pw.corner, p), crossing);
+            let bounds = Bounds2::new(pw.corner, p);
+            let hs = select::select_window_in(self.doc()?, &space, self.viewport_frozen(), bounds, crossing);
             let hs = cmd::groups::expand(self, hs);
-            let mut sel = if pickadd || shift { self.stored_selection() } else { Vec::new() };
+            let mut sel = self.selection_to_add_to(shift);
             let removing = shift && pickadd;
             if removing {
                 sel.retain(|h| !hs.contains(h));
@@ -56,10 +57,8 @@ impl Session {
                 sel.extend(hs.iter().copied());
             }
             self.set_selection(sel);
-            // LAMB fork patch 19: a new gather tells the adapter's box observer ([`travel`]).
-            if !removing && let Some(f) = travel::box_observer() {
-                f(self, &hs, crossing);
-            }
+            // LAMB fork patch 19: the adapter's box observer ([`travel`]).
+            self.tell_box(&hs, travel::SelBox { bounds, crossing, removing });
             return Ok(());
         }
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
@@ -89,12 +88,22 @@ impl Session {
         Ok(())
     }
 
+    /// The selection an idle pick or box adds to: with PICKADD off and no Shift it starts a new one,
+    /// and the travel set goes with the old (LAMB fork patch 19, [`travel`]).
+    fn selection_to_add_to(&mut self, shift: bool) -> Vec<Handle> {
+        if self.settings.pickadd || shift {
+            return self.stored_selection();
+        }
+        self.set_travel(Vec::new());
+        Vec::new()
+    }
+
     /// An idle click that picked `h`, with [`Self::idle_click`]'s PICKADD and Shift rules.
     fn idle_pick(&mut self, h: Handle, shift: bool) {
         let pickadd = self.settings.pickadd;
         // With group selection the object's selectable groups come (or go) with it.
         let hs = cmd::groups::expand(self, vec![h]);
-        let mut sel = if pickadd || shift { self.stored_selection() } else { Vec::new() };
+        let mut sel = self.selection_to_add_to(shift);
         let had = sel.contains(&h);
         if shift && (pickadd || had) {
             sel.retain(|x| !hs.contains(x));
@@ -164,6 +173,7 @@ impl Session {
             return self.input(Input::Pick(hs));
         }
         self.idle_pick(h, shift);
+        self.settle_travel();
         Ok(())
     }
 

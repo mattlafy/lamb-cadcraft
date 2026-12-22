@@ -7,9 +7,10 @@
 //!    is drawn on (LAMB T752, lamb-core `travel_faces`): the partner across each link in the
 //!    selection's **travel set**, and on through the partner's other links, explicit ones included,
 //!    to every line on that face in every view, by the face's one displacement. The set (TS
-//!    T109/T110): an idle crossing box seeds every link touching a swept entity, a window box seeds
-//!    none, `execute`'s `carryLinks` seeds it for a script, the set dies with the selection
-//!    ([`travel_box_observer`] seeds it, engine patch 19 holds it). A touched link outside the set is
+//!    T109/T110): a selection box, idle or at a command's prompt, picks the circles it touches
+//!    (crossing) or encloses (window), and only a picked circle's link is in it (LAMB T753); a click
+//!    on a circle toggles it, `execute`'s `carryLinks` puts in every link for a script, the set dies
+//!    with the selection ([`travel_box_observer`] fills it, engine patch 19 holds it). A touched link outside the set is
 //!    left to step 2, which drops it once its lines no longer cross (LAMB T514). A segment two faces
 //!    would move differently stays put (held). An entity the command changed, a locked layer's line
 //!    and an unaccepted AI line never travel — the after-command sweep ([`crate::sweeps`]) re-seats
@@ -68,7 +69,8 @@ use std::sync::Arc;
 
 use cadcraft_doc::{Drawing, EntityKind, Handle};
 use cadcraft_engine::Session;
-use lamb_core::derivation::linking::{find_auto_links, link_still_coincides};
+use cadcraft_engine::travel::SelBox;
+use lamb_core::derivation::linking::{find_auto_links, find_link_for_marker, link_still_coincides};
 use lamb_core::derivation::markers::{Marker, compute_link_markers_for_view, compute_markers_for_view, compute_seen_markers_for_vertical_view};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::read::{EntityRef, ViewKind};
@@ -79,7 +81,7 @@ use lamb_core::geometry::{Point2, Polyline2};
 use lamb_core::model::{Actor, AnyView, Id, LineRole, LinkAnchor, LinkRecord, resolve_entity_role};
 
 use crate::convert::from_polyline;
-
+use crate::overlays::{marker_radius_at, semi_axes, view_of};
 use crate::project::DrawingProject;
 use crate::schema::{SchemaError, UnlinkedPair, read_document, read_entity_data, set_entity_data, write_document};
 
@@ -855,20 +857,59 @@ pub fn link_observer(s: &mut Session, before: &Arc<Drawing>) {
     }
 }
 
-/// The idle selection-box observer (engine patch 19): a crossing box makes the travel set every
-/// link with an end on an entity it selected; a window box empties it. Not a LAMB drawing: nothing.
-pub fn travel_box_observer(s: &mut Session, handles: &[Handle], crossing: bool) {
-    if !crossing {
-        s.set_travel(Vec::new());
-        return;
-    }
-    let ids: Vec<u64> = {
+/// The selection-box observer (engine patch 19). A box picks circles as it picks lines: the filled
+/// markers of the edited view it takes ([`box_takes`]), at the size they are drawn, whose link has an
+/// end on an entity now selected. Their links join the travel set, or leave it for a removal box;
+/// then every link with no end left on a selected entity leaves it. No box: the set becomes every link
+/// of `handles`. Not a LAMB drawing: nothing.
+pub fn travel_box_observer(s: &mut Session, handles: &[Handle], bx: Option<SelBox>) {
+    let (space, selection, mut travel) = (s.space(), s.selection(), s.travel());
+    let r = marker_radius_at(s.state().map(|st| st.view().height).unwrap_or(0.0));
+    {
         let Ok(d) = s.doc() else { return };
         let Ok(p) = DrawingProject::new(d) else { return };
-        let on = |id: Id| handles.contains(&Handle(id.0));
-        p.document().links.iter().filter(|l| on(l.a.entity_id) || on(l.b.entity_id)).map(|l| l.id.0).collect()
-    };
-    s.set_travel(ids);
+        let links = &p.document().links;
+        let touches = |l: &LinkRecord, on: &[Handle]| on.contains(&Handle(l.a.entity_id.0)) || on.contains(&Handle(l.b.entity_id.0));
+        match bx {
+            None => travel = links.iter().filter(|l| touches(l, handles)).map(|l| l.id.0).collect(),
+            Some(bx) => {
+                let picked: Vec<u64> = view_of(d, &space)
+                    .filter(|_| !bx.bounds.is_empty())
+                    .and_then(|(_, view)| Some((view, compute_link_markers_for_view(&p, view).ok()?)))
+                    .map(|(view, markers)| {
+                        let taken = markers.iter().filter(|m| m.filled && box_takes(&bx, m, r));
+                        taken.filter_map(|m| find_link_for_marker(&p, m, view)).map(|l| l.id.0).collect()
+                    })
+                    .unwrap_or_default();
+                if bx.removing {
+                    travel.retain(|id| !picked.contains(id));
+                } else {
+                    for id in picked {
+                        if !travel.contains(&id) {
+                            travel.push(id);
+                        }
+                    }
+                }
+                travel.retain(|id| links.iter().any(|l| l.id.0 == *id && touches(l, &selection)));
+            }
+        }
+    }
+    s.set_travel(travel);
+}
+
+/// Whether `bx` takes marker `m` drawn at radius `r`: a crossing box that touches it (its outline or
+/// its fill), a window box that encloses it.
+fn box_takes(bx: &SelBox, m: &Marker, r: f64) -> bool {
+    let (a, b) = semi_axes(m.shape, r);
+    let (lo, hi) = (bx.bounds.min, bx.bounds.max);
+    let c = m.position;
+    if !bx.crossing {
+        return lo.x <= c.x - a && c.x + a <= hi.x && lo.y <= c.y - b && c.y + b <= hi.y;
+    }
+    // The box's point nearest the centre; the axes scale apart, so it is nearest in the ellipse's
+    // own measure too.
+    let (dx, dy) = (c.x.max(lo.x).min(hi.x) - c.x, c.y.max(lo.y).min(hi.y) - c.y);
+    (dx / a).powi(2) + (dy / b).powi(2) <= 1.0
 }
 
 /// Registers [`crate::flatz::flatz_observer`] (every view block entity flattened to Z = 0, LAMB T588,

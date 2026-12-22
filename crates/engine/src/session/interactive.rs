@@ -2,6 +2,7 @@ use super::{
     Arc, Bounds2, DisplayOnly, Drag, Drawing, EngineError, Entity, Handle, Input, Origin, PendingWindow, Prompt, Result, Running, Session, Snapshot,
     Step, Value, Vec2, Vec3, assoc, cmd, find_command, guard, pointmod, select, snap, sysvars,
 };
+use crate::travel::SelBox;
 
 impl Session {
     // ---------------- interactive commands ----------------
@@ -334,12 +335,20 @@ impl Session {
             other => other,
         };
         // Generic selection handling during "Select objects:" prompts.
+        let closing = self.closing_box(&input);
         let input = self.preprocess_selection(input)?;
         match input {
             Some(i) => {
+                // LAMB fork patch 19: the box and what it found, for the adapter's box observer.
+                let closed = closing.and_then(|bx| if let Input::Pick(hs) = &i { Some((bx, hs.clone())) } else { None });
                 // SIngle: the first selection that finds objects also ends the prompt.
                 let single = self.select_single && matches!(&i, Input::Pick(hs) if !hs.is_empty());
                 self.feed(Some(i))?;
+                if let Some((bx, hs)) = closed
+                    && self.running.is_some()
+                {
+                    self.tell_box(&hs, bx);
+                }
                 if single {
                     self.select_single = false;
                     if self.current_prompt().is_some_and(|p| p.accept.select) {
@@ -350,6 +359,26 @@ impl Session {
             }
             None => Ok(()),
         }
+    }
+
+    /// The selection box `input` closes at a "Select objects:" prompt: a window's second corner,
+    /// implied or after a typed W, C or BOX (LAMB fork patch 19, [`crate::travel`]).
+    fn closing_box(&self, input: &Input) -> Option<SelBox> {
+        let Input::Point(p) = input else { return None };
+        let prompt = self.running.as_ref()?.machine.prompt(self);
+        if !prompt.accept.select {
+            return None;
+        }
+        let (corner, crossing) = match &self.select_mode {
+            Some(m) => (*m.pts.first()?, m.box_crossing(*p)?),
+            None => {
+                let corner = self.pending_window.as_ref()?.corner;
+                (corner, self.window_is_crossing(corner, *p))
+            }
+        };
+        // Every selection phase asks with this message while it takes objects out.
+        let removing = prompt.message == "Remove objects";
+        Some(SelBox { bounds: Bounds2::new(corner, *p), crossing, removing })
     }
 
     fn preprocess_selection(&mut self, input: Input) -> Result<Option<Input>> {

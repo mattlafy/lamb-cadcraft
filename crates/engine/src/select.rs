@@ -1301,6 +1301,12 @@ impl SelectMode {
     fn is_box(&self) -> bool {
         matches!(self.kind, SelectKind::Window | SelectKind::Crossing | SelectKind::Box)
     }
+    /// Whether the box this mode closes at `p` is a crossing one; `None` when it draws no box or
+    /// has no first corner yet.
+    pub(crate) fn box_crossing(&self, p: Vec2) -> Option<bool> {
+        let first = self.pts.first()?;
+        self.is_box().then_some(self.kind == SelectKind::Crossing || (self.kind == SelectKind::Box && p.x < first.x))
+    }
     /// The prompt shown while the mode collects points.
     pub fn prompt(&self) -> Prompt {
         let last = self.pts.last().copied();

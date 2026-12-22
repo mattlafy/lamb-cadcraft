@@ -1,13 +1,16 @@
 //! Link-travel set hook (LAMB fork patch 19, not to be submitted): the ids an adapter attached to
-//! the current selection (LAMB: the links that travel with the next MOVE/STRETCH), seeded when an
-//! idle selection box closes.
+//! the current selection (LAMB: the links that travel with the next MOVE/STRETCH), picked by
+//! selection boxes.
 //!
 //! `DocState::travel` is session state — never saved, not in undo snapshots. [`Session::travel`]
 //! reads it, [`Session::set_travel`] replaces it. The adapter registers one [`BoxObserver`]
-//! ([`register_box_observer`]); [`Session::idle_click`] calls it when an idle selection box closes,
-//! after the selection is set, with the handles the box selected (after group expansion) and
-//! whether it was a crossing box — never for the Shift removal box (removing is not a new gather),
-//! and never for a box drawn at a command's `Select objects:` prompt.
+//! ([`register_box_observer`]). It is called with the [`SelBox`] each time a selection box closes,
+//! after the selection is set: an idle box ([`Session::idle_click`]), a box or typed W/C/BOX window
+//! at a command's `Select objects:` prompt, and STRETCH's own. Removal boxes (Shift, or `Remove
+//! objects:`) say so in `removing`. While the set is not empty, every idle click also calls it with
+//! an empty removal box, which picks nothing, so the adapter can drop ids whose objects are no
+//! longer selected. Fences and polygons do not call it. A selection that replaces the last one
+//! (PICKADD off) empties the set first.
 //!
 //! The set dies with the selection: at the quiet points — the end of an idle click, Esc with no
 //! command, and after the after-command observers of a finished command — it is cleared when the
@@ -17,15 +20,27 @@
 use std::sync::OnceLock;
 
 use cadcraft_doc::Handle;
+use cadcraft_geom::Bounds2;
 
 use crate::Session;
 
-/// `(session, handles the box selected, crossing)`, called after the selection is set.
-pub type BoxObserver = fn(&mut Session, &[Handle], bool);
+/// A selection box that closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelBox {
+    pub bounds: Bounds2,
+    /// It takes what it touches, not only what it encloses.
+    pub crossing: bool,
+    /// It takes objects out of the selection.
+    pub removing: bool,
+}
+
+/// `(session, handles the box found, the box)`, called after the selection is set. No box: the
+/// set becomes every id of those handles (`execute`'s `carryLinks`).
+pub type BoxObserver = fn(&mut Session, &[Handle], Option<SelBox>);
 
 static OBSERVER: OnceLock<BoxObserver> = OnceLock::new();
 
-/// Register the idle selection-box observer. Once per process; a second call is an error.
+/// Register the selection-box observer. Once per process; a second call is an error.
 pub fn register_box_observer(f: BoxObserver) -> Result<(), &'static str> {
     OBSERVER.set(f).map_err(|_| "box observer already registered")
 }
@@ -33,6 +48,23 @@ pub fn register_box_observer(f: BoxObserver) -> Result<(), &'static str> {
 /// The registered observer, if any.
 pub fn box_observer() -> Option<BoxObserver> {
     OBSERVER.get().copied()
+}
+
+impl Session {
+    /// Tell the registered observer, if any, that `bx` closed over `handles`.
+    pub(crate) fn tell_box(&mut self, handles: &[Handle], bx: SelBox) {
+        if let Some(f) = box_observer() {
+            f(self, handles, Some(bx));
+        }
+    }
+    /// The quiet point after an idle click: the set goes with an empty selection, and the observer
+    /// drops what no longer belongs to the rest.
+    pub(crate) fn settle_travel(&mut self) {
+        self.drop_travel_if_unselected();
+        if self.state().is_ok_and(|st| !st.travel.is_empty()) {
+            self.tell_box(&[], SelBox { bounds: Bounds2::EMPTY, crossing: false, removing: true });
+        }
+    }
 }
 
 /// Told the new travel set whenever `DocState::travel` changes value (and only then) — an adapter
@@ -61,12 +93,30 @@ mod tests {
     use super::*;
 
     /// The test observer only acts in block `TRAVELTEST`, so other engine tests' boxes are
-    /// untouched by it: crossing seeds the selected handles' values, window seeds nothing.
-    fn observer(s: &mut Session, handles: &[Handle], crossing: bool) {
+    /// untouched by it: a crossing box adds the values of the handles it found, a removal box
+    /// takes them out, no box sets them. Every call is kept in `BOXES`.
+    fn observer(s: &mut Session, handles: &[Handle], bx: Option<SelBox>) {
         if s.space() != Space::Block("TRAVELTEST".into()) {
             return;
         }
-        s.set_travel(if crossing { handles.iter().map(|h| h.0).collect() } else { Vec::new() });
+        BOXES.with(|b| b.borrow_mut().push((handles.to_vec(), bx)));
+        let mut set = s.travel();
+        match bx {
+            None => set = handles.iter().map(|h| h.0).collect(),
+            Some(b) if b.removing => set.retain(|id| !handles.contains(&Handle(*id))),
+            Some(b) if b.crossing => set.extend(handles.iter().map(|h| h.0)),
+            Some(_) => {}
+        }
+        s.set_travel(set);
+    }
+    thread_local! {
+        static BOXES: std::cell::RefCell<Vec<(Vec<Handle>, Option<SelBox>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn boxes() -> Vec<(Vec<Handle>, Option<SelBox>)> {
+        BOXES.with(|b| std::mem::take(&mut *b.borrow_mut()))
+    }
+    fn sel_box(a: (f64, f64), b: (f64, f64), crossing: bool, removing: bool) -> Option<SelBox> {
+        Some(SelBox { bounds: Bounds2::new(Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)), crossing, removing })
     }
 
     /// A session editing block `TRAVELTEST` (a line from 0,0 to 10,0), with the test observer.
@@ -121,27 +171,67 @@ mod tests {
     }
 
     #[test]
-    fn crossing_seeds_window_empties() {
+    fn every_idle_box_is_told_after_the_selection_is_set() {
         let (mut s, h) = session();
+        boxes();
         // Right to left: crossing, catching the line by touching it.
         boxed(&mut s, (5.0, 5.0), (-5.0, -5.0), false);
         assert_eq!(s.selection(), vec![h]);
         assert_eq!(s.travel(), vec![h.0]);
-        // Left to right over the whole line: a window — selects it, seeds nothing.
+        assert_eq!(boxes()[0], (vec![h], sel_box((5.0, 5.0), (-5.0, -5.0), true, false)));
+        // Left to right over the whole line: a window.
         boxed(&mut s, (-5.0, -5.0), (15.0, 5.0), false);
+        assert_eq!(s.selection(), vec![h]);
+        assert_eq!(boxes()[0], (vec![h], sel_box((-5.0, -5.0), (15.0, 5.0), false, false)));
+        // Shift: a removal box, told too; one over nothing keeps the selection.
+        boxed(&mut s, (500.0, 505.0), (495.0, 495.0), true);
+        assert_eq!(s.selection(), vec![h]);
+        assert_eq!(boxes()[0], (vec![], sel_box((500.0, 505.0), (495.0, 495.0), true, true)));
+    }
+
+    #[test]
+    fn an_idle_click_prunes_only_a_set_that_holds_something() {
+        let (mut s, h) = session();
+        boxes();
+        s.idle_click(Vec2::new(5.0, 0.0), false).unwrap();
+        assert_eq!(s.selection(), vec![h]);
+        assert_eq!(boxes(), vec![], "no set, no call");
+        s.set_travel(vec![h.0]);
+        s.idle_click(Vec2::new(5.0, 0.0), false).unwrap();
+        let prune = Some(SelBox { bounds: Bounds2::EMPTY, crossing: false, removing: true });
+        assert_eq!(boxes(), vec![(vec![], prune)]);
+        assert_eq!(s.travel(), vec![h.0]);
+        // PICKADD off: the click replaces the selection, and the set with it.
+        s.settings.pickadd = false;
+        s.idle_click(Vec2::new(5.0, 0.0), false).unwrap();
         assert_eq!(s.selection(), vec![h]);
         assert!(s.travel().is_empty());
     }
 
     #[test]
-    fn the_shift_removal_box_is_not_a_gather() {
-        let (mut s, h) = session();
-        boxed(&mut s, (5.0, 5.0), (-5.0, -5.0), false);
-        s.set_travel(vec![42]);
-        // Shift + crossing over nothing: a removal box, observer not called; selection kept.
-        boxed(&mut s, (500.0, 505.0), (495.0, 495.0), true);
-        assert_eq!(s.selection(), vec![h]);
-        assert_eq!(s.travel(), vec![42]);
+    fn a_prompt_box_is_told_like_an_idle_one() {
+        use crate::Input::{Keyword, Point};
+        for command in ["move", "stretch"] {
+            let (mut s, h) = session();
+            boxes();
+            s.start(command).unwrap();
+            let at = |s: &mut Session, x: f64, y: f64| s.input(Point(Vec2::new(x, y))).unwrap();
+            at(&mut s, 5.0, 5.0);
+            assert_eq!(boxes(), vec![], "{command}: one corner is no box");
+            at(&mut s, -5.0, -5.0);
+            assert_eq!(boxes(), vec![(vec![h], sel_box((5.0, 5.0), (-5.0, -5.0), true, false))], "{command}");
+            assert_eq!(s.travel(), vec![h.0], "{command}");
+            s.input(Keyword("W".into())).unwrap();
+            at(&mut s, 15.0, 5.0);
+            at(&mut s, -5.0, -5.0);
+            assert_eq!(boxes(), vec![(vec![h], sel_box((15.0, 5.0), (-5.0, -5.0), false, false))], "{command}: typed W");
+            s.input(Keyword("R".into())).unwrap();
+            at(&mut s, 5.0, 5.0);
+            at(&mut s, -5.0, -5.0);
+            assert_eq!(boxes(), vec![(vec![h], sel_box((5.0, 5.0), (-5.0, -5.0), true, true))], "{command}: Remove");
+            assert!(s.travel().is_empty(), "{command}");
+            s.cancel();
+        }
     }
 
     #[test]

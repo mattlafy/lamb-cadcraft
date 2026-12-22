@@ -17,7 +17,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use cadcraft_doc::Space;
+use cadcraft_doc::{Handle, Space};
 use cadcraft_engine::Session;
 use cadcraft_engine::idle_pick::IdlePicked;
 use cadcraft_geom::Vec2;
@@ -68,11 +68,14 @@ fn marker_hit(m: &Marker, r: f64, p: Vec2, aperture: f64) -> Option<f64> {
 /// With a selection, in any LAMB view: the link of the nearest filled marker under `p` (within its
 /// drawn outline — a marker sits on its entity, so a hit within the pick aperture alone would
 /// always be taken by the entity first), toggled in the travel set (echo `Link travels` /
-/// `Link stays`). Hollow markers never toggle.
+/// `Link stays`). Hollow markers never toggle, nor does a marker whose link has no end on a selected
+/// line: the travel set never holds one ([`crate::maintain::travel_box_observer`]).
 fn toggle_travel_link(s: &mut Session, p: Vec2, aperture: f64) -> bool {
-    if s.selection().is_empty() {
+    let selection = s.selection();
+    if selection.is_empty() {
         return false;
     }
+    let selected = |id: Id| selection.contains(&Handle(id.0));
     let space = s.space();
     let r = marker_radius_at(s.state().map(|st| st.view().height).unwrap_or(0.0));
     let link = {
@@ -83,9 +86,10 @@ fn toggle_travel_link(s: &mut Session, p: Vec2, aperture: f64) -> bool {
             .iter()
             .filter(|m| m.filled)
             .filter_map(|m| marker_hit(m, r, p, aperture).map(|k| (k, m)))
+            .filter_map(|(k, m)| find_link_for_marker(&dp, m, view).map(|l| (k, l)))
+            .filter(|(_, l)| selected(l.a.entity_id) || selected(l.b.entity_id))
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, m)| find_link_for_marker(&dp, m, view))
-            .map(|l| l.id)
+            .map(|(_, l)| l.id)
     };
     let Some(link) = link else { return false };
     let mut travel = s.travel();
