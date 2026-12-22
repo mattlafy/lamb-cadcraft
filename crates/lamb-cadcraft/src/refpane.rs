@@ -1,22 +1,23 @@
-//! The reference pane (LAMB T345): the TS app's second canvas showing the edited view's reference
-//! view — chosen for you (lamb-core [`find_reference_view_id`]), overridable per edited view
-//! (REFPANE `{viewId}`, the Views palette's reference rows, TS `referenceViewByView`).
+//! The reference pane (LAMB T345, T602): a second canvas showing a view whose cut line is drawn in
+//! the edited one — chosen for you (lamb-core [`find_reference_view_id`]), overridable per edited
+//! view (REFPANE `{viewId}`, the Views palette's Ref cells).
 //!
-//! Built on VPORTS tiles: turning it on splits the model area in two (`-vports 2`, horizontal —
-//! reference below — or vertical when both views are verticals), the edited view stays in the
-//! current tile and [`refresh`] puts the reference into the other one. EDITVIEW (any
-//! `commands::enter_space`) refreshes, so the reference follows the edited view; clicking into the
-//! other tile does not — that tile is then the one being edited.
+//! Built on VPORTS tiles: turning it on splits the model area in two (`-vports 2`, reference
+//! below), the edited view stays in the current tile and [`show`] puts the reference into the other
+//! one. EDITVIEW (any `commands::enter_space`) runs [`refresh`]: the reference stays while its cut
+//! line shows in the new edited view, the two swap when the reference is the one now edited, and
+//! otherwise the pane closes. Clicking into the other tile changes nothing — that tile is then the
+//! one being edited.
 //!
-//! Session UI state, never saved: whether it is on ([`SHOWN`]) and each edited view's chosen
-//! reference ([`CHOSEN`], by block name). A user running VPORTS Single turns it off ([`shown`]).
+//! Session UI state, never saved: whether it is on ([`SHOWN`]) and each view's last reference
+//! ([`CHOSEN`], by block name). A user running VPORTS Single turns it off ([`shown`]).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cadcraft_doc::{Drawing, Space};
-use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
+use cadcraft_engine::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::reference::{SplitOrientation, find_eligible_reference_views, find_reference_view_id, split_orientation_for};
 use lamb_core::model::{AnyView, Id};
@@ -29,7 +30,8 @@ use crate::schema::{read_document, view_block_name};
 
 /// REFPANE turned the pane on (and nothing has turned it off).
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Edited view's block name -> its chosen reference view's block name.
+/// A view's block name -> the block name of the view last shown beside it (chosen or default, and
+/// either way round, so [`pick`] names what the pane shows whichever tile is current).
 static CHOSEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 fn chosen() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
@@ -47,14 +49,18 @@ pub(crate) fn shown_in(d: &Drawing) -> bool {
     SHOWN.load(Ordering::Relaxed) && d.vports.iter().find(|c| c.is_active()).is_some_and(|c| c.tiles.len() == 2)
 }
 
-/// The views eligible as `edit`'s reference, and the one the pane shows: the remembered choice
-/// while it is still eligible, else the default. `None` when nothing is eligible.
+/// The views eligible as `edit`'s reference, and the one the pane shows, or would when turned on:
+/// the remembered one while it is still eligible, else the default. `None` when nothing is eligible.
 pub(crate) fn pick(d: &Drawing, edit: Id) -> Option<(Vec<Id>, Id)> {
     let dp = DrawingProject::new(d).ok()?;
     let eligible = find_eligible_reference_views(&dp, edit);
     let remembered = chosen().get(&view_block_name(edit)).and_then(|n| view_id(&Space::Block(n.clone())));
     let r = remembered.filter(|r| eligible.contains(r)).or_else(|| find_reference_view_id(&dp, edit))?;
     Some((eligible, r))
+}
+
+fn no_view() -> EngineError {
+    other("Edit a plan or section first (EDITVIEW).")
 }
 
 fn view_name(d: &Drawing, id: Id) -> String {
@@ -90,32 +96,70 @@ fn split(s: &mut Session, orientation: SplitOrientation) -> Result<()> {
     Ok(())
 }
 
-/// While [`shown`], put the edited view's reference (see [`pick`]) into the non-current tile; the
-/// current tile keeps its view. When the pair wants the other split ([`orientation`]) the model
-/// area is re-split first. No eligible reference: echo
-/// `No reference view for <name>.` and leave the tiles alone. Ends by making the two tiles follow
-/// each other's pan and zoom while [`shown`] (engine `Panes::follow`, whatever PANELOCK says), and
-/// stop when not — TS `ReferenceView`'s camera, which always shares the main view's scale and
-/// shared axis.
-pub(crate) fn refresh(s: &mut Session) -> Result<()> {
-    let r = place_reference(s);
-    let on = shown(s);
-    if on || s.panes_follow() {
-        s.set_panes_follow(on);
+/// The edited view has just changed from `previous`: while [`shown`], keep the pane on a view whose
+/// cut line shows in the new one, or close it.
+/// 1. The view in the non-current tile is eligible for the new edited view: it stays.
+/// 2. It is the new edited view: `previous` takes its place.
+/// 3. Otherwise the pane closes, echoing why. Model space is no view, so it closes the pane too.
+///
+/// A non-current tile holding no view (the user re-tiled) takes the default reference.
+pub(crate) fn refresh(s: &mut Session, previous: &Space) -> Result<()> {
+    if !shown(s) {
+        if s.panes_follow() {
+            s.set_panes_follow(false);
+        }
+        return Ok(());
     }
-    r
+    let edit = edited_view(s);
+    let beside = s.model_tiles().iter().position(|t| !t.active).and_then(|i| view_id(s.tile_spaces().get(i)?));
+    let d = s.doc()?;
+    let reference = if beside.is_some() && beside == edit { view_id(previous) } else { beside };
+    let kept = edit.and_then(|e| {
+        let dp = DrawingProject::new(d).ok()?;
+        match reference {
+            Some(r) => find_eligible_reference_views(&dp, e).contains(&r).then_some((e, r)),
+            None => find_reference_view_id(&dp, e).map(|r| (e, r)),
+        }
+    });
+    if let Some((e, r)) = kept {
+        return show(s, e, r);
+    }
+    let main = edit.map_or_else(|| "Model".to_owned(), |e| view_name(d, e));
+    let why = match reference {
+        Some(r) => format!("Reference pane closed: {} has no cut line in {main}.", view_name(d, r)),
+        None => format!("Reference pane closed: no reference view for {main}."),
+    };
+    close(s)?;
+    s.echo(why);
+    Ok(())
 }
 
-fn place_reference(s: &mut Session) -> Result<()> {
-    if !shown(s) {
-        return Ok(());
+/// Turn the pane off: back to one tile, showing the edited view.
+fn close(s: &mut Session) -> Result<()> {
+    SHOWN.store(false, Ordering::Relaxed);
+    s.set_panes_follow(false);
+    if s.model_tiles().len() > 1 {
+        s.execute("-vports", &json!({ "option": "single" }))?;
     }
-    let Some(edit) = edited_view(s) else { return Ok(()) };
-    let Some((_, r)) = pick(s.doc()?, edit) else {
-        let name = view_name(s.doc()?, edit);
-        s.echo(format!("No reference view for {name}."));
-        return Ok(());
-    };
+    Ok(())
+}
+
+/// Put `r` beside the edited view `edit` and remember the pair both ways. Ends by making the two
+/// tiles follow each other's pan and zoom (engine `Panes::follow`, whatever PANELOCK says): they
+/// always share one scale and their shared axis.
+fn show(s: &mut Session, edit: Id, r: Id) -> Result<()> {
+    let placed = place(s, edit, r);
+    s.set_panes_follow(shown(s));
+    let (e, n) = (view_block_name(edit), view_block_name(r));
+    let mut c = chosen();
+    c.insert(e.clone(), n.clone());
+    c.insert(n, e);
+    placed
+}
+
+/// `r` into the non-current tile; the current tile keeps `edit`. When the pair wants the other
+/// split ([`orientation`]) the model area is re-split first.
+fn place(s: &mut Session, edit: Id, r: Id) -> Result<()> {
     let wanted = orientation(s.doc()?, edit, r);
     if tiling(s) != Some(wanted) {
         let edit_space = Space::Block(view_block_name(edit));
@@ -141,7 +185,8 @@ fn place_reference(s: &mut Session) -> Result<()> {
 
 /// REFPANE `{on?, viewId?}`: `viewId` (eligible for the edited view) is remembered as its
 /// reference and implies on; no `on` toggles. On splits the model area in two when it is not
-/// already, then [`refresh`]es; off returns to one tile.
+/// already and [`show`]s the [`pick`]; with no view edited, or none eligible, it is refused. Off
+/// returns to one tile.
 pub(crate) fn refpane(s: &mut Session, p: &Value) -> Result<Value> {
     let view = p.get("viewId").filter(|v| !v.is_null());
     let on = match (view, p.get("on").and_then(Value::as_bool)) {
@@ -150,7 +195,7 @@ pub(crate) fn refpane(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => !shown(s),
     };
     if let Some(v) = view {
-        let edit = edited_view(s).ok_or_else(|| other("Edit a plan or section first (EDITVIEW)."))?;
+        let edit = edited_view(s).ok_or_else(no_view)?;
         let id = id_value(v).ok_or_else(|| other("No such view"))?;
         let d = s.doc()?;
         if !pick(d, edit).is_some_and(|(eligible, _)| eligible.contains(&id)) {
@@ -159,29 +204,25 @@ pub(crate) fn refpane(s: &mut Session, p: &Value) -> Result<Value> {
         chosen().insert(view_block_name(edit), view_block_name(id));
     }
     if !on {
-        SHOWN.store(false, Ordering::Relaxed);
-        s.set_panes_follow(false);
-        if s.model_tiles().len() > 1 {
-            s.execute("-vports", &json!({ "option": "single" }))?;
-        }
+        close(s)?;
         return Ok(json!({ "on": false, "message": "<Reference pane off>" }));
     }
-    let edit = edited_view(s);
-    let reference = edit.and_then(|e| pick(s.doc().ok()?, e).map(|(_, r)| (e, r)));
+    let edit = edited_view(s).ok_or_else(no_view)?;
+    let Some((_, r)) = pick(s.doc()?, edit) else {
+        let name = view_name(s.doc()?, edit);
+        if shown(s) {
+            close(s)?;
+        }
+        return Err(other(format!("No reference view for {name}.")));
+    };
     if s.model_tiles().len() != 2 {
-        let wanted = match reference {
-            Some((e, r)) => orientation(s.doc()?, e, r),
-            None => SplitOrientation::Horizontal,
-        };
+        let wanted = orientation(s.doc()?, edit, r);
         split(s, wanted)?;
     }
     SHOWN.store(true, Ordering::Relaxed);
-    refresh(s)?;
-    let message = match reference {
-        Some((_, r)) => format!("<Reference pane on: {}>", view_name(s.doc()?, r)),
-        None => "<Reference pane on>".to_owned(),
-    };
-    Ok(json!({ "on": true, "viewId": reference.map(|(_, r)| r.0), "message": message }))
+    show(s, edit, r)?;
+    let message = format!("<Reference pane on: {}>", view_name(s.doc()?, r));
+    Ok(json!({ "on": true, "viewId": r.0, "message": message }))
 }
 
 /// REFPANE: `Enter reference view name or [Off/?] <default name>:`.
@@ -230,7 +271,7 @@ impl Interactive for RefPane {
         if text.eq_ignore_ascii_case("off") {
             return Self::run(s, &json!({ "on": false }));
         }
-        let edit = edited_view(s).ok_or_else(|| other("Edit a plan or section first (EDITVIEW)."))?;
+        let edit = edited_view(s).ok_or_else(no_view)?;
         let eligible = pick(s.doc()?, edit).map(|(e, _)| e).unwrap_or_default();
         let doc = read_document(s.doc()?).map_err(other)?;
         let views: Vec<&AnyView> = eligible.iter().filter_map(|id| doc.views.iter().find(|v| v.id() == *id)).collect();
@@ -323,11 +364,13 @@ pub(crate) mod tests {
         s.execute("refpane", &json!({ "viewId": b.0 }))?;
         assert_eq!(s.tile_spaces(), [block(plan), block(b)]);
 
+        s.execute("editview", &json!({ "viewId": b.0 }))?;
+        assert_eq!(s.tile_spaces(), [block(b), block(plan)], "editing the reference swaps the two");
         s.execute("editview", &json!({ "viewId": a.0 }))?;
-        assert_eq!(s.tile_spaces(), [block(a), block(plan)], "a section's reference is its host");
-
+        assert_eq!(s.tile_spaces(), [block(a), block(plan)], "the plan stays beside another section it cuts");
         s.execute("editview", &json!({ "viewId": plan.0 }))?;
-        assert_eq!(s.tile_spaces(), [block(plan), block(b)], "the plan's choice is remembered");
+        assert_eq!(s.tile_spaces(), [block(plan), block(a)], "and back");
+        s.execute("refpane", &json!({ "viewId": b.0 }))?;
 
         let e = s.execute("refpane", &json!({ "viewId": plan.0 })).err().ok_or("accepted an ineligible view")?;
         assert!(e.to_string().contains("Not a reference view for Ground Floor"), "{e}");
@@ -339,20 +382,85 @@ pub(crate) mod tests {
 
         s.execute("refpane", &json!({}))?;
         assert!(shown(&s), "no `on` toggles");
-        assert_eq!(s.tile_spaces(), [block(plan), block(b)]);
+        assert_eq!(s.tile_spaces(), [block(plan), block(b)], "the plan's choice is remembered");
+        Ok(())
+    }
+
+    /// An `Upper` plan 3 m above `plan`.
+    fn upper(s: &mut Session, plan: Id) -> std::result::Result<Id, E> {
+        let r = s.execute("newoffsetplan", &json!({ "mode": "offset", "fromViewId": plan.0, "floorToFloorMm": 3000, "name": "Upper" }))?;
+        Ok(Id(r["viewId"].as_u64().ok_or("no upper plan")?))
+    }
+
+    fn last_log(s: &Session) -> &str {
+        s.log.last().map_or("", String::as_str)
+    }
+
+    #[test]
+    fn the_reference_stays_across_floors_then_swaps_with_the_edited_plan() -> R {
+        let _g = lock();
+        let (mut s, plan, a, b) = project()?;
+        let up = upper(&mut s, plan)?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("refpane", &json!({ "viewId": b.0 }))?;
+        s.execute("editview", &json!({ "viewId": up.0 }))?;
+        assert_eq!(s.tile_spaces(), [block(up), block(b)], "the section stays, not the upper plan's default A-A");
+        assert_eq!(pick(s.doc()?, up).map(|(_, r)| r), Some(b), "the palette's Ref cell names the view shown");
+        assert!(s.panes_follow() && tiling(&s) == Some(SplitOrientation::Horizontal));
+
+        s.execute("editview", &json!({ "viewId": b.0 }))?;
+        assert_eq!(s.tile_spaces(), [block(b), block(up)], "the plan being edited becomes the reference, not the host");
+        s.execute("editview", &json!({ "viewId": a.0 }))?;
+        assert_eq!(s.tile_spaces(), [block(a), block(up)]);
+
+        // Clicked into the reference tile, then editing the other tile's view there: the same swap.
+        s.activate_tile(1)?;
+        s.execute("editview", &json!({ "viewId": a.0 }))?;
+        assert_eq!(s.tile_spaces(), [block(up), block(a)]);
+        assert_eq!(active(&s), Some(1));
         Ok(())
     }
 
     #[test]
-    fn two_sections_go_side_by_side_and_single_turns_it_off() -> R {
+    fn a_view_the_reference_does_not_cut_closes_the_pane() -> R {
+        let _g = lock();
+        let (mut s, plan, a, b) = project()?;
+        let loose = Id(s.execute("newplan", &json!({ "name": "Loose" }))?["viewId"].as_u64().ok_or("no plan")?);
+        let on = |s: &mut Session| -> R {
+            s.execute("editview", &json!({ "viewId": plan.0 }))?;
+            s.execute("refpane", &json!({ "viewId": a.0 }))?;
+            assert!(shown(s) && s.panes_follow());
+            Ok(())
+        };
+        for (view, name) in [(json!({ "viewId": loose.0 }), "Loose"), (json!({ "viewId": b.0 }), "B-B"), (json!({}), "Model")] {
+            on(&mut s)?;
+            s.execute("editview", &view)?;
+            assert!(s.model_tiles().len() < 2, "{name}: one tile");
+            assert!(!shown(&s) && !s.panes_follow(), "{name}");
+            assert_eq!(last_log(&s), format!("Reference pane closed: A-A has no cut line in {name}."));
+            let want = view.get("viewId").and_then(Value::as_u64).map_or(Space::Model, |v| block(Id(v)));
+            assert_eq!(s.space(), want);
+        }
+
+        // Nothing to pair: REFPANE is refused and splits nothing.
+        let e = s.execute("refpane", &json!({ "on": true })).err().ok_or("opened on Model")?;
+        assert!(e.to_string().contains("Edit a plan or section first"), "{e}");
+        s.execute("editview", &json!({ "viewId": loose.0 }))?;
+        let e = s.execute("refpane", &json!({ "on": true })).err().ok_or("opened on a floating plan")?;
+        assert!(e.to_string().contains("No reference view for Loose."), "{e}");
+        assert!(s.model_tiles().len() < 2 && !shown(&s));
+        Ok(())
+    }
+
+    #[test]
+    fn a_section_offers_no_section_and_single_turns_the_pane_off() -> R {
         let _g = lock();
         let (mut s, plan, a, b) = project()?;
         s.execute("editview", &json!({ "viewId": a.0 }))?;
-        s.execute("refpane", &json!({ "viewId": b.0 }))?;
-        let tiles = s.model_tiles();
-        assert_eq!(tiles.len(), 2);
-        assert!(tiles[0].max.x <= tiles[1].min.x + 1e-9 || tiles[1].max.x <= tiles[0].min.x + 1e-9, "side by side: {tiles:?}");
-        assert_eq!(s.tile_spaces(), [block(a), block(b)]);
+        let e = s.execute("refpane", &json!({ "viewId": b.0 })).err().ok_or("accepted a section beside a section")?;
+        assert!(e.to_string().contains("Not a reference view for A-A"), "{e}");
+        s.execute("refpane", &json!({ "on": true }))?;
+        assert_eq!(s.tile_spaces(), [block(a), block(plan)]);
 
         s.execute("-vports", &json!({ "option": "single" }))?;
         assert!(!shown(&s));
@@ -361,28 +469,14 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    fn stacked(s: &Session) -> bool {
-        tiling(s) == Some(SplitOrientation::Horizontal)
-    }
-
     #[test]
-    fn the_split_follows_the_edited_pair() -> R {
+    fn a_retiled_pane_takes_the_default_and_stacks_again() -> R {
         let _g = lock();
-        let (mut s, plan, a, b) = project()?;
+        let (mut s, plan, a, _) = project()?;
         s.execute("refpane", &json!({ "on": true }))?;
-        assert!(stacked(&s), "plan over section: {:?}", s.model_tiles());
-
-        s.execute("editview", &json!({ "viewId": a.0 }))?;
-        assert!(stacked(&s), "section over its host plan");
-        s.execute("refpane", &json!({ "viewId": b.0 }))?;
-        assert_eq!(tiling(&s), Some(SplitOrientation::Vertical), "section beside section: {:?}", s.model_tiles());
-        let cur = active(&s).ok_or("no current tile")?;
-        assert_eq!(s.tile_spaces()[cur], block(a), "the edited section stays current");
-        assert_eq!(s.tile_spaces()[usize::from(cur == 0)], block(b));
-        assert!(shown(&s));
-
+        s.execute("-vports", &json!({ "option": "2", "arrangement": "vertical", "applyTo": "display" }))?;
         s.execute("editview", &json!({ "viewId": plan.0 }))?;
-        assert!(stacked(&s), "back to stacked for the plan: {:?}", s.model_tiles());
+        assert_eq!(tiling(&s), Some(SplitOrientation::Horizontal), "{:?}", s.model_tiles());
         let cur = active(&s).ok_or("no current tile")?;
         assert_eq!(s.tile_spaces()[cur], block(plan));
         assert_eq!(s.tile_spaces()[usize::from(cur == 0)], block(a));
