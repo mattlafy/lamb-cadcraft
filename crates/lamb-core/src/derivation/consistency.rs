@@ -6,8 +6,8 @@
 //! touches (a prism's cap lying on it) may count as inside or outside, whichever agrees.
 //!
 //! Left out, because they say nothing about a slice: elevations (they draw what is beyond their
-//! plane), detail and unplaced views, open polylines, unaccepted AI lines, and outlines that became
-//! surfaces instead of a solid. A solid the view draws no outline of, and none linked to, is
+//! plane), detail and unplaced views, open polylines, unaccepted AI lines, outlines that became
+//! surfaces instead of a solid, and outlines left flat because nothing gives them a height. A solid the view draws no outline of, and none linked to, is
 //! unfinished work and never a mismatch.
 
 use std::collections::HashSet;
@@ -93,11 +93,16 @@ impl Slice<'_> {
 struct Regions<'a> {
     /// Each drawn outline with its holes, nested as synthesis nests them.
     drawn: Vec<Vec<Loop>>,
+    /// Drawn outlines with no height: whatever the 3D has there is accepted.
+    flat: Vec<Vec<Loop>>,
     slices: Vec<Slice<'a>>,
 }
 
 impl Regions<'_> {
     fn disagree_at(&self, p: Point2) -> bool {
+        if self.flat.iter().any(|shape| in_loops(shape, p)) {
+            return false;
+        }
         let differs = if self.drawn.iter().any(|shape| in_loops(shape, p)) {
             !self.slices.iter().any(|s| s.may_contain(p))
         } else {
@@ -132,6 +137,8 @@ pub fn view_mismatches(doc: &impl ProjectRead, synthesis: &SynthesisResult) -> R
     let proposed: HashSet<Id> =
         doc.views().flat_map(|v| doc.entities(v.id).filter(|e| e.ai_origin.is_some_and(|o| !o.accepted)).map(|e| e.id).collect::<Vec<_>>()).collect();
     let surfaced: HashSet<Id> = synthesis.surfaces.iter().map(|s| s.entity_id).collect();
+    // A closed `cut` outline is a path only when it has no height.
+    let flat_ids: HashSet<Id> = synthesis.paths.iter().map(|p| p.entity_id).collect();
 
     let mut out = Vec::new();
     for view in doc.views().filter(|v| !v.elevation) {
@@ -181,13 +188,15 @@ pub fn view_mismatches(doc: &impl ProjectRead, synthesis: &SynthesisResult) -> R
                     proposed: solid.entity_ids.iter().any(|id| proposed.contains(id)),
                 });
             }
-            let drawn = solids_with_holes(loops)
-                .into_iter()
-                .map(|(outer, holes)| std::iter::once(outer).chain(holes).filter_map(|i| loops.get(i)).map(|l| l.loop2.clone()).collect())
-                .collect();
-            let regions = Regions { drawn, slices };
+            let (mut drawn, mut flat) = (Vec::new(), Vec::new());
+            for (outer, holes) in solids_with_holes(loops) {
+                let shape = std::iter::once(outer).chain(holes).filter_map(|i| loops.get(i)).map(|l| l.loop2.clone()).collect();
+                let is_flat = loops.get(outer).is_some_and(|l| flat_ids.contains(&l.entity.id));
+                if is_flat { flat.push(shape) } else { drawn.push(shape) }
+            }
+            let regions = Regions { drawn, flat, slices };
 
-            for lp in loops.iter().filter(|l| !surfaced.contains(&l.entity.id)) {
+            for lp in loops.iter().filter(|l| !surfaced.contains(&l.entity.id) && !flat_ids.contains(&l.entity.id)) {
                 if let Some(location) = regions.first_bad_edge(&lp.loop2) {
                     out.push(Mismatch { view_id: view.id, location, entity_ids: vec![lp.entity.id], missing: true });
                 }
@@ -357,12 +366,22 @@ pub(super) mod tests {
     #[test]
     fn a_plan_with_nothing_drawn_or_linked_in_section_is_no_mismatch() {
         let outline = || rect(1, PLAN, (0.0, 0.0), (5000.0, 8000.0));
-        assert_eq!(check(&project(vec![plan(PLAN, 1000.0, vec![outline()])])), vec![], "its default height starts on the cut plane");
+        assert_eq!(check(&project(vec![plan(PLAN, 1000.0, vec![outline()])])), vec![], "it has no height");
         let empty = section(VerticalIntent::Section, vec![]);
         assert_eq!(check(&project(vec![plan(PLAN, 1000.0, vec![outline()]), empty])), vec![]);
         // Another wall in the same section, touching where the undrawn one is.
         let other = section(VerticalIntent::Section, vec![rect(11, SECTION, (5000.0, 1000.0), (6000.0, 3700.0))]);
         assert_eq!(check(&project(vec![plan(PLAN, 1000.0, vec![outline()]), other])), vec![]);
+    }
+
+    #[test]
+    fn a_neighbour_of_a_flat_outline_is_not_blamed_for_it() {
+        // Undrawn in section, so flat, and sharing the linked wall's right edge.
+        let mut p = linked_box(5000.0);
+        let Some(AnyView::Plan(v)) = p.views.get_mut(0) else { panic!("no plan") };
+        v.entities.push(rect(2, PLAN, (5000.0, 0.0), (9000.0, 8000.0)));
+        assert_eq!(synthesize(&p).expect("synth").paths.len(), 4);
+        assert_eq!(check(&p), vec![]);
     }
 
     #[test]

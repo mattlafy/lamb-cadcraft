@@ -8,18 +8,28 @@ use cadcraft_doc::{Drawing, Handle};
 use lamb_cadcraft::{DrawingProject, Scene, SceneMeshKind, pick, project_to_drawing, scene};
 use lamb_core::derivation::solids::solid_triangles;
 use lamb_core::derivation::synthesis::synthesize;
+use lamb_core::geometry::IDENTITY_TRANSFORM;
 use lamb_core::geometry::Point3;
-use lamb_core::model::Project;
+use lamb_core::model::{AnyView, Id, Level, Placement, PlanView, Project, defaulted_field};
 use lamb_core::persistence::files_to_project;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
 const FIXTURES: [&str; 2] = ["u-wall-two-sections", "t76-rotated-section"];
 
+/// `p` with an empty plan at 2700, which gives its unlinked walls their height.
+fn with_plan_above(mut p: Project) -> Project {
+    let (level_id, floor) = (Id(1 << 41), 2700.0);
+    p.levels.push(Level { id: level_id, name: "above".into(), order: 9.0, floor_elevation: defaulted_field(floor, "test") });
+    let placement = Placement::Plan { level_id, cut_elevation: floor, transform: IDENTITY_TRANSFORM };
+    p.views.push(AnyView::Plan(PlanView { id: Id((1 << 41) + 1), name: "above".into(), entities: vec![], placement: Some(placement) }));
+    p
+}
+
 fn load(name: &str) -> Result<Project, Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lamb-core/tests/lamb").join(format!("{name}.lamb.json"));
     let files: BTreeMap<String, String> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-    Ok(files_to_project(&files).map_err(|e| format!("{e:?}"))?)
+    Ok(with_plan_above(files_to_project(&files).map_err(|e| format!("{e:?}"))?))
 }
 
 fn drawing(name: &str) -> Result<Drawing, Box<dyn std::error::Error>> {
@@ -133,7 +143,7 @@ fn downward_ray_onto_a_solid_picks_its_plan_line() -> R {
     });
     v.get_mut("entities").and_then(|e| e.as_array_mut()).ok_or("no entities")?.push(room);
     *view = serde_json::to_string(&v)?;
-    let project = files_to_project(&files).map_err(|e| format!("{e:?}"))?;
+    let project = with_plan_above(files_to_project(&files).map_err(|e| format!("{e:?}"))?);
     let (d, map, _) = project_to_drawing(&project)?;
     let s = scene(&d)?;
 

@@ -563,7 +563,10 @@ mod floor_cut_tests {
         project_cut(plan, sec, pl(&[(0.0, 0.0), (5000.0, 0.0)], false))
     }
 
-    /// [`project`] with the section's cut line given.
+    /// The top of the plan's storey: the floor of the empty plan above it.
+    const ABOVE: f64 = FLOOR + 2700.0;
+
+    /// [`project`] with the section's cut line given. An empty plan above gives the walls a height.
     fn project_cut(plan: Vec<DrawingEntity>, sec: Vec<DrawingEntity>, cut_line: Polyline2) -> Project {
         let mut p = empty_project(None);
         p.levels.push(Level {
@@ -585,6 +588,18 @@ mod floor_cut_tests {
             intent: VerticalIntent::Section,
             entities: sec,
             placement: Some(Placement::Vertical { cut_line, host_view_id: PLAN, transform: IDENTITY_TRANSFORM, flipped: None }),
+        }));
+        p.levels.push(Level {
+            id: Id(6),
+            name: "L2".into(),
+            order: 2.0,
+            floor_elevation: Field { value: ABOVE, provenance: Provenance::Defaulted { source_default_id: "test".into() } },
+        });
+        p.views.push(AnyView::Plan(PlanView {
+            id: Id(11),
+            name: "above".into(),
+            entities: vec![],
+            placement: Some(Placement::Plan { level_id: Id(6), cut_elevation: ABOVE, transform: IDENTITY_TRANSFORM }),
         }));
         p
     }
@@ -658,15 +673,19 @@ mod floor_cut_tests {
     }
 
     #[test]
-    fn an_unlinked_wall_spans_floor_to_floor_plus_default_height() -> Result<(), String> {
+    fn an_unlinked_wall_spans_its_floor_to_the_floor_of_the_plan_above() -> Result<(), String> {
         let wall = ent(1, PLAN, "layer-wall-ext", pl(&[(0.0, 1000.0), (4000.0, 1000.0), (4000.0, 3000.0), (0.0, 3000.0), (0.0, 1000.0)], true));
-        let p = project(vec![wall], vec![]);
+        let mut p = project(vec![wall], vec![]);
         let solids = synthesize(&p)?.solids;
         assert_eq!(solids.len(), 1);
         let zs: Vec<f64> = solids[0].faces.iter().flatten().map(|q| q.z).collect();
         let lo = zs.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        assert_eq!((lo, hi), (FLOOR, FLOOR + 2700.0));
+        assert_eq!((lo, hi), (FLOOR, ABOVE));
+        // Without the plan above it has no height, so a section across it finds no material.
+        p.views.retain(|v| v.id() != Id(11));
+        assert!(synthesize(&p)?.solids.is_empty());
+        assert!(compute_solid_cuts_for_view(&p, SEC, None)?.is_empty());
         Ok(())
     }
 
@@ -709,7 +728,7 @@ mod floor_cut_tests {
         assert_eq!(us, [(0.0, 200.0), (3800.0, 4000.0)], "{cuts:?}");
         for c in &cuts {
             assert_eq!(c.loop_.len(), 4, "{c:?}");
-            assert_eq!(range(&c.loop_, |p| p.y), (FLOOR, FLOOR + 2700.0));
+            assert_eq!(range(&c.loop_, |p| p.y), (FLOOR, ABOVE));
             assert!(polygon_area_signed(&c.loop_) > 0.0);
         }
         assert_eq!(cuts.iter().map(|c| c.piece).collect::<Vec<_>>(), [0, 1]);

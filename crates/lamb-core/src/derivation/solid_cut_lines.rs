@@ -252,10 +252,11 @@ mod filled_slot_tests {
     //! is never (re-)proposed by this sweep.
     use super::*;
     use crate::derivation::write::ProjectWrite;
-    use crate::model::Project;
+    use crate::geometry::transform2d::IDENTITY_TRANSFORM;
+    use crate::model::{AnyView, Level, Placement, PlanView, Project, defaulted_field};
 
     /// The golden "materialises a view's derived solid cut" project: one box solid, one placed
-    /// section across it.
+    /// section across it. The box is unlinked, so an empty plan above gives it its height.
     fn fixture() -> Project {
         fn decode(v: &serde_json::Value) -> serde_json::Value {
             use serde_json::Value;
@@ -282,7 +283,12 @@ mod filled_slot_tests {
             })
             .expect("case")
             .clone();
-        crate::model::with_string_ids(|| serde_json::from_value(decode(&case["args"][0])).expect("project"))
+        let mut p: Project = crate::model::with_string_ids(|| serde_json::from_value(decode(&case["args"][0])).expect("project"));
+        let (level_id, floor) = (Id(1 << 41), 2700.0);
+        p.levels.push(Level { id: level_id, name: "above".into(), order: 9.0, floor_elevation: defaulted_field(floor, "test") });
+        let placement = Placement::Plan { level_id, cut_elevation: floor, transform: IDENTITY_TRANSFORM };
+        p.views.push(AnyView::Plan(PlanView { id: Id((1 << 41) + 1), name: "above".into(), entities: vec![], placement: Some(placement) }));
+        p
     }
 
     fn sweep(p: &mut Project) -> ReconcileResult {

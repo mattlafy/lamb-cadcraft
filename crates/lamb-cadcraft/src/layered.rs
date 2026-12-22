@@ -1019,6 +1019,7 @@ pub(crate) mod tests {
 
     /// Places `plan` on a new level L1 at the origin, unless a section drawn in it already placed it
     /// (LAMB T507).
+    /// Places `plan` on a level at 0 under an empty plan at 2700, which gives its walls their height.
     fn place(s: &mut Session, plan: Id) -> R {
         if crate::schema::read_document(s.doc()?)?.views.iter().any(|v| v.id() == plan && v.placement().is_some()) {
             return Ok(());
@@ -1026,6 +1027,8 @@ pub(crate) mod tests {
         let level = Id(s.execute("level", &json!({ "mode": "create", "name": "L1", "floorElevationMm": 0 }))?["levelId"].as_u64().ok_or("no id")?);
         let t = json!({ "originX": 0.0, "originY": 0.0, "rotation": 0.0 });
         s.execute("placeview", &json!({ "viewId": plan.0, "kind": "plan", "levelId": level.0, "cutElevation": 1200, "transform": t }))?;
+        s.execute("newoffsetplan", &json!({ "mode": "height", "fromViewId": plan.0, "floorElevationMm": 2700 }))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
         Ok(())
     }
 

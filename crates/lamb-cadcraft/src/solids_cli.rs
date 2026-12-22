@@ -196,12 +196,16 @@ mod tests {
         (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
     }
 
-    /// A closed rectangle on WALL-EXT, a cut-default layer, in a fresh project's plan.
+    /// A closed rectangle on WALL-EXT, a cut-default layer, in a fresh project's plan, and an empty
+    /// plan above that gives it its height.
     const BOX: &str = concat!(
         r#"{"command": "layer.new", "params": {"name": "WALL-EXT", "current": true}}"#,
         "
 ",
         r#"{"command": "pline", "params": {"vertices": [[0, 0], [5000, 0], [5000, 4000], [0, 4000]], "closed": true}}"#,
+        "
+",
+        r#"{"command": "newoffsetplan", "params": {"mode": "height", "floorElevationMm": 2700}}"#,
         "
 "
     );
@@ -249,7 +253,7 @@ mod tests {
     type R<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     /// T447's repro: a 2000x8000 WALL-EXT outline in a plan placed at 1200, then a section across
-    /// y=4000 and one along x=1000. The level and plan ids come from a first pass over a fresh
+    /// y=4000 and one along x=1000, under an empty plan at 2700. The level and plan ids come from a first pass over a fresh
     /// project, which mints the same ids every time.
     fn repro() -> R<String> {
         let mut s = baseline(None)?;
@@ -260,6 +264,7 @@ mod tests {
             json!({ "command": "newplan", "params": { "name": "P" } }),
             json!({ "command": "placeview", "params": { "viewId": plan, "kind": "plan", "levelId": level, "cutElevation": 1200,
                 "transform": { "originX": 0, "originY": 0, "rotation": 0 } } }),
+            json!({ "command": "newoffsetplan", "params": { "mode": "height", "fromViewId": plan, "floorElevationMm": 2700 } }),
             json!({ "command": "editview", "params": { "viewId": plan } }),
             json!({ "command": "layer.new", "params": { "name": "WALL-EXT", "current": true } }),
             json!({ "command": "pline", "params": { "vertices": [[0, 0], [2000, 0], [2000, 8000], [0, 8000]], "closed": true } }),

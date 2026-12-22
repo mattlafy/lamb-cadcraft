@@ -633,6 +633,8 @@ struct ExportStats {
 /// so the tilted fixture's uncrossed segments are no longer defaulted.
 /// LAMB T671: a section outline linked to a plan solid is a view of it, never a second solid, so the
 /// two T89 fixtures give one solid.
+/// LAMB T758: an unlinked wall is as high as the next placed plan above, never 2700 mm; these projects
+/// have one plan, so it stays flat and makes no solid, surface or cut line.
 const RULED_DIVERGENCES: &[(&str, &str)] = &[
     ("derivation-engine/synthesis#synthesize", "T57 — a closed plan loop closes into a capped prism > falls back to ribbons when any span is tilted"),
     (
@@ -642,6 +644,67 @@ const RULED_DIVERGENCES: &[(&str, &str)] = &[
     (
         "derivation-engine/synthesis#synthesize",
         "T89 — linked plan and section shapes resolve to their intersection > leaves both alone when linked shapes do not overlap in space",
+    ),
+    ("derivation-engine/markers#computeSolidCutsForView", "computeSolidCutsForView > derives a section's outline from a solid the section crosses"),
+    (
+        "derivation-engine/markers#computeSolidCutsForView",
+        "computeSolidCutsForView > derives another plan's footprint from a solid that plan cuts through",
+    ),
+    (
+        "derivation-engine/solidCutLines#reconcileSolidCutLines",
+        "reconcileSolidCutLines > materialises a view's derived solid cut into a real, unaccepted entity",
+    ),
+    (
+        "derivation-engine/solidCutLines#reconcileSolidCutLines",
+        "reconcileSolidCutLines > converges: sweeping an already-swept project a second time creates, updates and removes nothing",
+    ),
+    (
+        "derivation-engine/solidCutLines#reconcileSolidCutLines",
+        "reconcileSolidCutLines > updates the same entity, not a second one, when the source solid moves",
+    ),
+    (
+        "derivation-engine/solidCutLines#reconcileSolidCutLines",
+        "reconcileSolidCutLines > leaves a grip-dragged derived entity alone on the next sweep, flipping it accepted",
+    ),
+    (
+        "derivation-engine/solidCutLines#reconcileSolidCutLines",
+        "reconcileSolidCutLines > never re-derives a solid built from its own previously materialised cut entity",
+    ),
+    (
+        "derivation-engine/solidCutLines#reconcileSolidCutLines",
+        "reconcileSolidCutLines > an unaccepted materialised cut is a slice of its source solid, never a solid of its own (T180)",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "reconcileSolidCutLines > an unaccepted materialised cut is a slice of its source solid, never a solid of its own (T180)",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T57 — a closed plan loop closes into a capped prism > closes an unlinked rectangle into six faces at the defaulted extent",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T57 — a closed plan loop closes into a capped prism > does not close an OPEN polyline — those stay ribbons",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T57 — a closed plan loop closes into a capped prism > falls back to ribbons when the loop's segments disagree about the extent",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T89 — linked plan and section shapes resolve to their intersection > leaves two prisms when the same shapes are not linked",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T128 — shell vs. plane, honest about conflicts > drops the solid and ghosts every segment as conflicted when two links disagree at the same crossing point",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T128 — shell vs. plane, honest about conflicts > gives every surface and solid the layerId of the entity it came from",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T128 — shell vs. plane, honest about conflicts > draws an unlinked line's plane perpendicular to the view (no horizontal skew, plumb up from the line)",
     ),
 ];
 

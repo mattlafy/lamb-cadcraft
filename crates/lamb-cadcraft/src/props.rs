@@ -9,8 +9,9 @@
 
 use cadcraft_doc::Space;
 use cadcraft_doc::{Drawing, EntityKind, Handle};
-use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewKind};
+use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewKind, ViewRef};
 use lamb_core::derivation::resolve::{ProvenanceKind, ResolvedSpan, resolve_cut_segment, resolve_seen_z};
+use lamb_core::derivation::synthesis::storey_extent;
 use lamb_core::geometry::polyline::resolved_segments;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, Id, LineRole, Placement, VerticalIntent};
@@ -53,14 +54,26 @@ pub struct LambGroup {
     pub rows: Vec<LambRow>,
 }
 
-/// TS `PROVENANCE_TOOLTIP`.
+/// TS `PROVENANCE_TOOLTIP`; a defaulted wall height has [`defaulted_height_tip`] instead.
 fn provenance_tip(p: ProvenanceKind) -> Option<String> {
     match p {
         ProvenanceKind::Authored => Some("Drawn and unambiguous.".into()),
-        ProvenanceKind::Defaulted => Some("Nothing drawn; project defaults used.".into()),
+        ProvenanceKind::Defaulted => Some("Nothing drawn; the floor of its plan's level used.".into()),
         ProvenanceKind::Ambiguous => Some("Known at points, unknown between them — never interpolated.".into()),
         ProvenanceKind::Conflicted => Some("Two views contradict at the same point — never averaged.".into()),
         ProvenanceKind::Proposed | ProvenanceKind::NotThreeD => None,
+    }
+}
+
+/// Where the 3D takes the height of wall `e` from when none is drawn on the segment.
+fn defaulted_height_tip(dp: &DrawingProject<'_>, view: &ViewRef<'_>, e: &EntityRef<'_>, segments: usize) -> String {
+    let drawn_elsewhere = (0..segments).any(|i| resolve_cut_segment(dp, e, i).is_ok_and(|spans| spans.iter().any(|s| s.extent.is_some())));
+    if drawn_elsewhere {
+        "Not drawn on this segment; another segment of this line has a height.".into()
+    } else if storey_extent(dp, view).is_some() {
+        "Height from the plan above; not drawn in section.".into()
+    } else {
+        "No height: no plan above and nothing drawn in section.".into()
     }
 }
 
@@ -205,7 +218,11 @@ pub fn property_group(d: &Drawing, sel: &[Handle], segment: usize) -> Option<Lam
                     if let Some(t) = s.tilt_deg {
                         value += &format!(", tilt {t:.1}°");
                     }
-                    rows.push(LambRow { label: "Height source".into(), value, tip: provenance_tip(s.provenance), choices, edit: None });
+                    let tip = match s.provenance {
+                        ProvenanceKind::Defaulted => Some(defaulted_height_tip(&dp, &view, e, n)),
+                        p => provenance_tip(p),
+                    };
+                    rows.push(LambRow { label: "Height source".into(), value, tip, choices, edit: None });
                 }
             }
             LineRole::Seen => {

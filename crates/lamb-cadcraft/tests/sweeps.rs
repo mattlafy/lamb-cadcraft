@@ -421,6 +421,8 @@ fn solid_cut_session() -> Result<Session, Box<dyn std::error::Error>> {
         "placeview",
         &json!({ "viewId": plan, "kind": "plan", "levelId": level, "cutElevation": 1200, "transform": { "originX": 0, "originY": 0, "rotation": 0 } }),
     )?;
+    // The plan above gives the walls their height.
+    s.execute("newoffsetplan", &json!({ "mode": "height", "fromViewId": plan, "floorElevationMm": 2700 }))?;
     s.execute("editview", &json!({ "viewId": plan }))?;
     s.execute("layer.new", &json!({ "name": "WALL-EXT", "current": true }))?;
     s.execute("pline", &json!({ "vertices": [[0, 0], [2000, 0], [2000, 8000], [0, 8000]], "closed": true }))?;
@@ -556,6 +558,8 @@ fn rectangle_session(as_lines: bool) -> Result<(Session, Id, Id, Vec<Id>), Box<d
         "placeview",
         &json!({ "viewId": plan, "kind": "plan", "levelId": level, "cutElevation": 1200, "transform": { "originX": 0, "originY": 0, "rotation": 0 } }),
     )?;
+    // The plan above gives the walls their height.
+    s.execute("newoffsetplan", &json!({ "mode": "height", "fromViewId": plan, "floorElevationMm": 2700 }))?;
     s.execute("editview", &json!({ "viewId": plan }))?;
     s.execute("layer.new", &json!({ "name": "WALL-EXT", "current": true }))?;
     let plan = Id(plan.as_u64().ok_or("plan id")?);

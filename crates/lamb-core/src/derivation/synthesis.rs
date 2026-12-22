@@ -68,6 +68,22 @@ fn plan_cut_elevation(view: &ViewRef<'_>) -> Option<f64> {
     }
 }
 
+/// The floor of a placed plan's level.
+fn plan_floor(doc: &impl ProjectRead, view: &ViewRef<'_>) -> Option<f64> {
+    match (view.kind, view.placement) {
+        (ViewKind::Plan, Some(Placement::Plan { level_id, .. })) => Some(doc.plane_elevation(*level_id, 0.0)),
+        _ => None,
+    }
+}
+
+/// The height the levels give a wall of placed plan `view` (LAMB T758): its own floor to the floor of
+/// the next placed plan above. `None` when no placed plan is higher; nothing stands in for it.
+pub fn storey_extent(doc: &impl ProjectRead, view: &ViewRef<'_>) -> Option<VerticalExtent> {
+    let bottom = plan_floor(doc, view)?;
+    let top = doc.views().filter_map(|v| plan_floor(doc, &v)).filter(|z| *z - bottom > TOLERANCE.height_agreement_mm).min_by(f64::total_cmp)?;
+    Some(VerticalExtent { bottom, top })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn path_points_3d(
     plan_view: &ViewRef<'_>,
@@ -112,14 +128,22 @@ fn ribbon_triangles(bottom: &[Point3], top: &[Point3]) -> Vec<Point3> {
     tris
 }
 
+/// A whole plan segment in global space at height `z`.
+fn flat_points(view: &ViewRef<'_>, seg: &ResolvedSegment, z: f64) -> Result<Vec<Point3>, String> {
+    (0..=SAMPLES_PER_SEGMENT)
+        .map(|i| plan_local_to_global_xy(view, point_at_param(seg, i as f64 / SAMPLES_PER_SEGMENT as f64)).map(|g| Point3 { x: g.x, y: g.y, z }))
+        .collect()
+}
+
 /// Surfaces from `cut` lines and paths from `seen` lines in every placed plan view, plus solids
-/// from closed `cut` loops in placed plan and vertical views.
+/// from closed `cut` loops in placed plan and vertical views. A `cut` segment with no height, drawn
+/// or from the levels, is a flat path at its plan's floor.
 pub fn synthesize(doc: &impl ProjectRead) -> Result<SynthesisResult, String> {
     let mut surfaces = Vec::new();
     let mut paths = Vec::new();
 
     // Solids first: an entity that closes into one emits no ribbons.
-    let (plan_solids, conflicted_entity_ids) = plan_solid_records(doc)?;
+    let PlanSolids { records: plan_solids, conflicted, flat } = plan_solid_records(doc)?;
     let vertical_solids = vertical_solid_records(doc)?;
     let solids = pair_solids(doc, &plan_solids, &vertical_solids);
     // Solids that survived pairing, not merely entities whose plan loop closed.
@@ -128,7 +152,8 @@ pub fn synthesize(doc: &impl ProjectRead) -> Result<SynthesisResult, String> {
         plan_solids.iter().filter(|r| surviving_ids.contains(&r.entity_id)).flat_map(|r| r.solid.entity_ids.iter().copied()).collect();
 
     for view in doc.views() {
-        let Some(contour_z) = plan_cut_elevation(&view) else { continue };
+        let (Some(contour_z), Some(floor)) = (plan_cut_elevation(&view), plan_floor(doc, &view)) else { continue };
+        let storey = storey_extent(doc, &view);
 
         for entity in doc.entities(view.id) {
             let Some(poly) = entity.polyline.as_deref() else { continue };
@@ -136,14 +161,23 @@ pub fn synthesize(doc: &impl ProjectRead) -> Result<SynthesisResult, String> {
 
             if role == LineRole::Cut && !closed_entity_ids.contains(&entity.id) {
                 // A loop that failed to close because its own spans disagree ghosts every segment.
-                let forced_conflict = conflicted_entity_ids.contains(&entity.id);
+                let forced_conflict = conflicted.contains(&entity.id);
                 for seg in resolved_segments(poly) {
                     let spans = resolve_cut_segment_inherited(doc, &entity, seg.index)?;
+                    let drawn = spans.iter().any(|s| s.extent.is_some() || s.conflict_candidates.as_ref().is_some_and(|c| !c.is_empty()));
+                    if flat.contains(&entity.id) || (storey.is_none() && !drawn) {
+                        if spans.iter().any(|s| s.provenance != ProvenanceKind::NotThreeD) {
+                            let provenance = if forced_conflict { ProvenanceKind::Conflicted } else { ProvenanceKind::Defaulted };
+                            let points = flat_points(&view, &seg, floor)?;
+                            paths.push(SynthesizedPath { entity_id: entity.id, segment_index: seg.index, provenance, points });
+                        }
+                        continue;
+                    }
                     for (span_index, span) in spans.iter().enumerate() {
                         if span.provenance == ProvenanceKind::NotThreeD {
                             continue;
                         }
-                        let extent = plane_extent_for(doc, contour_z, span, &spans, span_index);
+                        let Some(extent) = plane_extent_for(storey, span, &spans, span_index) else { continue };
                         let tilt = span.tilt_deg.unwrap_or(0.0);
                         let (bottom, top) = path_points_3d(&view, &seg, span.from_t, span.to_t, contour_z, extent.bottom, extent.top, tilt)?;
                         surfaces.push(SynthesizedSurface {
@@ -163,12 +197,7 @@ pub fn synthesize(doc: &impl ProjectRead) -> Result<SynthesisResult, String> {
             if role == LineRole::Seen {
                 for seg in resolved_segments(poly) {
                     let seen = resolve_seen_z(doc, &entity, seg.index)?;
-                    let points = (0..=SAMPLES_PER_SEGMENT)
-                        .map(|i| {
-                            let g = plan_local_to_global_xy(&view, point_at_param(&seg, i as f64 / SAMPLES_PER_SEGMENT as f64))?;
-                            Ok(Point3 { x: g.x, y: g.y, z: seen.z })
-                        })
-                        .collect::<Result<Vec<_>, String>>()?;
+                    let points = flat_points(&view, &seg, seen.z)?;
                     paths.push(SynthesizedPath { entity_id: entity.id, segment_index: seg.index, provenance: seen.provenance, points });
                 }
             }
@@ -412,16 +441,18 @@ fn holed_loops(outer: &[Point2], holes: &[&[Point2]]) -> (Vec<Vec<Point2>>, Vec<
 }
 
 /// The outcome of trying to make one loop's spans agree on a single vertical extent. `conflict`
-/// is true only when the loop's own spans genuinely disagree (not tilt, not a missing extent).
+/// is true only when the loop's own spans genuinely disagree (not tilt, not a missing extent);
+/// `flat` only when nothing gives it a height: none drawn, and no plan above.
 struct LoopExtentResult {
     extent: Option<VerticalExtent>,
     conflict: bool,
+    flat: bool,
 }
 
 /// The whole loop's single vertical extent, or why it cannot close. The default extent is drawn
 /// from the whole loop's spans, so a shape linked on one side takes that extent all the way round.
-fn loop_extent(doc: &impl ProjectRead, contour_z: f64, spans: &[ResolvedSpan]) -> LoopExtentResult {
-    let none = |conflict| LoopExtentResult { extent: None, conflict };
+fn loop_extent(storey: Option<VerticalExtent>, spans: &[ResolvedSpan]) -> LoopExtentResult {
+    let none = |conflict| LoopExtentResult { extent: None, conflict, flat: false };
     if spans.is_empty() || spans.iter().any(|s| s.provenance == ProvenanceKind::NotThreeD) {
         return none(false);
     }
@@ -434,7 +465,9 @@ fn loop_extent(doc: &impl ProjectRead, contour_z: f64, spans: &[ResolvedSpan]) -
 
     let mut extent: Option<VerticalExtent> = None;
     for (i, span) in spans.iter().enumerate() {
-        let here = span.extent.unwrap_or_else(|| default_extent_for(doc, contour_z, spans, i));
+        let Some(here) = span.extent.or_else(|| default_extent_for(storey, spans, i)) else {
+            return LoopExtentResult { extent: None, conflict: false, flat: true };
+        };
         match extent {
             None => extent = Some(here),
             Some(e) => {
@@ -444,7 +477,7 @@ fn loop_extent(doc: &impl ProjectRead, contour_z: f64, spans: &[ResolvedSpan]) -
             }
         }
     }
-    LoopExtentResult { extent, conflict: false }
+    LoopExtentResult { extent, conflict: false, flat: false }
 }
 
 /// A closed `cut` loop of a placed plan, or one loop drawn the same in several.
@@ -473,17 +506,20 @@ impl PlanLoop {
         self.height.extent.map(|e| (e.bottom, e.top))
     }
 
-    /// The height the drawing gives it; `None` when it only has the default one, or none it agrees on.
+    /// The height the drawing gives it; `None` when it only has its storey's, or none it agrees on.
     fn own_height(&self) -> Option<Reach> {
         self.extent().filter(|_| self.kinds.iter().any(|k| *k != ProvenanceKind::Defaulted))
     }
 
     /// The height at which `outer` could contain this loop. Drawn in the same plan, a loop without a
-    /// height of its own takes its container's, and one that cannot close contains at any height.
+    /// height of its own takes its container's, and one that cannot close contains at any height. A
+    /// loop of another plan with no height at all is in what that plan cuts through.
     fn reach_in(&self, outer: &PlanLoop) -> Option<Reach> {
         const ALWAYS: Reach = (f64::NEG_INFINITY, f64::INFINITY);
         if self.shares_view(outer) {
             shared_reach(self.own_height().unwrap_or(ALWAYS), outer.extent().unwrap_or(ALWAYS))
+        } else if self.height.flat {
+            outer.extent().filter(|(lo, hi)| (*lo..=*hi).contains(&self.contour_z))
         } else {
             shared_reach(self.extent()?, outer.extent()?)
         }
@@ -500,6 +536,7 @@ fn plan_loops(doc: &impl ProjectRead) -> Result<Vec<PlanLoop>, String> {
     let mut out: Vec<PlanLoop> = Vec::new();
     for view in doc.views() {
         let Some(contour_z) = plan_cut_elevation(&view) else { continue };
+        let storey = storey_extent(doc, &view);
         for l in closed_loops(doc, view.id) {
             let mut spans = Vec::new();
             for seg in &l.segs {
@@ -512,7 +549,7 @@ fn plan_loops(doc: &impl ProjectRead) -> Result<Vec<PlanLoop>, String> {
                 lp: l.loop2.iter().map(|&p| plan_local_to_global_xy(&view, p)).collect::<Result<_, _>>()?,
                 contour_z,
                 kinds: spans.iter().map(|s| s.provenance).collect(),
-                height: loop_extent(doc, contour_z, &spans),
+                height: loop_extent(storey, &spans),
             };
             let agree = |a: Option<Reach>, b: Option<Reach>| {
                 a.zip(b)
@@ -564,9 +601,17 @@ fn plan_voids<'a>(holes: &[&'a PlanLoop], (bottom, top): Reach) -> Vec<PlanVoid<
     out
 }
 
+struct PlanSolids {
+    records: Vec<SolidRecord>,
+    /// Outlines whose own spans disagree.
+    conflicted: HashSet<Id>,
+    /// Outlines with no height, and their holes whatever height those have.
+    flat: HashSet<Id>,
+}
+
 /// Closed `cut` loops in placed plan views, capped top and bottom, minus the loops nested inside
-/// them by even/odd parity, across plans. The second value is the outlines whose own spans disagree.
-fn plan_solid_records(doc: &impl ProjectRead) -> Result<(Vec<SolidRecord>, HashSet<Id>), String> {
+/// them by even/odd parity, across plans.
+fn plan_solid_records(doc: &impl ProjectRead) -> Result<PlanSolids, String> {
     let loops = plan_loops(doc)?;
     let shapes: Vec<Shape<'_>> = loops.iter().map(PlanLoop::shape).collect();
     let nest = nesting(&shapes, |b, a| loops.get(b).zip(loops.get(a)).and_then(|(b, a)| b.reach_in(a)));
@@ -583,10 +628,14 @@ fn plan_solid_records(doc: &impl ProjectRead) -> Result<(Vec<SolidRecord>, HashS
 
     let mut out = Vec::new();
     let mut conflicted = HashSet::new();
+    let mut flat = HashSet::new();
     for (oi, (outline, holes)) in solids.iter().enumerate() {
         let Some(&(entity_id, _)) = outline.drawn_by.first() else { continue };
         if outline.height.conflict {
             conflicted.extend(outline.ids());
+        }
+        if outline.height.flat {
+            flat.extend(outline.ids().chain(holes.iter().flat_map(|h| h.ids())));
         }
         let Some((bottom, top)) = outline.extent() else { continue };
 
@@ -637,7 +686,7 @@ fn plan_solid_records(doc: &impl ProjectRead) -> Result<(Vec<SolidRecord>, HashS
             layer_id: outline.layer_id.clone(),
         });
     }
-    Ok((out, conflicted))
+    Ok(PlanSolids { records: out, conflicted, flat })
 }
 
 /// Closed `cut` loops in placed vertical views, extruded along the gaze direction, minus the loops
@@ -763,30 +812,26 @@ fn pair_solids(doc: &impl ProjectRead, plan_solids: &[SolidRecord], vertical_sol
     out
 }
 
-/// A flanking span's extent when any other span has one, else the project default height above
-/// the contour.
-fn default_extent_for(doc: &impl ProjectRead, contour_z: f64, all_spans: &[ResolvedSpan], span_index: usize) -> VerticalExtent {
-    if let Some(e) = all_spans.iter().enumerate().find(|(i, s)| *i != span_index && s.extent.is_some()).and_then(|(_, s)| s.extent) {
-        return e;
-    }
-    VerticalExtent { bottom: contour_z, top: contour_z + doc.defaults().default_surface_height_mm }
+/// A flanking span's extent when any other span has one, else the storey's.
+fn default_extent_for(storey: Option<VerticalExtent>, all_spans: &[ResolvedSpan], span_index: usize) -> Option<VerticalExtent> {
+    all_spans.iter().enumerate().filter(|(i, _)| *i != span_index).find_map(|(_, s)| s.extent).or(storey)
 }
 
 /// The extent a plane draws at: its own, else the union of a conflicted span's candidates, else
 /// [`default_extent_for`].
-fn plane_extent_for(doc: &impl ProjectRead, contour_z: f64, span: &ResolvedSpan, all_spans: &[ResolvedSpan], span_index: usize) -> VerticalExtent {
+fn plane_extent_for(storey: Option<VerticalExtent>, span: &ResolvedSpan, all_spans: &[ResolvedSpan], span_index: usize) -> Option<VerticalExtent> {
     if let Some(e) = span.extent {
-        return e;
+        return Some(e);
     }
     if span.provenance == ProvenanceKind::Conflicted
         && let Some(candidates) = span.conflict_candidates.as_ref().filter(|c| !c.is_empty())
     {
-        return VerticalExtent {
+        return Some(VerticalExtent {
             bottom: candidates.iter().fold(f64::INFINITY, |m, c| m.min(c.extent.bottom)),
             top: candidates.iter().fold(f64::NEG_INFINITY, |m, c| m.max(c.extent.top)),
-        };
+        });
     }
-    default_extent_for(doc, contour_z, all_spans, span_index)
+    default_extent_for(storey, all_spans, span_index)
 }
 
 #[cfg(test)]
@@ -801,9 +846,13 @@ mod nested_loop_tests {
     use crate::geometry::point::{cross3, dot3, sub3};
     use crate::geometry::transform2d::IDENTITY_TRANSFORM;
     use crate::geometry::{PolySegment, Polyline2};
-    use crate::model::{AnyView, DrawingEntity, EntityGeometry, PlanView, Project, VerticalIntent, VerticalView, empty_project};
+    use crate::model::{
+        Actor, AnyView, DrawingEntity, EntityGeometry, Level, LinkAnchor, LinkOrigin, LinkRecord, PlanView, Project, VerticalIntent, VerticalView,
+        defaulted_field, empty_project,
+    };
 
     const PLAN: Id = Id(100);
+    const UPPER: Id = Id(101);
     const SECTION: Id = Id(200);
 
     fn closed_rect(w: f64, h: f64, cx: f64, cy: f64) -> Polyline2 {
@@ -825,8 +874,9 @@ mod nested_loop_tests {
         }
     }
 
+    /// One plan at floor 0, and an empty one at 2700 that gives its walls their height.
     fn plan_project(entities: Vec<DrawingEntity>) -> Project {
-        let mut p = empty_project(None);
+        let mut p = plan_at(empty_project(None), Id(150), 2700.0, vec![]);
         let placement = Placement::Plan { level_id: Id(1), cut_elevation: 1000.0, transform: IDENTITY_TRANSFORM };
         p.views.push(AnyView::Plan(PlanView { id: PLAN, name: "plan".into(), entities, placement: Some(placement) }));
         p
@@ -1011,23 +1061,130 @@ mod nested_loop_tests {
         assert_watertight(&solids[0]);
     }
 
-    /// A second plan at 3000, inside the default 1000..3700 height of the first.
-    fn second_plan(mut p: Project, entities: Vec<DrawingEntity>) -> Project {
-        let placement = Placement::Plan { level_id: Id(1), cut_elevation: 3000.0, transform: IDENTITY_TRANSFORM };
-        p.views.push(AnyView::Plan(PlanView { id: Id(101), name: "upper".into(), entities, placement: Some(placement) }));
+    /// `p` plus placed plan `id` on a new level at `floor`, cut there.
+    fn plan_at(mut p: Project, id: Id, floor: f64, entities: Vec<DrawingEntity>) -> Project {
+        let level_id = Id(id.0 + 1000);
+        p.levels.push(Level { id: level_id, name: format!("{floor}"), order: floor, floor_elevation: defaulted_field(floor, "test") });
+        let placement = Placement::Plan { level_id, cut_elevation: floor, transform: IDENTITY_TRANSFORM };
+        p.views.push(AnyView::Plan(PlanView { id, name: format!("plan {floor}"), entities, placement: Some(placement) }));
         p
+    }
+
+    fn box_at(id: u64, view: Id) -> DrawingEntity {
+        ent(id, view, "layer-0", closed_rect(5000.0, 4000.0, 0.0, 0.0))
+    }
+
+    /// The same closed wall in a plan at 0 (1) and one at 2600 (2), nothing linked.
+    fn two_storeys() -> Project {
+        plan_at(plan_at(empty_project(None), PLAN, 0.0, vec![box_at(1, PLAN)]), UPPER, 2600.0, vec![box_at(2, UPPER)])
+    }
+
+    /// Each solid's outline and z range, and the flat segments' (entity, segment, z).
+    type Heights = (Vec<(Id, (f64, f64))>, Vec<(Id, usize, f64)>);
+    fn heights(p: &Project) -> Heights {
+        let r = synthesize(p).expect("synth");
+        assert!(r.surfaces.is_empty());
+        assert!(r.solids.iter().map(|s| s.provenance).chain(r.paths.iter().map(|p| p.provenance)).all(|k| k != ProvenanceKind::Conflicted));
+        assert_eq!(crate::derivation::consistency::view_mismatches(p, &r).expect("check"), vec![]);
+        let flat = r.paths.iter().map(|q| {
+            assert_eq!(q.provenance, ProvenanceKind::Defaulted);
+            assert!(q.points.iter().all(|v| v.z == q.points[0].z));
+            (q.entity_id, q.segment_index, q.points[0].z)
+        });
+        (r.solids.iter().map(|s| (s.entity_ids[0], z_range(s))).collect(), flat.collect())
+    }
+
+    fn flat(id: u64, z: f64) -> Vec<(Id, usize, f64)> {
+        (0..4).map(|i| (Id(id), i, z)).collect()
+    }
+
+    /// A section along plan y = 0 with one upright at x = 2500, linked to segment 1 of wall 1.
+    fn with_drawn_height(mut p: Project, bottom: f64, top: f64) -> Project {
+        let line = |a: (f64, f64), b: (f64, f64)| Polyline2 {
+            start: Point2 { x: a.0, y: a.1 },
+            segments: vec![PolySegment { to: Point2 { x: b.0, y: b.1 }, bulge: 0.0, corner_at_to: None }],
+            closed: false,
+        };
+        let cut_line = line((0.0, 0.0), (5000.0, 0.0));
+        p.views.push(AnyView::Vertical(VerticalView {
+            id: SECTION,
+            name: "section".into(),
+            intent: VerticalIntent::Section,
+            entities: vec![ent(11, SECTION, "layer-0", line((2500.0, bottom), (2500.0, top)))],
+            placement: Some(Placement::Vertical { cut_line, host_view_id: PLAN, transform: IDENTITY_TRANSFORM, flipped: None }),
+        }));
+        p.links.push(LinkRecord {
+            id: Id(500),
+            a: LinkAnchor { entity_id: Id(1), segment_index: 1, segment_param: 0.5 },
+            b: LinkAnchor { entity_id: Id(11), segment_index: 0, segment_param: 0.0 },
+            origin: LinkOrigin::Explicit,
+            created_at: String::new(),
+            created_by: Actor::User { user_id: "u".into() },
+            stale: None,
+        });
+        p
+    }
+
+    #[test]
+    fn an_unlinked_wall_reaches_the_next_plan_above_or_stays_flat() {
+        assert_eq!(heights(&two_storeys()), (vec![(Id(1), (0.0, 2600.0))], flat(2, 2600.0)));
+        let three = plan_at(two_storeys(), Id(102), 5400.0, vec![]);
+        assert_eq!(heights(&three), (vec![(Id(1), (0.0, 2600.0)), (Id(2), (2600.0, 5400.0))], vec![]));
+        // A second plan on the wall's own level, or a level without a plan, is no storey above.
+        let mut one = plan_at(plan_at(empty_project(None), PLAN, 0.0, vec![box_at(1, PLAN)]), Id(103), 0.0, vec![]);
+        one.levels.push(Level { id: Id(7), name: "unused".into(), order: 9.0, floor_elevation: defaulted_field(3000.0, "test") });
+        assert_eq!(heights(&one), (vec![], flat(1, 0.0)));
+    }
+
+    #[test]
+    fn a_height_drawn_in_section_beats_the_plan_above() {
+        let (solids, _) = heights(&with_drawn_height(two_storeys(), 0.0, 2400.0));
+        assert_eq!(solids, [(Id(1), (0.0, 2400.0))]);
+    }
+
+    #[test]
+    fn an_open_unlinked_wall_line_is_a_ribbon_or_flat() {
+        let mut wall = box_at(1, PLAN);
+        let EntityGeometry::Polyline { geometry } = &mut wall.geometry else { panic!("not a polyline") };
+        geometry.closed = false;
+        geometry.segments.pop();
+        let p = plan_at(empty_project(None), PLAN, 0.0, vec![wall]);
+        assert_eq!(heights(&p), (vec![], flat(1, 0.0)[..3].to_vec()));
+        let r = synthesize(&plan_at(p, UPPER, 2600.0, vec![])).expect("synth");
+        assert_eq!((r.surfaces.len(), r.paths.len()), (3, 0));
+        let zs = || r.surfaces.iter().flat_map(|s| &s.triangles).map(|v| v.z);
+        assert_eq!((zs().fold(f64::INFINITY, f64::min), zs().fold(f64::NEG_INFINITY, f64::max)), (0.0, 2600.0));
+    }
+
+    #[test]
+    fn a_hole_with_a_drawn_height_stays_flat_with_its_outline() {
+        let outline = ent(9, PLAN, "layer-0", closed_rect(9000.0, 8000.0, 0.0, 0.0));
+        let p = with_drawn_height(plan_at(empty_project(None), PLAN, 0.0, vec![outline, box_at(1, PLAN)]), 0.0, 2400.0);
+        assert_eq!(heights(&p), (vec![], [flat(9, 0.0), flat(1, 0.0)].concat()));
+    }
+
+    #[test]
+    fn a_hole_with_no_height_in_the_top_plan_takes_its_outlines_height() {
+        let room = ent(2, UPPER, "layer-0", closed_rect(3000.0, 2000.0, 0.0, 0.0));
+        let one = plan_at(empty_project(None), PLAN, 0.0, vec![box_at(1, PLAN)]);
+        let p = plan_at(with_drawn_height(one, 0.0, 6000.0), UPPER, 3000.0, vec![room]);
+        let r = synthesize(&p).expect("synth");
+        assert_eq!((r.solids.len(), r.paths.len()), (1, 0));
+        assert_volume(&r.solids[0], (5000.0 * 4000.0 - 3000.0 * 2000.0) * 6000.0);
     }
 
     #[test]
     fn outlines_of_two_plans_that_cross_are_conflicted() {
         let wall = |id, view, w, h, x| ent(id, view, "layer-0", closed_rect(w, h, x, 0.0));
+        // The lower wall's drawn height reaches 1000 into the upper storey.
         let kinds = |upper| {
-            let p = second_plan(plan_project(vec![wall(1, PLAN, 5000.0, 200.0, 0.0)]), vec![upper]);
+            let lower = plan_at(empty_project(None), PLAN, 0.0, vec![wall(1, PLAN, 5000.0, 200.0, 0.0)]);
+            let p = plan_at(plan_at(with_drawn_height(lower, 0.0, 3600.0), UPPER, 2600.0, vec![upper]), Id(102), 5400.0, vec![]);
             synthesize(&p).expect("synth").solids.iter().map(|s| s.provenance).collect::<Vec<_>>()
         };
-        assert_eq!(kinds(wall(2, Id(101), 200.0, 5000.0, 1000.0)), [ProvenanceKind::Conflicted; 2], "crossing");
-        assert_eq!(kinds(wall(2, Id(101), 5000.0, 200.0, 0.0)), [ProvenanceKind::Conflicted; 2], "same outline, other height");
-        assert_eq!(kinds(wall(2, Id(101), 200.0, 5000.0, 2600.0)), [ProvenanceKind::Defaulted; 2], "side by side");
+        assert_eq!(kinds(wall(2, UPPER, 200.0, 5000.0, 1000.0)), [ProvenanceKind::Conflicted; 2], "crossing");
+        assert_eq!(kinds(wall(2, UPPER, 5000.0, 200.0, 0.0)), [ProvenanceKind::Conflicted; 2], "same outline, other height");
+        assert!(!kinds(wall(2, UPPER, 200.0, 5000.0, 2600.0)).contains(&ProvenanceKind::Conflicted), "side by side");
     }
 
     #[test]

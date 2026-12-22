@@ -451,6 +451,31 @@ mod tests {
         Ok(())
     }
 
+    /// The Height source tip of each segment of `line` (LAMB T758).
+    fn height_tips(s: &Session, line: Id) -> std::result::Result<Vec<String>, E> {
+        (0..3)
+            .map(|segment| {
+                let g = crate::props::property_group(s.doc()?, &[Handle(line.0)], segment).ok_or("no group")?;
+                Ok(g.rows.into_iter().find(|r| r.label == "Height source").and_then(|r| r.tip).ok_or("no tip")?)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_height_source_tip_says_where_an_undrawn_height_comes_from() -> R {
+        let elsewhere = "Not drawn on this segment; another segment of this line has a height.";
+        let above = json!({ "mode": "height", "floorElevationMm": 2600 });
+        let (mut s, _, line) = three_segments(Some(2700.0))?;
+        assert_eq!(height_tips(&s, line)?, ["Drawn and unambiguous.", elsewhere, elsewhere]);
+        s.execute("newoffsetplan", &above)?;
+        assert_eq!(height_tips(&s, line)?, ["Drawn and unambiguous.", elsewhere, elsewhere], "a drawn height beats the plan above");
+        let (mut s, _, line) = three_segments(None)?;
+        assert_eq!(height_tips(&s, line)?, ["No height: no plan above and nothing drawn in section."; 3]);
+        s.execute("newoffsetplan", &above)?;
+        assert_eq!(height_tips(&s, line)?, ["Height from the plan above; not drawn in section."; 3]);
+        Ok(())
+    }
+
     #[test]
     fn a_polyline_with_no_section_reports_nothing() -> R {
         let (mut s, _plan, _line) = three_segments(None)?;

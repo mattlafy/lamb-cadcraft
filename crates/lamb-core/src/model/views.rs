@@ -164,7 +164,7 @@ pub enum Units {
 pub struct ProjectDefaults {
     pub default_cut_height_mm: f64,
     pub default_floor_to_floor_mm: f64,
-    /// Fallback vertical extent for a line that resolves with no links.
+    /// Read by nothing (LAMB T758: heights come from sections and levels); kept so files still open.
     pub default_surface_height_mm: f64,
     /// Placeholder extrusion depth for a closed shape drawn in a vertical view (display only).
     pub default_surface_depth_mm: f64,

@@ -1640,6 +1640,9 @@ mod tests {
         let level = s.execute("level", &json!({ "mode": "create", "name": "L1", "floorElevationMm": 0 }))?["levelId"].as_u64().ok_or("no id")?;
         let t = json!({ "originX": 0.0, "originY": 0.0, "rotation": 0.0 });
         s.execute("placeview", &json!({ "viewId": plan.0, "kind": "plan", "levelId": level, "cutElevation": 1200, "transform": t }))?;
+        // The plan above gives the walls their height.
+        s.execute("newoffsetplan", &json!({ "mode": "height", "fromViewId": plan.0, "floorElevationMm": 2700 }))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
         s.execute("assemblyplan", &json!({ "viewId": plan.0 }))?;
 
         let before = crate::scene::scene(s.doc()?)?;

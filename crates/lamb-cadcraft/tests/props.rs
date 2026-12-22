@@ -265,6 +265,16 @@ fn a_height_source_row_offers_go_to_each_contributing_section() -> R {
     let g = property_group(s.doc()?, &[wall], unlinked).ok_or("no group")?;
     let rows: Vec<_> = g.rows.iter().filter(|r| r.label == "Height source").collect();
     assert!(!rows.is_empty() && rows.iter().all(|r| r.value.starts_with("defaulted") && r.choices.is_empty()), "{rows:?}");
+    let tip = |s: &Session| -> Result<String, Box<dyn std::error::Error>> {
+        let g = property_group(s.doc()?, &[wall], unlinked).ok_or("no group")?;
+        Ok(g.rows.iter().find(|r| r.label == "Height source").and_then(|r| r.tip.clone()).ok_or("no tip")?)
+    };
+    // The wall's one drawn link was this segment's, and the AI lines implied by it went with it, so
+    // no other segment has a height either.
+    assert!((0..n).all(|seg| linked_sections(s.doc().expect("doc"), wall, seg).is_ok_and(|v| v.is_empty())));
+    assert_eq!(tip(&s)?, "No height: no plan above and nothing drawn in section.");
+    s.execute("newoffsetplan", &serde_json::json!({ "mode": "height", "floorElevationMm": 90000 }))?;
+    assert_eq!(tip(&s)?, "Height from the plan above; not drawn in section.");
     s.execute("setrole", &serde_json::json!({ "handles": [wall.hex()], "role": "seen" }))?;
     let g = property_group(s.doc()?, &[wall], unlinked).ok_or("no group")?;
     let z = g.rows.iter().find(|r| r.label == "Z source").ok_or("no Z source")?;
