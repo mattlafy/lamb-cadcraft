@@ -77,7 +77,7 @@ fn click(h: &mut App, at: Pos2) {
 
 /// Where `label`'s button in `within` is.
 fn button(h: &App, within: Rect, label: &str) -> Rect {
-    h.query_all_by_role_and_label(Role::Button, label).map(|n| n.rect()).filter(|r| within.x_range().contains(r.center().x)).next_back().unwrap()
+    h.query_all_by_role_and_label(Role::Button, label).map(|n| n.rect()).rfind(|r| within.x_range().contains(r.center().x)).unwrap()
 }
 
 /// Scroll the window at `at` to its end.
@@ -144,11 +144,7 @@ fn a_name_typed_before_a_selection_is_kept_until_one_is_made() {
         let id = open(&mut h, "rename");
         let r = area(&h, id);
         let name = |h: &App| {
-            h.query_all_by_role(Role::TextInput)
-                .filter(|n| r.contains(n.rect().center()))
-                .next_back()
-                .map(|n| (n.rect(), n.value().unwrap_or_default()))
-                .unwrap()
+            h.query_all_by_role(Role::TextInput).rfind(|n| r.contains(n.rect().center())).map(|n| (n.rect(), n.value().unwrap_or_default())).unwrap()
         };
         let at = name(&h).0.center();
         click(&mut h, at);
@@ -165,8 +161,7 @@ fn a_name_typed_before_a_selection_is_kept_until_one_is_made() {
 fn the_focused_text_box_stays_in_view_as_the_keyboard_opens() {
     let mut h = harness(PORTRAIT, true);
     let id = open(&mut h, "rename");
-    let field =
-        |h: &App, r: Rect| h.query_all_by_role(Role::TextInput).map(|n| n.rect()).filter(|b| r.x_range().contains(b.center().x)).next_back().unwrap();
+    let field = |h: &App, r: Rect| h.query_all_by_role(Role::TextInput).map(|n| n.rect()).rfind(|b| r.x_range().contains(b.center().x)).unwrap();
     let before = area(&h, id);
     let at = field(&h, before).center();
     click(&mut h, at);
