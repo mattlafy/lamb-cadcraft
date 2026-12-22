@@ -16,6 +16,10 @@
 //! command, and after the after-command observers of a finished command — it is cleared when the
 //! selection is empty. Not in `set_selection`: MOVE empties the selection mid-run, before the
 //! observers that read the set have run.
+//!
+//! A grip edit has a set of its own: it starts with every id of the objects it moves, or with none
+//! ([`Session::grip_carries_links`], flipped by [`Session::toggle_grip_links`]), and the set of
+//! before comes back when it ends. With no observer registered none of this happens.
 
 use std::sync::OnceLock;
 
@@ -64,6 +68,57 @@ impl Session {
         if self.state().is_ok_and(|st| !st.travel.is_empty()) {
             self.tell_box(&[], SelBox { bounds: Bounds2::EMPTY, crossing: false, removing: true });
         }
+    }
+}
+
+/// What a grip edit changed in the travel set, from its start to its end.
+pub(crate) struct GripLinks {
+    /// The drawing it runs in, and the set that drawing had.
+    uid: u64,
+    held: Vec<u64>,
+    /// The objects the edit moves in its current mode.
+    handles: Vec<Handle>,
+}
+
+impl Session {
+    /// The running grip edit moves `handles`: seed the travel set for them, putting the set of
+    /// before the edit aside the first time.
+    pub(crate) fn seed_grip_links(&mut self, handles: Vec<Handle>) {
+        let Some(observer) = box_observer() else { return };
+        let Ok(now) = self.state().map(|st| (st.uid, st.travel.clone())) else { return };
+        let (uid, held) = self.grip_links.take().map_or(now, |g| (g.uid, g.held));
+        if self.grip_carries_links {
+            observer(self, &handles, None);
+        } else {
+            self.set_travel(Vec::new());
+        }
+        self.grip_links = Some(GripLinks { uid, held, handles });
+    }
+
+    /// Whether a grip edit is moving objects, its after-command observers included, with an
+    /// adapter registered to carry their links.
+    pub fn grip_edit_has_links(&self) -> bool {
+        self.grip_links.is_some()
+    }
+
+    /// Flip whether this grip edit, and those after it, bring the links along. Only while one runs.
+    pub fn toggle_grip_links(&mut self) {
+        if self.running.as_ref().is_none_or(|r| r.id != "grip") {
+            return;
+        }
+        let Some(handles) = self.grip_links.as_ref().map(|g| g.handles.clone()) else { return };
+        self.grip_carries_links = !self.grip_carries_links;
+        self.seed_grip_links(handles);
+        self.echo(if self.grip_carries_links { "Links come along" } else { "Links stay behind" });
+    }
+
+    /// The grip edit is over: the set it put aside comes back, less what no longer belongs to it.
+    pub(crate) fn restore_grip_links(&mut self) {
+        let Some(g) = self.grip_links.take() else { return };
+        if let Some(st) = self.docs.iter_mut().find(|d| d.uid == g.uid) {
+            st.set_travel_ids(g.held);
+        }
+        self.settle_travel();
     }
 }
 
@@ -232,6 +287,63 @@ mod tests {
             assert!(s.travel().is_empty(), "{command}");
             s.cancel();
         }
+    }
+
+    #[test]
+    fn a_grip_edit_seeds_the_set_and_gives_the_old_one_back() {
+        use crate::Input::{Enter, Point};
+        let (mut s, h) = session();
+        s.set_selection(vec![h]);
+        s.set_travel(vec![h.0, 7]);
+        s.toggle_grip_links();
+        assert!(s.grip_carries_links, "nothing to flip without a grip edit");
+        s.start_grip_edit(&[(h, 0)]).unwrap();
+        assert_eq!(s.travel(), vec![h.0], "the grip's object only");
+        assert!(!s.prompt_text().contains("links stay"));
+        s.toggle_grip_links();
+        assert!(s.travel().is_empty());
+        assert_eq!(s.log.last().map(String::as_str), Some("Links stay behind"));
+        assert!(s.prompt_text().contains("Specify stretch point (links stay) or ["), "{}", s.prompt_text());
+        s.input(Enter).unwrap();
+        assert!(s.prompt_text().contains("Specify move point (links stay)"), "{}", s.prompt_text());
+        s.cancel();
+        assert_eq!(s.travel(), vec![h.0, 7], "cancelled: the set of before");
+        // The next edit remembers; flipped back, it brings them again. Placing it ends it too.
+        s.start_grip_edit(&[(h, 0)]).unwrap();
+        assert!(s.travel().is_empty());
+        s.toggle_grip_links();
+        assert_eq!(s.travel(), vec![h.0]);
+        assert_eq!(s.log.last().map(String::as_str), Some("Links come along"));
+        s.input(Point(Vec2::new(0.0, 3.0))).unwrap();
+        assert!(s.running.is_none() && !s.grip_edit_has_links());
+        assert_eq!(s.travel(), vec![h.0, 7]);
+        // MOVE goes by the set, never by the choice.
+        s.start("move").unwrap();
+        s.toggle_grip_links();
+        assert!(s.grip_carries_links);
+        s.cancel();
+    }
+
+    #[test]
+    fn a_grip_edit_carries_what_its_mode_moves() {
+        let (mut s, h) = session();
+        s.execute("line", &json!({"points": [[0, 20], [10, 20]]})).unwrap();
+        let other = s.doc().unwrap().block("TRAVELTEST").unwrap().entities.iter().map(|e| e.handle).find(|x| *x != h).unwrap();
+        s.set_selection(vec![h, other]);
+        s.start_grip_edit(&[(h, 0)]).unwrap();
+        assert_eq!(s.travel(), vec![h.0], "STRETCH moves the hot grip's object");
+        s.input(crate::Input::Enter).unwrap();
+        assert_eq!(s.travel(), vec![h.0, other.0], "MOVE the whole selection");
+        s.cancel();
+        assert!(s.travel().is_empty());
+        // Typed GRIP: once the grips are picked.
+        s.start("grip").unwrap();
+        assert!(s.travel().is_empty() && !s.grip_edit_has_links());
+        s.input(crate::Input::Point(Vec2::new(0.0, 20.0))).unwrap();
+        s.input(crate::Input::Enter).unwrap();
+        assert_eq!(s.travel(), vec![other.0]);
+        s.cancel();
+        assert!(s.travel().is_empty());
     }
 
     #[test]

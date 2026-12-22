@@ -224,6 +224,8 @@ pub struct CanvasState {
     /// and is placing: a quick right-click at its insertion point cancels it
     /// ([`right_click_cancels_placing`]).
     pub palette_insert: Option<u64>,
+    /// Ctrl went down and nothing else has happened since ([`ctrl_tapped`]).
+    ctrl_tap: bool,
     /// Tab was pressed over a snap marker: show the next candidate ([`SnapCycle`]).
     pub snap_tab: bool,
     pub snap_cycle: Option<SnapCycle>,
@@ -353,6 +355,11 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
     if p.mods.shift != app.session.shift_down || p.mods.ctrl != app.session.ctrl_down {
         ui.ctx().request_repaint();
     }
+    // LAMB (fork-only, T754): a Ctrl tap during a grip edit flips whether links come along.
+    if ui.input(|i| ctrl_tapped(&mut app.canvas.ctrl_tap, app.session.ctrl_down, p.mods.ctrl, &i.raw.events)) {
+        app.session.toggle_grip_links();
+        ui.ctx().request_repaint();
+    }
     app.session.ctrl_down = p.mods.ctrl;
     app.session.shift_down = p.mods.shift;
     ui.input(|i| {
@@ -388,6 +395,42 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
         return None;
     }
     Some((inside, on_menu))
+}
+
+/// Whether this pass's `events` complete a tap of Ctrl: pressed and let go with no other key, no
+/// pointer button and no wheel in between; moving the pointer is allowed. `tap` is kept between
+/// passes; `was` and `now` say whether Ctrl was held after the last pass and is after this one.
+fn ctrl_tapped(tap: &mut bool, was: bool, now: bool, events: &[egui::Event]) -> bool {
+    use egui::Event as E;
+    let (mut held, mut tapped) = (was, false);
+    for event in events {
+        match event {
+            E::ModifiersChanged(m) => {
+                if !m.ctrl {
+                    tapped ^= held && *tap;
+                }
+                // Another modifier with it makes a chord (AltGr is Ctrl+Alt).
+                *tap = m.ctrl && (*tap || !held) && !m.alt && !m.shift && !m.mac_cmd;
+                held = m.ctrl;
+            }
+            E::Key { .. }
+            | E::Text(_)
+            | E::Copy
+            | E::Cut
+            | E::Paste(_)
+            | E::PasteImage(_)
+            | E::MiddleClickPaste { .. }
+            | E::PointerButton { .. }
+            | E::MouseWheel { .. }
+            | E::Zoom(_)
+            | E::Rotate(_)
+            | E::Touch { .. }
+            | E::WindowFocused(_) => *tap = false,
+            _ => {}
+        }
+    }
+    *tap &= now;
+    tapped
 }
 
 fn handle_scroll_zoom(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>, inside: bool) {

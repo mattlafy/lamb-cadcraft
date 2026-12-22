@@ -133,7 +133,8 @@ impl MaintenanceReport {
     }
 
     /// The one line saying what the command did across its links; `None` when it did nothing.
-    pub fn links_line(&self) -> Option<String> {
+    /// `grip`: it was a grip edit, where Ctrl decides whether links come along (LAMB T754).
+    pub fn links_line(&self, grip: bool) -> Option<String> {
         let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
         let mut parts = Vec::new();
         if self.travelled_lines > 0 {
@@ -144,6 +145,10 @@ impl MaintenanceReport {
         }
         match self.separated.len() {
             0 => {}
+            n if grip => {
+                let them = if n == 1 { "it" } else { "them" };
+                parts.push(format!("{} broken (tap Ctrl while dragging to carry {them})", count(n, "link")));
+            }
             1 => parts.push("1 link broken (select its circle to carry it)".into()),
             n => parts.push(format!("{n} links broken (select their circles to carry them)")),
         }
@@ -846,7 +851,7 @@ pub fn link_observer(s: &mut Session, before: &Arc<Drawing>) {
     let travel_set: Vec<Id> = s.travel().into_iter().map(Id).collect();
     match maintain_links(before, &mut after, &now(), &travel_set) {
         Ok(report) => {
-            for line in report.links_line().into_iter().chain(report.unreachable_lines()) {
+            for line in report.links_line(s.grip_edit_has_links()).into_iter().chain(report.unreachable_lines()) {
                 s.echo(line);
             }
             if !report.is_empty()
