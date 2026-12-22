@@ -114,6 +114,61 @@ pub(crate) fn cramped(app: &CadApp, ctx: &egui::Context) -> bool {
     app.phone_layout() && ctx.content_rect().height() < CRAMPED_H
 }
 
+/// LAMB (fork, T750): the room between a dialog and the edges of the phone's content rect.
+const DIALOG_GAP: f32 = 8.0;
+/// LAMB (fork, T750): the widest a dialog gets on a phone held sideways, about its desktop width.
+const DIALOG_MAX_W: f32 = 480.0;
+
+/// LAMB (fork, T750): `window` as the phone layout shows it: inside the content rect, which ends
+/// where the on-screen keyboard starts, as tall as its contents, and scrolling when they do not fit.
+/// Off the phone layout it is returned unchanged. Its contents end with [`follow_focus`].
+pub(crate) fn fit_window<'a>(app_is_phone: bool, ctx: &egui::Context, window: egui::Window<'a>) -> egui::Window<'a> {
+    if !app_is_phone {
+        return window;
+    }
+    let room = ctx.content_rect().shrink(DIALOG_GAP);
+    let size = vec2(room.width().min(DIALOG_MAX_W), room.height());
+    // The minimum gives the contents all the room again after the keyboard closes (egui keeps the
+    // smaller size otherwise); the window still takes only what they use.
+    window.auto_sized().vscroll(true).constrain_to(room).min_size(size).max_size(size)
+}
+
+/// LAMB (fork, T750): when the screen gets shorter, scroll the window `ui` is in to the text being
+/// edited in it. Called after the window's last widget; does nothing where nothing scrolls.
+pub(crate) fn follow_focus(app_is_phone: bool, ui: &egui::Ui) {
+    if !app_is_phone {
+        return;
+    }
+    let ctx = ui.ctx();
+    let height = ctx.content_rect().height();
+    let key = egui::Id::unique("cc_phone_dialog_height").with(ui.layer_id().id);
+    let before: Option<f32> = ctx.data_mut(|d| {
+        let before = d.get_temp(key);
+        d.insert_temp(key, height);
+        before
+    });
+    if before.is_none_or(|b| height >= b) || !ctx.text_edit_focused() {
+        return;
+    }
+    let Some(field) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) else { return };
+    if field.layer_id == ui.layer_id() {
+        // A field of many lines may be taller than the window: its caret is what must show.
+        let caret = ctx.output(|o| o.ime.as_ref().map(|ime| ime.cursor_rect)).filter(|c| field.rect.intersects(*c));
+        ui.scroll_to_rect(caret.unwrap_or(field.rect), None);
+    }
+}
+
+/// LAMB (fork, T750): `width` for the contents of a dialog framed by `frame`, or what the phone's
+/// screen leaves for them when that is less.
+pub(crate) fn fit_width(app_is_phone: bool, ctx: &egui::Context, frame: &egui::Frame, width: f32) -> f32 {
+    if app_is_phone { width.min(ctx.content_rect().width() - 2.0 * DIALOG_GAP - frame.total_margin().sum().x).max(0.0) } else { width }
+}
+
+/// LAMB (fork, T750): the height the phone's screen leaves for the contents of a dialog framed by `frame`.
+pub(crate) fn dialog_height(ctx: &egui::Context, frame: &egui::Frame) -> f32 {
+    (ctx.content_rect().height() - 2.0 * DIALOG_GAP - frame.total_margin().sum().y).max(0.0)
+}
+
 /// Something to handle at the next [`CadApp::phone_hook`], in the order it came.
 #[derive(Debug)]
 enum Item {
@@ -165,6 +220,12 @@ impl PhoneState {
     /// Ask the host to show or hide its keyboard; the last request in a frame counts.
     pub(crate) fn ask(&mut self, keyboard: Keyboard) {
         self.keyboard = Some(keyboard);
+    }
+
+    /// LAMB (fork, T750): the caret in the command line's text `buffer`, in characters; `None` while
+    /// the field types elsewhere or has not taken `buffer` in yet.
+    pub(crate) fn command_caret(&self, buffer: &str) -> Option<usize> {
+        (self.widget.is_none() && self.text == buffer).then(|| self.caret.min(buffer.chars().count()))
     }
 
     /// A frame's input is about to be read.

@@ -89,36 +89,38 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, spec: &str, open: &mut bool
     // The field's undo history is keyed by drawing and handle: two edits on the same drawing
     // must not share a Ctrl+Z trail, and neither must an edit on two different drawings.
     let field = egui::Id::unique("textedit_field").with(st.uid).with(&st.handle);
-    egui::Window::new(crate::tl!("Edit Text"))
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Edit Text"))
         .id(egui::Id::unique("Edit Text"))
         .open(&mut keep)
         .collapsible(false)
         .resizable(true)
-        .default_width(440.0)
-        .show(ctx, |ui| {
-            let head = format!("{} · {}", crate::i18n::t(&st.kind), st.handle);
-            ui.label(RichText::new(head).color(t.text_faint).small());
-            let edit = if st.multiline { egui::TextEdit::multiline(&mut st.text).desired_rows(3) } else { egui::TextEdit::singleline(&mut st.text) };
-            let r = ui.add(edit.id(field).desired_width(f32::INFINITY).hint_text(crate::tl!("Text")));
-            // Ctrl+Enter commits from inside the field, so a multiline text can keep plain Enter;
-            // a one-line field commits on Enter too.
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (r.has_focus() && enter && ui.input(|i| i.modifiers.ctrl)) || (!st.multiline && r.lost_focus() && enter) {
+        .default_width(440.0);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        let head = format!("{} · {}", crate::i18n::t(&st.kind), st.handle);
+        ui.label(RichText::new(head).color(t.text_faint).small());
+        let edit = if st.multiline { egui::TextEdit::multiline(&mut st.text).desired_rows(3) } else { egui::TextEdit::singleline(&mut st.text) };
+        let r = ui.add(edit.id(field).desired_width(f32::INFINITY).hint_text(crate::tl!("Text")));
+        // Ctrl+Enter commits from inside the field, so a multiline text can keep plain Enter;
+        // a one-line field commits on Enter too.
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (r.has_focus() && enter && ui.input(|i| i.modifiers.ctrl)) || (!st.multiline && r.lost_focus() && enter) {
+            commit = true;
+        }
+        ui.horizontal(|ui| {
+            if ui.button(crate::tl!("OK")).clicked() {
                 commit = true;
             }
-            ui.horizontal(|ui| {
-                if ui.button(crate::tl!("OK")).clicked() {
-                    commit = true;
-                }
-                if ui.button(crate::tl!("Cancel")).clicked() {
-                    cancel = true;
-                }
-                ui.label(RichText::new(crate::tl!("Ctrl+Enter to apply")).color(t.text_faint).small());
-            });
-            if !st.message.is_empty() {
-                ui.label(RichText::new(st.message.as_str()).color(t.warn).small());
+            if ui.button(crate::tl!("Cancel")).clicked() {
+                cancel = true;
             }
+            ui.label(RichText::new(crate::tl!("Ctrl+Enter to apply")).color(t.text_faint).small());
         });
+        if !st.message.is_empty() {
+            ui.label(RichText::new(st.message.as_str()).color(t.warn).small());
+        }
+        crate::phone::follow_focus(phone, ui);
+    });
     if cancel {
         keep = false;
     }

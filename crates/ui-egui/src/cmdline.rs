@@ -704,6 +704,21 @@ fn visible_lines(app: &CadApp, canvas: Rect, bar: Rect) -> usize {
     app.ui.history_lines.min(MAX_LINES).min(available)
 }
 
+/// LAMB (fork, T750): how far into the typed text `buffer` its caret is, and how far the row scrolls
+/// left: `end_shift`, which shows the row's end, or less. On a phone the caret is the hidden field's,
+/// which the arrow keys move within the text, and the row scrolls back to it; `before` is the width
+/// left of the text. Elsewhere, and with composition text showing, the caret is at the end.
+fn caret_and_shift(app: &CadApp, buffer: &egui::Galley, before: f32, end_shift: f32) -> (f32, f32) {
+    let phone = app.phone_layout() && app.cmd.preedit.is_empty();
+    match app.phone.command_caret(&app.cmd.buffer).filter(|_| phone) {
+        Some(n) => {
+            let caret_in = buffer.pos_from_cursor(egui::text::CCursor::new(n)).left();
+            (caret_in, end_shift.min((before + caret_in - 16.0).max(0.0)))
+        }
+        None => (buffer.size().x, end_shift),
+    }
+}
+
 /// Draw the floating command bar and its history over the bottom-centre of `canvas`; the bar is 48 % of the canvas width, clamped to 360–760 points and never wider than the canvas minus 8 points.
 pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     let t = Tokens::get();
@@ -774,7 +789,8 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     let buffer = p.layout_no_wrap(app.cmd.buffer.clone(), font.clone(), t.text);
     let preedit = (!app.cmd.preedit.is_empty()).then(|| p.layout_no_wrap(app.cmd.preedit.clone(), font, t.text));
     let row_w = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad + buffer.size().x + preedit.as_ref().map_or(0.0, |g| g.size().x) + 2.0;
-    let shift = (row_w - (right - left)).max(0.0);
+    let before = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad;
+    let (caret_in, shift) = caret_and_shift(app, &buffer, before, (row_w - (right - left)).max(0.0));
     let row_clip = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
     let rp = p.with_clip_rect(p.clip_rect().intersect(row_clip));
     let mut x = left - shift;
@@ -801,9 +817,8 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
         x += gw;
     }
     x += pad;
-    let gw = buffer.size().x;
     rp.galley(pos2(x, bar.center().y - buffer.size().y / 2.0), buffer, t.text);
-    let mut caret_x = x + gw;
+    let mut caret_x = x + caret_in;
     // The IME's composition text sits after the buffer (underlined) until it is committed.
     if let Some(pg) = preedit {
         let pw = pg.size().x;
@@ -1413,6 +1428,40 @@ mod autocomplete_tests {
         let (bar, c) = caret(&mut idle, &ctx, narrow);
         let w = ctx.fonts_mut(|f| f.layout_no_wrap("L".into(), crate::theme::body(), egui::Color32::WHITE).size().x);
         assert!((c.left() - (bar.left() + 30.0 + w + 1.0)).abs() < 0.01, "bar {bar:?} caret {c:?} w {w}");
+    }
+
+    /// LAMB (fork, T750): on a phone the caret is drawn where the arrow keys put it.
+    #[test]
+    fn the_phone_caret_is_drawn_inside_the_text() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(380.0, 600.0));
+        let mut app = CadApp::new(cadcraft_engine::Session::empty(), crate::Services::default());
+        let put = |app: &mut CadApp, text: &str, caret: usize| {
+            let rev = app.take_field_state(&ctx).rev;
+            app.phone_event(crate::phone::HostEvent::Text { text: text.into(), caret, rev });
+            app.phone_hook(&ctx, &mut egui::RawInput::default());
+        };
+        let width = |text: &str| ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), crate::theme::body(), egui::Color32::WHITE).size().x);
+        let _ = caret(&mut app, &ctx, canvas);
+        put(&mut app, "LINE", 2);
+        let (bar, c) = caret(&mut app, &ctx, canvas);
+        let text = bar.left() + 30.0;
+        assert!((c.left() - (text + width("LINE") + 1.0)).abs() < 0.01, "the desktop draws it at the end: {c:?}");
+        app.set_phone_default(true);
+        let (_, c) = caret(&mut app, &ctx, canvas);
+        assert!((c.left() - (text + width("LI") + 1.0)).abs() < 1.0, "between I and N: {c:?}");
+        app.cmd.preedit = "x".into();
+        let (_, c) = caret(&mut app, &ctx, canvas);
+        assert!((c.left() - (text + width("LINE") + width("x") + 1.0)).abs() < 0.01, "after the composition text: {c:?}");
+        app.cmd.preedit.clear();
+        // A row wider than the bar scrolls back to a caret near its start, and to its end again.
+        let long = "1234567890".repeat(8);
+        for at in [0, 3, 40, 80] {
+            put(&mut app, &long, at);
+            let (bar, c) = caret(&mut app, &ctx, canvas);
+            assert!(c.left() >= bar.left() + 30.0 && c.right() <= bar.right() - 28.0, "{at}: bar {bar:?} caret {c:?}");
+        }
     }
 
     #[test]

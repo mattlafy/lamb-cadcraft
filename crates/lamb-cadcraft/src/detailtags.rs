@@ -17,6 +17,11 @@
 //!   also selects, `?` lists them numbered and a number picks that one (LAMB T663); none ends
 //!   the command) → `Specify tag point on a wall face:` (`at a wall
 //!   corner` in Corner mode; asked again after a refused point) → `Specify bubble point or [Box]:`.
+//! - A saved detail (LAMB T612, [`crate::detaillib`]): `detailtag {library: path, …}` in place of
+//!   `detailViewId` copies the detail in that file into the drawing in the tag's undo step. Interactively
+//!   the first prompt gains `Library` when a library holds a detail drawn this way that no detail of the
+//!   drawing hides by name: `Select type [<types>/All] <All>:` (skipped with one type or none) →
+//!   `Select detail […/?]:`, project before company. With no such detail in the drawing it starts there.
 //! - A callout-box tag (LAMB T594): `detailtag {…, tip, box: {a:{x,y}, b:{x,y}}}` in place of
 //!   `bubble` (both or neither is a bad-params error) makes one closed 4-vertex `LwPolyline`,
 //!   linetype `DASHED` (loaded when missing), encircling the area, with no leader — its bubble sits
@@ -59,6 +64,7 @@ use lamb_core::model::{AnyView, CutDirection, Id};
 use serde_json::{Value, json};
 
 use crate::commands::{bad, edited_view, id_value, other, point_param};
+use crate::detaillib::Saved;
 use crate::project::DrawingProject;
 use crate::schema::{EntityData, assembly_block_name, read_document, read_entity_data, set_entity_data, view_block_name};
 
@@ -236,8 +242,8 @@ pub(crate) fn place_target(graph: &WallGraph, corner: bool, ends: bool, tip: Poi
 }
 
 /// [`place_target`] in `view`.
-fn view_target(s: &Session, view: Id, corner: bool, tip: Point2) -> std::result::Result<Target, String> {
-    let p = DrawingProject::new(s.doc().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+fn view_target(d: &Drawing, view: Id, corner: bool, tip: Point2) -> std::result::Result<Target, String> {
+    let p = DrawingProject::new(d).map_err(|e| e.to_string())?;
     let graph = wall_graph(&p, view, &wall_params_with(&p, view, &[tip]));
     place_target(&graph, corner, true, tip).map_err(|e| {
         // A tip on a line that makes no wall: say which layer and why (LAMB T681).
@@ -632,22 +638,41 @@ pub(crate) fn edited_wall_view(s: &Session) -> std::result::Result<Id, String> {
 }
 
 /// `id`'s cut direction, if it is a detail view.
-fn detail_direction(s: &Session, id: Id) -> Option<CutDirection> {
-    let doc = read_document(s.doc().ok()?).ok()?;
+fn detail_direction(d: &Drawing, id: Id) -> Option<CutDirection> {
+    let doc = read_document(d).ok()?;
     doc.views.iter().find_map(|v| match v {
         AnyView::Detail(x) if x.id == id => Some(x.cut_direction),
         _ => None,
     })
 }
 
+/// Copies the detail saved at `path` into `to`, the drawing to be tagged in `view`; returns its id.
+/// Refused when `to` has a detail of that name drawn the same way: that one is the drawing's version.
+fn bring_in(to: &mut Drawing, view: Id, path: &str) -> std::result::Result<Id, String> {
+    let dir = view_direction(to, view);
+    let saved = crate::detaillib::load(path, dir)?;
+    let doc = read_document(to).map_err(|e| e.to_string())?;
+    let clash = |v: &AnyView| matches!(v, AnyView::Detail(d) if d.cut_direction == dir && d.name.eq_ignore_ascii_case(&saved.name));
+    if doc.views.iter().any(clash) {
+        return Err(format!("This drawing already has a detail named {}: tag with that one", saved.name));
+    }
+    crate::detaillib::copy_detail(&saved.drawing, saved.view, to, &saved.name)
+}
+
 /// DETAILTAG's JSON form: a two-vertex leader from `tip` to `bubble`, or a dashed callout `box`
 /// around `tip`, in the edited plan or section view.
 pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
-    let detail = p.get("detailViewId").and_then(id_value).ok_or_else(|| bad("detailtag", "`detailViewId` is required"))?;
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    let source = match (given("detailViewId"), given("library")) {
+        (Some(v), None) => id_value(v).map(Choice::Here),
+        (None, Some(v)) => v.as_str().map(|path| Choice::Saved(path.to_owned())),
+        (Some(_), Some(_)) => return Err(bad("detailtag", "give `detailViewId` or `library`, not both")),
+        (None, None) => None,
+    };
+    let source = source.ok_or_else(|| bad("detailtag", "`detailViewId` is required (or `library`, a saved detail's path)"))?;
     let corner_given = p.get("corner").and_then(Value::as_bool);
     let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
     let tip = point_param("detailtag", p, "tip")?;
-    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let shape = match (given("bubble"), given("box")) {
         (Some(_), None) => Shape::Bubble(point_param("detailtag", p, "bubble")?),
         (None, Some(b)) => Shape::Box(point_param("detailtag", b, "a")?, point_param("detailtag", b, "b")?),
@@ -656,8 +681,15 @@ pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Every refusal before `doc_mut`, so a refusal records nothing.
     let view = edited_wall_view(s).map_err(other)?;
-    let Some(dir) = detail_direction(s, detail) else { return Err(other("No such detail view")) };
-    match (dir, view_direction(s.doc()?, view)) {
+    // The tag, a saved detail's copy and, for a view's first tag, its assembly plan land together:
+    // one undo step.
+    let mut after = s.doc()?.clone();
+    let detail = match source {
+        Choice::Here(id) => id,
+        Choice::Saved(path) => bring_in(&mut after, view, &path).map_err(other)?,
+    };
+    let Some(dir) = detail_direction(&after, detail) else { return Err(other("No such detail view")) };
+    match (dir, view_direction(&after, view)) {
         (CutDirection::Vertical, CutDirection::Plan) => return Err(other("That detail is drawn in section; tag it in a section view")),
         (CutDirection::Plan, CutDirection::Vertical) => return Err(other("That detail is drawn in plan; tag it in a plan view")),
         _ => {}
@@ -665,14 +697,14 @@ pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
     // The detail's kind (from its reference, LAMB T674/T683): an anchored detail (corner
     // reference) tags a wall corner, opening or free end, never a face; a linear one tags faces
     // only. No reference yet accepts either. Tags already placed are not re-checked.
-    let kind = crate::detailref::detail_is_anchored(s.doc()?, detail);
+    let kind = crate::detailref::detail_is_anchored(&after, detail);
     let corner = corner_given.or(kind).unwrap_or(false);
     let detail_name =
-        || read_document(s.doc()?).map_err(other).map(|d| d.views.iter().find(|v| v.id() == detail).map(|v| v.name().to_owned()).unwrap_or_default());
+        || read_document(&after).map_err(other).map(|d| d.views.iter().find(|v| v.id() == detail).map(|v| v.name().to_owned()).unwrap_or_default());
     if kind == Some(true) && !corner {
         return Err(other(format!("{} is an anchored detail: tag a wall corner, opening or wall end with it", detail_name()?)));
     }
-    let target = view_target(s, view, corner, Point2 { x: tip.x, y: tip.y }).map_err(other)?;
+    let target = view_target(&after, view, corner, Point2 { x: tip.x, y: tip.y }).map_err(other)?;
     if kind == Some(false) && !matches!(target, Target::Run(_)) {
         return Err(other(format!(
             "{} is a linear detail: tag a wall face with it (a corner, jamb or end detail needs a corner reference — DETAILREF)",
@@ -692,8 +724,6 @@ pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
     )
     .map_err(other)?;
     let space = s.space();
-    // The tag and, for a view's first, its assembly plan land together: one undo step.
-    let mut after = s.doc()?.clone();
     let kind = match shape {
         Shape::Bubble(bubble) => {
             let style = after.header.str("DIMSTYLE", "Standard");
@@ -834,13 +864,29 @@ struct Offered {
     anchored: Option<bool>,
 }
 
+/// The detail a tag names: one of the drawing's, or a saved one's file.
+#[derive(Clone, Debug)]
+enum Choice {
+    Here(Id),
+    Saved(String),
+}
+
+/// Where DETAILTAG's `Library` branch is.
+#[derive(Clone, Debug, PartialEq)]
+enum Browse {
+    Off,
+    Type,
+    /// The saved details of one type, or all.
+    Details(Option<String>),
+}
+
 /// DETAILTAG: detail (one keyword per detail drawn in the edited view's direction, `Corner`
 /// toggles corner mode, which lists only anchored and reference-less details; a typed name or id
 /// also selects), tag point, bubble point. The picked detail's kind sets the mode (LAMB T683):
 /// anchored → corner, linear → face.
 struct DetailTagM {
     default: Option<Id>,
-    detail: Option<Id>,
+    detail: Option<Choice>,
     corner: bool,
     /// The edited view is a plan view (its free ends take tags).
     plan: bool,
@@ -848,6 +894,9 @@ struct DetailTagM {
     flip: bool,
     tip: Option<Vec2>,
     offered: Vec<Offered>,
+    /// The libraries' details drawn this way that `offered` does not hide.
+    saved: Vec<Saved>,
+    browse: Browse,
     /// `Box` was chosen at the bubble prompt (this tag only), and the box's first corner.
     boxing: bool,
     box_a: Option<Vec2>,
@@ -864,10 +913,72 @@ impl DetailTagM {
     }
     /// Detail `id` is picked: its kind sets the mode.
     fn pick(&mut self, id: Id) {
-        self.detail = Some(id);
+        self.detail = Some(Choice::Here(id));
         if let Some(a) = self.offered.iter().find(|o| o.id == id).and_then(|o| o.anchored) {
             self.corner = a;
         }
+    }
+    /// The saved details' types, each once, by name.
+    fn types(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.saved.iter().map(|e| e.kind.as_str()).filter(|k| !k.is_empty()).collect();
+        out.sort_by_key(|k| k.to_lowercase());
+        out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        out
+    }
+    fn open_library(&mut self) {
+        self.browse = if self.types().len() > 1 { Browse::Type } else { Browse::Details(None) };
+    }
+    /// The saved details of `kind` (all for `None`), each with its keyword: its name, led by its type
+    /// when two of the list share the name.
+    fn shelf(&self, kind: Option<&str>) -> Vec<(String, &Saved)> {
+        let on: Vec<&Saved> = self.saved.iter().filter(|e| kind.is_none_or(|k| e.kind.eq_ignore_ascii_case(k))).collect();
+        on.iter()
+            .map(|e| {
+                let shared = !e.kind.is_empty() && on.iter().filter(|x| x.name.eq_ignore_ascii_case(&e.name)).count() > 1;
+                (detail_keyword(&if shared { format!("{} {}", e.kind, e.name) } else { e.name.clone() }), *e)
+            })
+            .collect()
+    }
+    /// Input at the library's prompts: a type, then a saved detail. A picked one is read and copied
+    /// into a scratch drawing here, so a file that cannot be used is refused before any point.
+    fn browse_input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        let text = match i {
+            Input::Text(t) | Input::Keyword(t) => t.trim().to_owned(),
+            Input::Enter if self.browse == Browse::Type => "all".to_owned(),
+            Input::Enter => return Ok(Step::Cancel),
+            _ => return Ok(Step::Continue),
+        };
+        let Browse::Details(kind) = self.browse.clone() else {
+            let types = self.types();
+            let hit = types.iter().find(|k| k.eq_ignore_ascii_case(&text) || detail_keyword(k).eq_ignore_ascii_case(&text));
+            self.browse = match hit {
+                Some(k) => Browse::Details(Some((*k).to_owned())),
+                None if text.eq_ignore_ascii_case("all") || text.eq_ignore_ascii_case("a") => Browse::Details(None),
+                None => return Err(other("No such type")),
+            };
+            return Ok(Step::Continue);
+        };
+        let shelf = self.shelf(kind.as_deref());
+        if text == "?" {
+            let row = |e: &Saved| {
+                let kind = if e.kind.is_empty() { "no type" } else { e.kind.as_str() };
+                format!("{}  {kind}, {}", e.name, e.tier.word())
+            };
+            let rows: Vec<String> = shelf.iter().map(|(_, e)| row(e)).collect();
+            crate::choices::echo_numbered(s, &rows);
+            return Ok(Step::Continue);
+        }
+        let keywords: Vec<&str> = shelf.iter().map(|(k, _)| k.as_str()).collect();
+        let at = shelf.iter().position(|(_, e)| e.name.eq_ignore_ascii_case(&text)).or_else(|| crate::choices::pick_numbered(&keywords, &text));
+        let path = at.and_then(|n| shelf.get(n)).map(|(_, e)| e.path.clone()).ok_or_else(|| other("No such detail in the library"))?;
+        let view = edited_wall_view(s).map_err(other)?;
+        let mut scratch = s.doc()?.clone();
+        let id = bring_in(&mut scratch, view, &path).map_err(other)?;
+        if let Some(a) = crate::detailref::detail_is_anchored(&scratch, id) {
+            self.corner = a;
+        }
+        self.detail = Some(Choice::Saved(path));
+        Ok(Step::Continue)
     }
 }
 
@@ -876,10 +987,22 @@ impl Interactive for DetailTagM {
         "detailtag"
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        match (self.detail, self.tip) {
+        match (&self.detail, self.tip) {
+            (None, _) if self.browse == Browse::Type => {
+                let kws: Vec<String> = self.types().into_iter().map(detail_keyword).chain(["All".to_owned()]).collect();
+                let kws: Vec<&str> = kws.iter().map(String::as_str).collect();
+                Prompt::new("Select type", Accept::TEXT).kw(&kws).options_only().default("All")
+            }
+            (None, _) if self.browse != Browse::Off => {
+                let kind = if let Browse::Details(k) = &self.browse { k.as_deref() } else { None };
+                let shelf = self.shelf(kind);
+                let kws: Vec<&str> = shelf.iter().map(|(k, _)| k.as_str()).chain(["?"]).collect();
+                Prompt::new("Select detail", Accept::TEXT).kw(&kws).options_only()
+            }
             (None, _) => {
                 let msg = if self.corner { "Select anchored detail" } else { "Select detail" };
-                let kws: Vec<&str> = self.listed().map(|o| o.keyword.as_str()).chain(["?", "Corner"]).collect();
+                let kws: Vec<&str> =
+                    self.listed().map(|o| o.keyword.as_str()).chain(["?", "Corner"]).chain((!self.saved.is_empty()).then_some("Library")).collect();
                 let p = Prompt::new(msg, Accept::TEXT).kw(&kws).options_only();
                 match self.default_name() {
                     Some(n) => p.default(n),
@@ -930,6 +1053,12 @@ impl Interactive for DetailTagM {
                 _ => None,
             })
             .collect();
+        let own: Vec<String> = self.offered.iter().map(|o| o.name.clone()).collect();
+        self.saved = crate::detaillib::offered(s, dir, &own);
+        if self.offered.is_empty() && !self.saved.is_empty() {
+            self.open_library();
+            return Ok(Step::Continue);
+        }
         if self.offered.is_empty() {
             let kind = if dir == CutDirection::Vertical { "section" } else { "plan" };
             s.echo(format!("No {kind} details in this drawing — make one with NEWDETAIL, draw it, then tag a wall with it"));
@@ -944,7 +1073,10 @@ impl Interactive for DetailTagM {
         if i == Input::Cancel {
             return Ok(Step::Cancel);
         }
-        let Some(detail) = self.detail else {
+        let Some(detail) = self.detail.clone() else {
+            if self.browse != Browse::Off {
+                return self.browse_input(s, i);
+            }
             let text = match i {
                 Input::Enter => match self.default {
                     Some(id) if self.listed().any(|o| o.id == id) => {
@@ -958,6 +1090,10 @@ impl Interactive for DetailTagM {
             };
             if text.eq_ignore_ascii_case("corner") || text.eq_ignore_ascii_case("c") {
                 self.corner = !self.corner;
+                return Ok(Step::Continue);
+            }
+            if !self.saved.is_empty() && (text.eq_ignore_ascii_case("library") || text.eq_ignore_ascii_case("l")) {
+                self.open_library();
                 return Ok(Step::Continue);
             }
             if text == "?" {
@@ -1016,18 +1152,21 @@ impl Interactive for DetailTagM {
         let Some(tip) = self.tip else {
             // A point that attaches to nothing is refused here and the tag point asked again.
             let view = edited_wall_view(s).map_err(other)?;
-            match view_target(s, view, self.corner, Point2 { x: p.x, y: p.y }) {
+            match view_target(s.doc()?, view, self.corner, Point2 { x: p.x, y: p.y }) {
                 Ok(_) => self.tip = Some(p),
                 Err(e) => s.echo(e),
             }
             return Ok(Step::Continue);
         };
         let mut params = json!({
-            "detailViewId": detail.0,
             "corner": self.corner,
             "flip": self.flip,
             "tip": {"x": tip.x, "y": tip.y},
         });
+        match detail {
+            Choice::Here(id) => params["detailViewId"] = json!(id.0),
+            Choice::Saved(path) => params["library"] = json!(path),
+        }
         if self.boxing {
             let Some(a) = self.box_a else {
                 self.box_a = Some(p);
@@ -1048,7 +1187,7 @@ impl Interactive for DetailTagM {
         Ok(Step::Done)
     }
     fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
-        match (self.detail, self.tip, self.boxing, self.box_a) {
+        match (&self.detail, self.tip, self.boxing, self.box_a) {
             (Some(_), Some(_), true, Some(a)) => vec![EntityKind::LwPolyline(LwPolyline {
                 vertices: box_vertices(Point2 { x: a.x, y: a.y }, Point2 { x: cursor.x, y: cursor.y }),
                 closed: true,
@@ -1071,6 +1210,8 @@ pub(crate) fn detailtag_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
         flip: false,
         tip: None,
         offered: Vec::new(),
+        saved: Vec::new(),
+        browse: Browse::Off,
         boxing: false,
         box_a: None,
     }))
