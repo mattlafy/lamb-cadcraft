@@ -3,21 +3,21 @@
 //! maintained or dropped").
 //!
 //! [`maintain_links`] compares the drawing before and after one command and, in order:
-//! 0. travels: a linked segment the command moved by a similarity (ROTATE, SCALE, MOVE, STRETCH,
-//!    grips — rotation, uniform scale and translation; no reflection) carries its unchanged partner in the
-//!    other view with it — only for a link in the selection's **travel set** (TS T109/T110: an idle
-//!    crossing box seeds every link touching a swept entity, a window box seeds none, the set dies
-//!    with the selection; [`travel_box_observer`] seeds it, engine patch 19 holds it). Any command
-//!    whose similarity this step detects travels — a superset of TS's MOVE, kept because §13 phase
-//!    3's gate is STRETCH and `selection-and-link-editing.md` §7 settles "Rotate / scale — same as
-//!    move". A touched link outside the set is left to
-//!    step 2, which drops it once its lines no longer cross (TS separation parity; LAMB T514)
-//!    (`selection-and-link-editing.md` §4b ray-sliding, lamb-core `travel_segment_move`), so a
-//!    travelled link stays live — §13 phase 3 "STRETCH a linked plan line → the section follows in
-//!    one undo step"; a slide that doubles a vertex at a collinear neighbour (LAMB T573) inserts a
-//!    connector segment, and every link end on that partner past it shifts up one segment; an
-//!    unaccepted AI line never travels — the after-command sweep ([`crate::sweeps`]) re-seats it
-//!    on its slot instead;
+//! 0. travels: a linked segment the command translated (MOVE, STRETCH, grips) moves the whole face it
+//!    is drawn on (LAMB T752, lamb-core `travel_faces`): the partner across each link in the
+//!    selection's **travel set**, and on through the partner's other links, explicit ones included,
+//!    to every line on that face in every view, by the face's one displacement. The set (TS
+//!    T109/T110): an idle crossing box seeds every link touching a swept entity, a window box seeds
+//!    none, `execute`'s `carryLinks` seeds it for a script, the set dies with the selection
+//!    ([`travel_box_observer`] seeds it, engine patch 19 holds it). A touched link outside the set is
+//!    left to step 2, which drops it once its lines no longer cross (LAMB T514). A segment two faces
+//!    would move differently stays put (held). An entity the command changed, a locked layer's line
+//!    and an unaccepted AI line never travel — the after-command sweep ([`crate::sweeps`]) re-seats
+//!    the last on its slot instead. A segment turned or scaled by a similarity (ROTATE, SCALE) carries
+//!    only its direct partner (`travel_segment_move`). Partners slide along their neighbours
+//!    (`selection-and-link-editing.md` §4b); a slide that doubles a vertex at a collinear neighbour
+//!    (LAMB T573) inserts a connector segment, and every link end on that partner past it shifts up
+//!    one. Link ends on travelled polylines are then re-seated on their crossings ([`reseat`]);
 //! 0b. re-anchors: a link end whose entity the command replaced (TRIM, BREAK erase the original
 //!    handle and add a new one per piece) moves onto the new piece in the same view whose segment
 //!    is a sub-span of the old one and still holds the anchor point — same link id, origin and
@@ -61,7 +61,7 @@
 //!    the new layer, stopping at explicit links (TS SETLAYER, [`crate::relayer`]).
 //!
 //! [`install`] registers [`link_observer`] on a `Session`, so all of this lands in the command's own
-//! undo step. Out of scope: travel cascading past the first partner, Tier 2 declarations.
+//! undo step. Out of scope: turning a whole face, Tier 2 declarations.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -72,7 +72,7 @@ use lamb_core::derivation::linking::{find_auto_links, link_still_coincides};
 use lamb_core::derivation::markers::{Marker, compute_link_markers_for_view, compute_markers_for_view, compute_seen_markers_for_vertical_view};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::read::{EntityRef, ViewKind};
-use lamb_core::derivation::travel::travel_segment_move;
+use lamb_core::derivation::travel::{FaceTravel, SegmentMove, index_past_connectors, travel_faces, travel_segment_move};
 use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, point_at_param, resolved_segments, virtual_corner_entries};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::{Point2, Polyline2};
@@ -96,6 +96,11 @@ pub struct MaintenanceReport {
     pub created: Vec<Id>,
     /// Partner entities (not links) slid to follow a rigidly moved linked segment.
     pub travelled: Vec<Id>,
+    /// How many of their segments moved, and in how many views.
+    pub travelled_lines: usize,
+    pub travelled_views: usize,
+    /// Segments reached by faces that would move them differently, left where they were.
+    pub held: usize,
     /// Links moved onto the piece of an entity holding their anchor (TRIM, BREAK).
     pub reanchored: Vec<Id>,
     /// New entities (not links) given a concrete `Cut`/`Seen` role from a cut-default layer.
@@ -121,6 +126,24 @@ impl MaintenanceReport {
             && self.stamped.is_empty()
             && self.relayered.is_empty()
             && self.unlinks_forgotten == 0
+    }
+
+    /// The one line saying what the command did across its links; `None` when it did nothing.
+    pub fn links_line(&self) -> Option<String> {
+        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let mut parts = Vec::new();
+        if self.travelled_lines > 0 {
+            parts.push(format!("{} moved in {}", count(self.travelled_lines, "line"), count(self.travelled_views, "view")));
+        }
+        if self.held > 0 {
+            parts.push(format!("{} held", self.held));
+        }
+        match self.separated.len() {
+            0 => {}
+            1 => parts.push("1 link broken (select its circle to carry it)".into()),
+            n => parts.push(format!("{n} links broken (select their circles to carry them)")),
+        }
+        (!parts.is_empty()).then(|| format!("Links: {}", parts.join("; ")))
     }
 
     /// One echo line per [`Self::unreachable`] entry.
@@ -228,66 +251,141 @@ fn similarity_delta(before: &Polyline2, after: &Polyline2, index: usize, param: 
     (maps && moved).then_some(d)
 }
 
-/// Step 0, travel. For each link in `travel` with exactly one end's entity changed by the command (same view,
-/// different polyline) and the other unchanged, when [`similarity_delta`] finds the anchor moved,
-/// slides the partner by `travel_segment_move` and writes its new geometry into `after` (keeping
-/// the entity's handle, layer and `ext`). Each partner travels at most once, first link in
-/// `doc.links` order; nothing cascades — the partner's other links are left to step 2's re-check.
-/// A partial slide (`unreachable`) is still applied, and returned with its unachieved length in mm;
-/// step 2 drops the link if the lines no longer cross. A slide that doubled a vertex (T573) inserted
-/// connector segments; every link end on that partner past one is shifted up to keep its segment.
-fn travel(before_entities: &EntityMap, after: &mut Drawing, travel_set: &[Id]) -> Result<(Vec<Id>, Vec<(Id, f64)>), SchemaError> {
-    let mut unreachable: Vec<(Id, f64)> = Vec::new();
-    // T573: (partner, connector indices inserted into it), for the link-end shift below.
-    let mut shifts: Vec<(Id, Vec<usize>)> = Vec::new();
-    let writes: Vec<(Id, Polyline2)> = {
+/// Segment `index` was translated: both its ends moved by one delta.
+fn is_translation(before: &Polyline2, after: &Polyline2, index: usize) -> bool {
+    let nth = |p: &Polyline2| resolved_segments(p).into_iter().nth(index);
+    let (Some(b), Some(a)) = (nth(before), nth(after)) else { return false };
+    let (fx, fy) = (a.from.x - b.from.x, a.from.y - b.from.y);
+    let (tx, ty) = (a.to.x - b.to.x, a.to.y - b.to.y);
+    (fx - tx).hypot(fy - ty) <= TOLERANCE.coincidence_mm
+}
+
+/// Step 0, travel. Every segment the command translated that has a link in `travel_set` moves its
+/// whole face ([`travel_faces`]). A segment it turned or scaled ([`similarity_delta`], not a
+/// translation) slides only its direct partner, by `travel_segment_move`, each partner at most once,
+/// in `doc.links` order. The new geometry goes into `after`, keeping each entity's handle, layer and
+/// `ext`. A partial slide (`unreachable`) is applied too, and reported with its unachieved length.
+fn travel(before_entities: &EntityMap, after: &mut Drawing, travel_set: &[Id], report: &mut MaintenanceReport) -> Result<(), SchemaError> {
+    if travel_set.is_empty() {
+        return Ok(());
+    }
+    let travels = {
         let p = DrawingProject::new(after)?;
         let after_entities = entity_map(&p);
         let pair = |id: &Id| match (before_entities.get(id), after_entities.get(id)) {
             (Some((bv, Some(bp))), Some((av, Some(ap)))) if bv == av => Some((bp, ap)),
             _ => None,
         };
-        let mut writes: Vec<(Id, Polyline2)> = Vec::new();
+        let changed = |id: Id| pair(&id).is_none_or(|(b, a)| b != a);
+        let mut moves: Vec<SegmentMove> = Vec::new();
+        let mut turned: Vec<(&LinkRecord, &LinkAnchor, &LinkAnchor, Point2)> = Vec::new();
         for link in p.document().links.iter().filter(|l| travel_set.contains(&l.id)) {
             for (mine, other) in [(&link.a, &link.b), (&link.b, &link.a)] {
-                let (Some((bp, ap)), Some((op_before, op_after))) = (pair(&mine.entity_id), pair(&other.entity_id)) else { continue };
-                if bp == ap || op_before != op_after || writes.iter().any(|(id, _)| *id == other.entity_id) {
-                    continue;
-                }
-                // An unaccepted AI line is the sweep's to move (`crate::sweeps`); travelling it
-                // would read as a user edit and accept it by divergence.
-                if p.entity(other.entity_id).and_then(|e| e.ai_origin).is_some_and(|o| !o.accepted) {
-                    continue;
-                }
-                let Some(d) = similarity_delta(bp, ap, mine.segment_index, mine.segment_param) else { continue };
-                let Some(t) = travel_segment_move(&p, link, mine, d).map_err(derivation_error)? else { continue };
-                if t.entity_id != other.entity_id {
-                    continue;
-                }
-                if let Some(u) = t.unreachable {
-                    let len = u.x.hypot(u.y);
-                    if len > TOLERANCE.coincidence_mm {
-                        unreachable.push((t.entity_id, len));
-                    }
-                }
-                if &t.geometry != op_after {
-                    if !t.inserted.is_empty() {
-                        shifts.push((t.entity_id, t.inserted.clone()));
-                    }
-                    writes.push((t.entity_id, t.geometry));
+                let Some((bp, ap)) = pair(&mine.entity_id).filter(|(b, a)| b != a) else { continue };
+                let Some(delta) = similarity_delta(bp, ap, mine.segment_index, mine.segment_param) else { continue };
+                if !is_translation(bp, ap, mine.segment_index) {
+                    turned.push((link, mine, other, delta));
+                } else if !moves.iter().any(|m| (m.entity_id, m.segment_index) == (mine.entity_id, mine.segment_index)) {
+                    moves.push(SegmentMove { entity_id: mine.entity_id, segment_index: mine.segment_index, delta });
                 }
             }
         }
-        writes
+        let walk = travel_faces(&p, &moves, |id| travel_set.contains(&id), changed);
+        report.held = walk.held.len();
+        let mut travels = walk.moved;
+        for (link, mine, other, delta) in turned {
+            // An unaccepted AI line is the sweep's to move (`crate::sweeps`); travelling it would
+            // read as a user edit and accept it by divergence.
+            if changed(other.entity_id)
+                || travels.iter().any(|t| t.entity_id == other.entity_id)
+                || p.entity(other.entity_id).is_some_and(|e| is_proposal(&e))
+            {
+                continue;
+            }
+            let Some(view_id) = p.entity_view_id(other.entity_id) else { continue };
+            let Some(t) = travel_segment_move(&p, link, mine, delta).map_err(derivation_error)? else { continue };
+            let lines = usize::from(pair(&t.entity_id).is_some_and(|(_, now)| *now != t.geometry));
+            let unreachable = t.unreachable.into_iter().collect();
+            travels.push(FaceTravel { entity_id: t.entity_id, view_id, geometry: t.geometry, lines, unreachable, inserted: t.inserted });
+        }
+        travels
     };
+    for t in &travels {
+        let lengths = t.unreachable.iter().map(|u| u.x.hypot(u.y)).filter(|len| *len > TOLERANCE.coincidence_mm);
+        report.unreachable.extend(lengths.map(|len| (t.entity_id, len)));
+    }
+    let moved: Vec<&FaceTravel> = travels.iter().filter(|t| t.lines > 0).collect();
+    report.travelled = moved.iter().map(|t| t.entity_id).collect();
+    report.travelled_lines = moved.iter().map(|t| t.lines).sum();
+    report.travelled_views = moved.iter().map(|t| t.view_id).collect::<BTreeSet<_>>().len();
+    apply_travels(after, &travels)
+}
+
+/// Writes every travelled entity's geometry and keeps the links on them true: ends past an inserted
+/// connector shift up, then ends are re-seated on their crossings.
+pub(crate) fn apply_travels(after: &mut Drawing, travels: &[FaceTravel]) -> Result<(), SchemaError> {
+    let moved: Vec<&FaceTravel> = travels.iter().filter(|t| t.lines > 0).collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let writes: Vec<(Id, Polyline2)> = moved.iter().map(|t| (t.entity_id, t.geometry.clone())).collect();
     write_travelled(after, &writes)?;
+    let shifts: Vec<(Id, Vec<usize>)> = moved.iter().filter(|t| !t.inserted.is_empty()).map(|t| (t.entity_id, t.inserted.clone())).collect();
     shift_past_connectors(after, &shifts)?;
-    Ok((writes.into_iter().map(|(id, _)| id).collect(), unreachable))
+    reseat(after, &moved.iter().map(|t| t.entity_id).collect())
+}
+
+/// Puts each end of every link touching a `moved` entity back on its crossing. A slide changes a
+/// segment's length, so a stored param drifts off the crossing, and with both ends drifting a live
+/// link reads as broken. An end moves only when the marker its partner makes in its view lies on its
+/// own segment (within a link's slack) and it is not there already.
+fn reseat(after: &mut Drawing, moved: &BTreeSet<Id>) -> Result<(), SchemaError> {
+    let seats: Vec<(Id, Option<f64>, Option<f64>)> = {
+        let p = DrawingProject::new(after)?;
+        let entities = entity_map(&p);
+        let mut markers: BTreeMap<Id, Vec<Marker>> = BTreeMap::new();
+        let mut seats = Vec::new();
+        for link in p.document().links.iter().filter(|l| moved.contains(&l.a.entity_id) || moved.contains(&l.b.entity_id)) {
+            let mut seat = |end: &LinkAnchor, source: &LinkAnchor| -> Result<Option<f64>, SchemaError> {
+                let Some((view, Some(poly))) = entities.get(&end.entity_id) else { return Ok(None) };
+                let Some(seg) = resolved_segments(poly).into_iter().nth(end.segment_index) else { return Ok(None) };
+                if !markers.contains_key(view) {
+                    markers.insert(*view, compute_link_markers_for_view(&p, *view).map_err(derivation_error)?);
+                }
+                let at = point_at_param(&seg, end.segment_param);
+                // An arc can cross twice: the crossing nearest where the end was.
+                let nearest = markers
+                    .get(view)
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m.source_entity_id == source.entity_id && m.source_segment_index == source.segment_index)
+                    .map(|m| (closest_point_on_segment(&seg, m.position), (m.position.x - at.x).hypot(m.position.y - at.y)))
+                    .filter(|(c, _)| c.distance <= marker_reach())
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                Ok(nearest.filter(|(_, off)| *off > TOLERANCE.coincidence_mm).map(|(c, _)| c.t))
+            };
+            let (a, b) = (seat(&link.a, &link.b)?, seat(&link.b, &link.a)?);
+            if a.is_some() || b.is_some() {
+                seats.push((link.id, a, b));
+            }
+        }
+        seats
+    };
+    if seats.is_empty() {
+        return Ok(());
+    }
+    let mut doc = read_document(after)?;
+    for link in &mut doc.links {
+        let Some((_, a, b)) = seats.iter().find(|(id, _, _)| *id == link.id) else { continue };
+        link.a.segment_param = a.unwrap_or(link.a.segment_param);
+        link.b.segment_param = b.unwrap_or(link.b.segment_param);
+    }
+    write_document(after, &doc)
 }
 
 /// T573: moves each link end on a travelled partner up by one per connector inserted at or below
-/// its running index (ascending walk), param unchanged — the vertices moved too, so step 0d's
-/// subsequence detection cannot see the insertion. Writes the document once, only if needed.
+/// its running index, param unchanged — the vertices moved too, so step 0d's subsequence detection
+/// cannot see the insertion. Writes the document once, only if needed.
 fn shift_past_connectors(after: &mut Drawing, shifts: &[(Id, Vec<usize>)]) -> Result<(), SchemaError> {
     if shifts.is_empty() {
         return Ok(());
@@ -297,12 +395,7 @@ fn shift_past_connectors(after: &mut Drawing, shifts: &[(Id, Vec<usize>)]) -> Re
     for link in &mut doc.links {
         for end in [&mut link.a, &mut link.b] {
             let Some((_, inserted)) = shifts.iter().find(|(id, _)| *id == end.entity_id) else { continue };
-            let mut index = end.segment_index;
-            for &k in inserted {
-                if index >= k {
-                    index += 1;
-                }
-            }
+            let index = index_past_connectors(end.segment_index, inserted);
             if index != end.segment_index {
                 end.segment_index = index;
                 changed = true;
@@ -317,7 +410,7 @@ fn shift_past_connectors(after: &mut Drawing, shifts: &[(Id, Vec<usize>)]) -> Re
 
 /// Writes each travelled partner's new geometry into `after`, keeping the entity's handle, layer
 /// and `ext`; an LWPOLYLINE's corner tags are re-derived from the new geometry.
-pub(crate) fn write_travelled(after: &mut Drawing, writes: &[(Id, Polyline2)]) -> Result<(), SchemaError> {
+fn write_travelled(after: &mut Drawing, writes: &[(Id, Polyline2)]) -> Result<(), SchemaError> {
     for (id, geometry) in writes {
         let (kind, _) = from_polyline(geometry);
         // The corner tags go with the geometry, so `ext` never disagrees with what was written.
@@ -651,7 +744,7 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
     drop(before_project);
 
     // 0: travel, before anything reads `after`.
-    (report.travelled, report.unreachable) = travel(&before_entities, after, travel_set)?;
+    travel(&before_entities, after, travel_set, &mut report)?;
     // 0b: re-anchor ends whose entity was replaced by pieces, before step 1 would drop them.
     report.reanchored = reanchor(&before_entities, after)?;
     // 0d: vertex inserts, removals and reversals on the same handle keep anchors on their segments.
@@ -749,7 +842,7 @@ pub fn link_observer(s: &mut Session, before: &Arc<Drawing>) {
     let travel_set: Vec<Id> = s.travel().into_iter().map(Id).collect();
     match maintain_links(before, &mut after, &now(), &travel_set) {
         Ok(report) => {
-            for line in report.unreachable_lines() {
+            for line in report.links_line().into_iter().chain(report.unreachable_lines()) {
                 s.echo(line);
             }
             if !report.is_empty()

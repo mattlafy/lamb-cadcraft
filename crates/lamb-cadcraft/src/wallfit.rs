@@ -18,13 +18,12 @@ use cadcraft_doc::{Drawing, EntityKind, Handle, Line};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result as EngineResult, Session, Step};
 use cadcraft_geom::Vec2;
 use lamb_core::derivation::assembly::{FaceRef, WidthConflict};
-use lamb_core::derivation::read::ProjectRead;
-use lamb_core::derivation::travel::travel_segment_move;
+use lamb_core::derivation::travel::{FaceWalk, SegmentMove, travel_faces};
 use lamb_core::derivation::wall_spaces::outside_on_left;
 use lamb_core::derivation::walls::RunCurve;
+use lamb_core::geometry::Point2;
 use lamb_core::geometry::intersect::infinite_line_intersect;
 use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::geometry::{Point2, Polyline2};
 use lamb_core::model::Id;
 use serde_json::{Value, json};
 
@@ -32,7 +31,7 @@ use crate::assembly::{RunAssembly, assembly_lines, check_wall_view};
 use crate::commands::{id_value, other};
 use crate::detailref::{DetailRefKind, detail_reference};
 use crate::detailtags::{edited_wall_view, graph_and_sides};
-use crate::maintain::write_travelled;
+use crate::maintain::apply_travels;
 use crate::project::DrawingProject;
 use crate::wallrun::wall_view_or_refuse;
 
@@ -249,9 +248,8 @@ pub fn wall_fit_holding(d: &mut Drawing, plan: Id, only: Option<&[usize]>, hold:
     wall_fit_travelling(d, plan, only, hold).map(|(fitted, _)| fitted)
 }
 
-/// [`wall_fit_holding`], returning also the entity ids of the linked partners that travelled with
-/// their moved faces.
-fn wall_fit_travelling(d: &mut Drawing, plan: Id, only: Option<&[usize]>, hold: Hold) -> Result<(Vec<usize>, Vec<Id>), String> {
+/// [`wall_fit_holding`], returning also what travelled with its moved faces.
+fn wall_fit_travelling(d: &mut Drawing, plan: Id, only: Option<&[usize]>, hold: Hold) -> Result<(Vec<usize>, FaceWalk), String> {
     let plan = plan_moves(d, plan, only, hold)?;
     for m in &plan.moves {
         apply(d, m)?;
@@ -259,40 +257,27 @@ fn wall_fit_travelling(d: &mut Drawing, plan: Id, only: Option<&[usize]>, hold: 
     for e in &plan.ends {
         apply_end(d, e)?;
     }
-    let writes = linked_travel(d, &plan.moves)?;
-    write_travelled(d, &writes).map_err(|e| e.to_string())?;
-    Ok((plan.fitted, writes.into_iter().map(|(id, _)| id).collect()))
+    let walk = linked_travel(d, &plan)?;
+    apply_travels(d, &walk.moved).map_err(|e| e.to_string())?;
+    Ok((plan.fitted, walk))
 }
 
-/// The new geometry of every partner linked to a moved face segment, slid by that segment's move
-/// (`travel_segment_move`) on the already-moved drawing `d`. Each partner travels at most once
-/// (first move, then `doc.links` order); a partner that is itself a moved face, or an unaccepted AI
-/// line, never travels. A partial slide (`unreachable`) is still returned; the link re-check
-/// decides stale.
-fn linked_travel(d: &Drawing, moves: &[Move]) -> Result<Vec<(Id, Polyline2)>, String> {
+/// Every line drawn on a face the fit moved, in every view its links reach (`travel_faces`), on the
+/// already-moved drawing `d`: a wall fit always carries its links. No entity the fit itself changed
+/// travels. A partial slide is still returned; the link re-check decides what broke.
+fn linked_travel(d: &Drawing, plan: &Plan) -> Result<FaceWalk, String> {
     let p = DrawingProject::new(d).map_err(|e| e.to_string())?;
-    let mut writes: Vec<(Id, Polyline2)> = Vec::new();
-    for m in moves {
+    let mut moves: Vec<SegmentMove> = Vec::new();
+    for m in &plan.moves {
         let id = Id(m.handle.0);
-        for link in &p.document().links {
-            for (mine, other) in [(&link.a, &link.b), (&link.b, &link.a)] {
-                if mine.entity_id != id || mine.segment_index != m.segment {
-                    continue;
-                }
-                if moves.iter().any(|o| Id(o.handle.0) == other.entity_id) || writes.iter().any(|(w, _)| *w == other.entity_id) {
-                    continue;
-                }
-                if p.entity(other.entity_id).and_then(|e| e.ai_origin).is_some_and(|o| !o.accepted) {
-                    continue;
-                }
-                let Some(t) = travel_segment_move(&p, link, mine, Point2 { x: m.dx, y: m.dy })? else { continue };
-                if t.entity_id == other.entity_id {
-                    writes.push((t.entity_id, t.geometry));
-                }
-            }
+        if let Some(same) = moves.iter_mut().find(|s| s.entity_id == id && s.segment_index == m.segment) {
+            same.delta = Point2 { x: same.delta.x + m.dx, y: same.delta.y + m.dy };
+        } else {
+            moves.push(SegmentMove { entity_id: id, segment_index: m.segment, delta: Point2 { x: m.dx, y: m.dy } });
         }
     }
-    Ok(writes)
+    let changed = |id: Id| plan.moves.iter().map(|m| m.handle).chain(plan.ends.iter().map(|e| e.handle)).any(|h| Id(h.0) == id);
+    Ok(travel_faces(&p, &moves, |_| true, changed))
 }
 
 /// The face moves and end follow-ups [`wall_fit_holding`] would make, with the fitted run indices,
@@ -422,10 +407,12 @@ pub fn wallfit(s: &mut Session, p: &Value) -> EngineResult<Value> {
         s.echo("No width conflicts: every detailed wall matches its detail.".to_string());
         return Ok(json!({ "fitted": [], "hold": hold.name(), "travelled": [] }));
     }
-    let (fitted, travelled) = wall_fit_travelling(s.doc_mut()?, plan, only.as_deref(), hold).map_err(other)?;
-    let moved = if travelled.is_empty() { String::new() } else { format!(", {} linked lines moved", travelled.len()) };
-    s.echo(format!("{} runs fitted, {} holds{moved}", fitted.len(), hold.name()));
-    let travelled: Vec<Value> = travelled.iter().map(|id| json!(format!("{:X}", id.0))).collect();
+    let (fitted, walk) = wall_fit_travelling(s.doc_mut()?, plan, only.as_deref(), hold).map_err(other)?;
+    let lines: usize = walk.moved.iter().map(|t| t.lines).sum();
+    let moved = if lines == 0 { String::new() } else { format!(", {lines} linked lines moved") };
+    let held = if walk.held.is_empty() { String::new() } else { format!(", {} linked lines held", walk.held.len()) };
+    s.echo(format!("{} runs fitted, {} holds{moved}{held}", fitted.len(), hold.name()));
+    let travelled: Vec<Value> = walk.moved.iter().filter(|t| t.lines > 0).map(|t| json!(format!("{:X}", t.entity_id.0))).collect();
     Ok(json!({ "fitted": fitted, "hold": hold.name(), "travelled": travelled }))
 }
 

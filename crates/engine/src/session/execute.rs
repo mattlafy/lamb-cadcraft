@@ -1,3 +1,5 @@
+use cadcraft_doc::Handle;
+
 use super::{Arc, Drawing, EngineError, Result, Session, Snapshot, Value, cmd, find_command};
 
 impl Session {
@@ -8,7 +10,27 @@ impl Session {
     /// The command itself is guarded below, where its own panic can be told apart. This guard is
     /// for everything around it: the passes after a command (constraints, associativity, groups)
     /// are as able to panic as the command, and a panic there restores the drawing the same way.
+    ///
+    /// `"carryLinks": true` beside `"handles"` runs it as if a crossing box had selected those
+    /// handles: the registered box observer ([`crate::travel`]) seeds the travel set for this one
+    /// command, and the set the session had comes back after it.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let handles = params.get("handles").and_then(Value::as_array).filter(|_| params.get("carryLinks") == Some(&Value::Bool(true)));
+        let (Some(handles), Some(observer)) = (handles, crate::travel::box_observer()) else {
+            return self.execute_unwinding(id, params);
+        };
+        let handles: Vec<Handle> = handles.iter().filter_map(|h| Handle::parse_hex(h.as_str()?)).collect();
+        let (held, uid) = (self.travel(), self.state().ok().map(|s| s.uid));
+        observer(self, &handles, true);
+        let result = self.execute_unwinding(id, params);
+        if let Some(st) = self.docs.iter_mut().find(|d| Some(d.uid) == uid) {
+            st.set_travel_ids(held);
+            st.drop_travel_if_unselected();
+        }
+        result
+    }
+
+    fn execute_unwinding(&mut self, id: &str, params: &Value) -> Result<Value> {
         let before = self.state().ok().map(|s| (s.doc.clone(), s.selection.clone(), s.uid));
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute_guarded(id, params))) {
             Ok(r) => r,

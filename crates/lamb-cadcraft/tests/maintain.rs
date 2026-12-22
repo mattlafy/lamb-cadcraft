@@ -1765,3 +1765,267 @@ fn an_edit_away_from_a_marker_adds_no_link() -> R {
     assert_eq!(links(&m.s)?, before);
     Ok(())
 }
+
+// ------------------------------------------ LAMB T752: a carried link moves the whole face --
+
+type Pts<'a> = &'a [[f64; 2]];
+
+/// Placed views in global coordinates: `plans` are (cut elevation, lines), `sections` (cut line
+/// from, to, lines in (u, z)); the views are named P0.., S0... `links` join (view name, line,
+/// segment) pairs, each end's param where the caller puts it.
+type LinkEnd = (&'static str, usize, usize, f64);
+fn building(
+    plans: &[(f64, &[Pts<'_>])],
+    sections: &[([f64; 2], [f64; 2], &[Pts<'_>])],
+    links: &[(LinkEnd, LinkEnd)],
+) -> Result<Drawing, Box<dyn std::error::Error>> {
+    let ident = json!({"originX": 0, "originY": 0, "rotation": 0});
+    let pt = |p: &[f64; 2]| json!({"x": p[0], "y": p[1]});
+    let id = |view: &str, i: usize| -> u64 {
+        let n: u64 = view[1..].parse().expect("view number");
+        100 * (n + if view.starts_with('P') { 1 } else { 11 }) + i as u64
+    };
+    let ents = |view: &str, view_id: u64, lines: &[Pts<'_>]| {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, pts)| {
+                json!({"id": id(view, i), "layerId": "layer-0", "role": "cut", "viewId": view_id, "geometry": {"kind": "polyline", "geometry": {
+                    "closed": pts.first() == pts.last(), "start": pt(&pts[0]), "segments": pts[1..].iter().map(|p| json!({"bulge": 0, "to": pt(p)})).collect::<Vec<_>>()}}})
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut views = Vec::new();
+    for (i, (cut, lines)) in plans.iter().enumerate() {
+        let (name, view_id) = (format!("P{i}"), 1 + i as u64);
+        views.push(json!({"id": view_id, "kind": "plan", "name": name, "entities": ents(&name, view_id, lines),
+            "placement": {"kind": "plan", "cutElevation": cut, "levelId": 41, "transform": ident}}));
+    }
+    for (i, (from, to, lines)) in sections.iter().enumerate() {
+        let (name, view_id) = (format!("S{i}"), 11 + i as u64);
+        views.push(json!({"id": view_id, "kind": "vertical", "intent": "section", "name": name, "entities": ents(&name, view_id, lines),
+            "placement": {"kind": "vertical", "hostViewId": 1, "transform": ident,
+                "cutLine": {"closed": false, "start": pt(from), "segments": [{"bulge": 0, "to": pt(to)}]}}}));
+    }
+    let end = |(view, i, seg, t): LinkEnd| json!({"entityId": id(view, i), "segmentIndex": seg, "segmentParam": t});
+    let links: Vec<_> = links
+        .iter()
+        .zip(31u64..)
+        .map(|(&(a, b), id)| {
+            json!({"a": end(a), "b": end(b), "createdAt": "2026-01-01T00:00:00.000Z", "createdBy": {"kind": "user", "userId": "t"}, "id": id, "origin": "automatic"})
+        })
+        .collect();
+    let project: Project = serde_json::from_value(json!({
+        "commandLog": [], "name": "T752", "patterns": {}, "schemaVersion": 3, "levels": [],
+        "defaults": {"defaultCutHeightMm": 1000, "defaultFloorToFloorMm": 3000, "defaultSurfaceDepthMm": 2700,
+            "defaultSurfaceHeightMm": 2700, "dimTextHeightPaperMm": 3, "plotScale": 50, "units": "mm"},
+        "layers": [{"color": "#d0d0d0", "defaultRole": "cut", "id": "layer-0", "lineweight": 0.25, "locked": false, "name": "0", "visible": true}],
+        "links": links, "views": views
+    }))?;
+    let d = project_to_drawing(&project)?.0;
+    let p = DrawingProject::new(&d)?;
+    for l in p.document().links.iter() {
+        assert!(link_still_coincides(&p, l)?, "fixture link holds: {l:?}");
+    }
+    Ok(d.clone())
+}
+
+/// View `name` and its line `i`.
+fn named(s: &Session, name: &str, i: usize) -> Result<(Id, Id), Box<dyn std::error::Error>> {
+    let p = DrawingProject::new(s.doc()?)?;
+    let v = p.views().find(|v| v.name == name).ok_or("no such view")?;
+    let e = p.entities(v.id).nth(i).ok_or("no such line")?.id;
+    Ok((v.id, e))
+}
+
+/// The vertices of line `i` of view `name`, rounded to a thousandth.
+fn vertices(s: &Session, name: &str, i: usize) -> Result<Vec<[f64; 2]>, Box<dyn std::error::Error>> {
+    let r = |v: f64| (v * 1e3).round() / 1e3 + 0.0;
+    let g = poly(s.doc()?, named(s, name, i)?.1)?;
+    Ok(std::iter::once(g.start).chain(g.segments.iter().map(|x| x.to)).map(|p| [r(p.x), r(p.y)]).collect())
+}
+
+fn opened(d: Drawing) -> Session {
+    register();
+    let mut s = Session::new();
+    s.open_drawing(d, "t752", None);
+    install_link_maintenance(&mut s);
+    s
+}
+
+/// MOVE of lines `which` of view `name`, every link on them carried or none; the `Links:` echo.
+fn move_lines(s: &mut Session, name: &str, which: &[usize], delta: [f64; 2], carry: bool) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let (view, _) = named(s, name, 0)?;
+    let ids = which.iter().map(|&i| named(s, name, i).map(|n| n.1)).collect::<Result<Vec<_>, _>>()?;
+    s.execute("editview", &json!({"viewId": view.0}))?;
+    let mark = s.log_mark();
+    let travel = links(s)?.iter().filter(|l| carry && ids.iter().any(|e| on(l, *e))).map(|l| l.id.0).collect();
+    s.set_travel(travel);
+    s.execute("move", &json!({"handles": ids.iter().map(|e| hex(*e)).collect::<Vec<_>>(), "delta": delta}))?;
+    Ok(s.log_since(mark).iter().find(|l| l.starts_with("Links: ")).cloned())
+}
+
+fn every_link_holds(s: &Session, count: usize) -> R {
+    let p = DrawingProject::new(s.doc()?)?;
+    assert_eq!(p.document().links.len(), count);
+    for l in &p.document().links {
+        assert!(link_still_coincides(&p, l)?, "{l:?}");
+    }
+    Ok(())
+}
+
+/// Closed: its last point is its first.
+const ROOM: [[f64; 2]; 5] = [[1000.0, 1000.0], [6000.0, 1000.0], [6000.0, 4000.0], [1000.0, 4000.0], [1000.0, 1000.0]];
+
+/// One room on two storeys (cuts 1000 and 4000); S0 through both, S1 linked to the upper plan only.
+fn two_storeys() -> Result<Session, Box<dyn std::error::Error>> {
+    let tall: Pts<'_> = &[[1000.0, 0.0], [1000.0, 6000.0], [6000.0, 6000.0], [6000.0, 0.0]];
+    let (left, right): (Pts<'_>, Pts<'_>) = (&[[1000.0, 3500.0], [1000.0, 6500.0]], &[[6000.0, 3500.0], [6000.0, 6500.0]]);
+    let t = |y: f64| (y - 1000.0) / 3000.0;
+    Ok(opened(building(
+        &[(1000.0, &[&ROOM]), (4000.0, &[&ROOM])],
+        &[([0.0, 2000.0], [9000.0, 2000.0], &[tall]), ([0.0, 3000.0], [9000.0, 3000.0], &[left, right])],
+        &[
+            (("P0", 0, 3, 1.0 - t(2000.0)), ("S0", 0, 0, 1.0 / 6.0)),
+            (("P0", 0, 1, t(2000.0)), ("S0", 0, 2, 5.0 / 6.0)),
+            (("P1", 0, 3, 1.0 - t(2000.0)), ("S0", 0, 0, 4.0 / 6.0)),
+            (("P1", 0, 1, t(2000.0)), ("S0", 0, 2, 2.0 / 6.0)),
+            (("P1", 0, 3, 1.0 - t(3000.0)), ("S1", 0, 0, 0.5 / 3.0)),
+            (("P1", 0, 1, t(3000.0)), ("S1", 1, 0, 0.5 / 3.0)),
+        ],
+    )?))
+}
+
+fn shifted(pts: Pts<'_>, dx: f64) -> Vec<[f64; 2]> {
+    pts.iter().map(|p| [p[0] + dx, p[1]]).collect()
+}
+
+#[test]
+fn a_carried_wall_moves_its_face_in_every_linked_view() -> R {
+    let mut s = two_storeys()?;
+    let original = links(&s)?;
+    let echo = move_lines(&mut s, "P0", &[0], [100.0, 0.0], true)?;
+    assert_eq!(vertices(&s, "S0", 0)?, [[1100.0, 0.0], [1100.0, 6000.0], [6100.0, 6000.0], [6100.0, 0.0]]);
+    assert_eq!(vertices(&s, "P1", 0)?, shifted(&ROOM, 100.0), "the upper wall");
+    assert_eq!(vertices(&s, "S1", 0)?, [[1100.0, 3500.0], [1100.0, 6500.0]]);
+    assert_eq!(vertices(&s, "S1", 1)?, [[6100.0, 3500.0], [6100.0, 6500.0]]);
+    every_link_holds(&s, 6)?;
+    assert_eq!(links(&s)?.iter().map(|l| l.id).collect::<Vec<_>>(), original.iter().map(|l| l.id).collect::<Vec<_>>());
+    assert_eq!(echo.as_deref(), Some("Links: 6 lines moved in 3 views"));
+    s.undo()?;
+    for (v, i) in [("P0", 0), ("P1", 0)] {
+        assert_eq!(vertices(&s, v, i)?, ROOM, "one undo restores {v}");
+    }
+    assert_eq!(vertices(&s, "S1", 0)?, [[1000.0, 3500.0], [1000.0, 6500.0]]);
+    assert_eq!(links(&s)?, original);
+
+    let echo = move_lines(&mut s, "P0", &[0], [100.0, 0.0], false)?;
+    assert_eq!(vertices(&s, "P1", 0)?, ROOM);
+    assert_eq!(vertices(&s, "S0", 0)?[0], [1000.0, 0.0]);
+    every_link_holds(&s, 4)?;
+    assert_eq!(echo.as_deref(), Some("Links: 2 links broken (select their circles to carry them)"));
+    Ok(())
+}
+
+#[test]
+fn execute_carries_links_only_when_asked() -> R {
+    let mut s = two_storeys()?;
+    let (view, wall) = named(&s, "P0", 0)?;
+    s.execute("editview", &json!({"viewId": view.0}))?;
+    s.execute("move", &json!({"handles": [hex(wall)], "delta": [100, 0]}))?;
+    assert_eq!(vertices(&s, "P1", 0)?, ROOM);
+    assert_eq!(links(&s)?.len(), 4);
+    s.undo()?;
+    s.execute("move", &json!({"handles": [hex(wall)], "delta": [100, 0], "carryLinks": true}))?;
+    assert_eq!(vertices(&s, "P1", 0)?, shifted(&ROOM, 100.0));
+    assert_eq!(vertices(&s, "S1", 1)?, [[6100.0, 3500.0], [6100.0, 6500.0]]);
+    every_link_holds(&s, 6)?;
+    assert!(s.travel().is_empty(), "the set was for that one command");
+    s.execute("move", &json!({"handles": [hex(wall)], "delta": [100, 0]}))?;
+    assert_eq!(vertices(&s, "P1", 0)?, shifted(&ROOM, 100.0), "not carried again");
+    Ok(())
+}
+
+#[test]
+fn a_sloped_section_line_carries_its_plan_wall_up_and_across() -> R {
+    let d = building(
+        &[(1000.0, &[&[[5000.0, -3000.0], [5000.0, 3000.0]]])],
+        &[([0.0, 0.0], [9000.0, 0.0], &[&[[4000.0, 0.0], [6000.0, 2000.0]]])],
+        &[(("P0", 0, 0, 0.5), ("S0", 0, 0, 0.5))],
+    )?;
+    let mut s = opened(d);
+    for (delta, x) in [([0.0, 100.0], 4900.0), ([100.0, 0.0], 5100.0)] {
+        move_lines(&mut s, "S0", &[0], delta, true)?;
+        assert_eq!(vertices(&s, "P0", 0)?, [[x, -3000.0], [x, 3000.0]], "{delta:?}");
+        every_link_holds(&s, 1)?;
+        s.undo()?;
+    }
+    Ok(())
+}
+
+/// A 45° wall y = x - 3000 on two plans; S0 along X at y = 2000 joins them, S1 along Y at x = 4000
+/// is linked to the upper one. Moved 100 across itself, every crossing moves 141.421.
+#[test]
+fn an_oblique_wall_carries_the_plan_above_and_its_section() -> R {
+    let wall: Pts<'_> = &[[3000.0, 0.0], [7000.0, 4000.0]];
+    let d = building(
+        &[(1000.0, &[wall]), (4000.0, &[wall])],
+        &[
+            ([0.0, 2000.0], [9000.0, 2000.0], &[&[[5000.0, 0.0], [5000.0, 6000.0]]]),
+            ([4000.0, 0.0], [4000.0, 9000.0], &[&[[1000.0, 3000.0], [1000.0, 5000.0]]]),
+        ],
+        &[(("P0", 0, 0, 0.5), ("S0", 0, 0, 1.0 / 6.0)), (("P1", 0, 0, 0.5), ("S0", 0, 0, 4.0 / 6.0)), (("P1", 0, 0, 0.25), ("S1", 0, 0, 0.5))],
+    )?;
+    let mut s = opened(d);
+    let k = 100.0 / 2f64.sqrt();
+    move_lines(&mut s, "P0", &[0], [-k, k], true)?;
+    for p in vertices(&s, "P1", 0)? {
+        assert!((p[1] - (p[0] - 3000.0) - 2.0 * k).abs() < 0.01, "{p:?}");
+    }
+    assert_eq!(vertices(&s, "S0", 0)?[0], [4858.579, 0.0]);
+    assert_eq!(vertices(&s, "S1", 0)?[0], [1141.421, 3000.0]);
+    every_link_holds(&s, 3)
+}
+
+/// The upper wall is on two faces: a plumb wall's (through S0), which a move along it leaves still,
+/// and a 45° wall's (through S1), which the same move shifts by -100.
+#[test]
+fn a_line_two_faces_would_move_differently_is_held() -> R {
+    let d = building(
+        &[(1000.0, &[&[[5000.0, 1000.0], [5000.0, 2500.0]], &[[4500.0, 2500.0], [5500.0, 3500.0]]]), (4000.0, &[&[[5000.0, 0.0], [5000.0, 5000.0]]])],
+        &[
+            ([0.0, 2000.0], [9000.0, 2000.0], &[&[[5000.0, 0.0], [5000.0, 6000.0]]]),
+            ([0.0, 3000.0], [9000.0, 3000.0], &[&[[5000.0, 0.0], [5000.0, 6000.0]]]),
+        ],
+        &[
+            (("P0", 0, 0, 2.0 / 3.0), ("S0", 0, 0, 1.0 / 6.0)),
+            (("P0", 1, 0, 0.5), ("S1", 0, 0, 1.0 / 6.0)),
+            (("P1", 0, 0, 0.4), ("S0", 0, 0, 4.0 / 6.0)),
+            (("P1", 0, 0, 0.6), ("S1", 0, 0, 4.0 / 6.0)),
+        ],
+    )?;
+    let mut s = opened(d);
+    let echo = move_lines(&mut s, "P0", &[0, 1], [0.0, 100.0], true)?;
+    assert_eq!(vertices(&s, "P1", 0)?, [[5000.0, 0.0], [5000.0, 5000.0]], "held");
+    assert_eq!(vertices(&s, "S0", 0)?[0], [5000.0, 0.0]);
+    assert_eq!(vertices(&s, "S1", 0)?[0], [4900.0, 0.0]);
+    assert_eq!(echo.as_deref(), Some("Links: 1 line moved in 1 view; 1 held; 1 link broken (select its circle to carry it)"));
+    every_link_holds(&s, 3)
+}
+
+/// The upper plan's 45° wall and the section's wall under a sloped roof both change length as they
+/// slide, so both stored ends drift off the crossing: they are put back on it and the link lives.
+#[test]
+fn a_link_whose_two_ends_both_changed_length_survives() -> R {
+    let room: Pts<'_> = &[[1000.0, 1000.0], [4000.0, 1000.0], [7000.0, 4000.0], [7000.0, 6000.0], [1000.0, 6000.0], [1000.0, 1000.0]];
+    let d = building(
+        &[(1000.0, &[room]), (4000.0, &[room])],
+        &[([0.0, 2000.0], [9000.0, 2000.0], &[&[[5000.0, 0.0], [5000.0, 6000.0], [3000.0, 7000.0]]])],
+        &[(("P0", 0, 1, 1.0 / 3.0), ("S0", 0, 0, 1.0 / 6.0)), (("P1", 0, 1, 1.0 / 3.0), ("S0", 0, 0, 4.0 / 6.0))],
+    )?;
+    let mut s = opened(d);
+    move_lines(&mut s, "P0", &[0], [100.0, 0.0], true)?;
+    assert_eq!(vertices(&s, "S0", 0)?, [[5100.0, 0.0], [5100.0, 5950.0], [3000.0, 7000.0]]);
+    assert_eq!(vertices(&s, "P1", 0)?[1..3], [[4100.0, 1000.0], [7000.0, 3900.0]]);
+    every_link_holds(&s, 2)
+}
