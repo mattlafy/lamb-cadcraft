@@ -2,7 +2,7 @@
 //! drops exactly the erased entity's links, a non-rigid STRETCH off a crossing drops the link (a
 //! link exists only where its lines cross, LAMB T514), a line drawn through a hollow marker auto-links, an unlinked MOVE leaves links alone, and
 //! a rigidly moved linked segment carries its partner across views (travel) only when the link is
-//! in the selection's travel set — seeded by an idle crossing box, emptied by a window box or Esc —
+//! in the selection's travel set — the circles its selection boxes and clicks picked (LAMB T753), none after Esc —
 //! and is dropped otherwise, erasing a line never erases its partner, a marker fills in both views
 //! whichever segment of its source the link names, each in the command's own undo step — and a FILLET's virtual corner tag follows a PEDIT vertex insert (`corners`), and same-layer lines that come to meet at a marker link themselves unless unlinked or stacked (LAMB T598), and whatever an edit leaves alone at a marker links too (LAMB T650).
 //!
@@ -395,19 +395,18 @@ fn outside_the_travel_set_a_rigid_move_drops_the_link() -> R {
     Ok(())
 }
 
-/// T367, through real idle input in the plan: a right-to-left (crossing) box over the wall seeds
-/// the travel set with the wall's links, a left-to-right (window) box empties it, Esc clears it,
-/// and an interactive MOVE of a crossing-boxed wall carries the section partner — the set dies
-/// with the selection afterwards.
+/// T367, T753, through real idle input in the plan: a crossing box over the wall's circle puts its
+/// link in the travel set, Esc clears it, and an interactive MOVE carries the section partner — the
+/// set dies with the selection afterwards.
 #[test]
-fn a_crossing_box_seeds_the_travel_set() -> R {
+fn a_crossing_box_over_a_circle_carries_its_link() -> R {
     use cadcraft_engine::Input;
     use cadcraft_geom::Vec2;
 
     register();
     let (d, _, _) = project_to_drawing(&load("u-wall-two-sections")?)?;
-    let original = read_document(&d)?.links;
     let (link, plan_e, sec_e, plan_view) = crossbar(&d)?;
+    let at = markers_from(&d, plan_view, sec_e)?.into_iter().find(|m| m.filled).ok_or("no filled marker")?.position;
     let mut s = Session::new();
     s.open_drawing(d.clone(), "u-wall", None);
     install_link_maintenance(&mut s);
@@ -417,19 +416,12 @@ fn a_crossing_box_seeds_the_travel_set() -> R {
         s.idle_click(Vec2::new(b.0, b.1), false)?;
         Ok(())
     };
-    let crossing = |s: &mut Session| boxed(s, (5100.0, 100.0), (4900.0, -100.0));
+    let crossing = |s: &mut Session| boxed(s, (at.x + 10.0, at.y + 10.0), (at.x - 10.0, at.y - 10.0));
 
     crossing(&mut s)?;
     let sel = s.selection();
     assert!(sel.contains(&Handle(plan_e.0)), "the crossing box caught the wall: {sel:?}");
-    let expect: Vec<u64> = original.iter().filter(|l| sel.iter().any(|h| on(l, Id(h.0)))).map(|l| l.id.0).collect();
-    assert!(expect.contains(&link.id.0));
-    assert_eq!(s.travel(), expect, "every link on a swept entity");
-
-    boxed(&mut s, (4900.0, -100.0), (5100.0, 100.0))?;
-    assert!(s.travel().is_empty(), "a window box seeds none");
-    crossing(&mut s)?;
-    assert!(!s.travel().is_empty());
+    assert_eq!(s.travel(), vec![link.id.0], "the circle's link");
     s.cancel();
     assert!(s.selection().is_empty() && s.travel().is_empty(), "Esc clears");
 
@@ -2028,4 +2020,141 @@ fn a_link_whose_two_ends_both_changed_length_survives() -> R {
     assert_eq!(vertices(&s, "S0", 0)?, [[5100.0, 0.0], [5100.0, 5950.0], [3000.0, 7000.0]]);
     assert_eq!(vertices(&s, "P1", 0)?[1..3], [[4100.0, 1000.0], [7000.0, 3900.0]]);
     every_link_holds(&s, 2)
+}
+
+// ------------------------------- LAMB T753: a box picks circles, only they carry their links --
+
+/// Section line S0 (u = 5000) through a wall on each of two plans: links 31 at z = 1000 and 32 at
+/// z = 4000. The section is open, 6000 tall, so a circle's radius is 40.
+fn two_circles() -> Result<Session, Box<dyn std::error::Error>> {
+    let wall: Pts<'_> = &[[5000.0, 0.0], [5000.0, 4000.0]];
+    let mut s = opened(building(
+        &[(1000.0, &[wall]), (4000.0, &[wall])],
+        &[([0.0, 2000.0], [9000.0, 2000.0], &[&[[5000.0, 0.0], [5000.0, 6000.0]]])],
+        &[(("P0", 0, 0, 0.5), ("S0", 0, 0, 1.0 / 6.0)), (("P1", 0, 0, 0.5), ("S0", 0, 0, 4.0 / 6.0))],
+    )?);
+    let (view, _) = named(&s, "S0", 0)?;
+    s.execute("editview", &json!({"viewId": view.0}))?;
+    s.viewport_px = (3000.0, 2000.0);
+    let mut v = s.state()?.view();
+    v.height = 6000.0;
+    s.state_mut()?.set_view(v);
+    Ok(s)
+}
+
+type Corner = (f64, f64);
+/// Over the line's lower end and the lower circle, right to left.
+const LOW: (Corner, Corner) = ((5200.0, 1200.0), (4800.0, -200.0));
+/// Over the line between the circles.
+const BETWEEN: (Corner, Corner) = ((5200.0, 3000.0), (4800.0, 2000.0));
+/// The upper circle, right to left.
+const HIGH: (Corner, Corner) = ((5200.0, 4200.0), (4800.0, 3800.0));
+/// Round the whole line, left to right.
+const ROUND: (Corner, Corner) = ((4800.0, -200.0), (5200.0, 6200.0));
+
+fn idle_box(s: &mut Session, (a, b): (Corner, Corner), shift: bool) -> R {
+    use cadcraft_geom::Vec2;
+    assert!(s.begin_window(Vec2::new(a.0, a.1)));
+    s.idle_click(Vec2::new(b.0, b.1), shift)?;
+    Ok(())
+}
+
+fn points(s: &mut Session, at: &[Corner]) -> R {
+    for p in at {
+        s.input(cadcraft_engine::Input::Point(cadcraft_geom::Vec2::new(p.0, p.1)))?;
+    }
+    Ok(())
+}
+
+/// Where the walls of P0 and P1 are, and how many links are left.
+fn walls(s: &Session) -> Result<(f64, f64, usize), Box<dyn std::error::Error>> {
+    Ok((vertices(s, "P0", 0)?[0][0], vertices(s, "P1", 0)?[0][0], links(s)?.len()))
+}
+
+#[test]
+fn only_the_circles_a_box_takes_carry_their_walls() -> R {
+    for (bx, travel, after) in
+        [(LOW, vec![31], (5100.0, 5000.0, 1)), (BETWEEN, vec![], (5000.0, 5000.0, 0)), (ROUND, vec![31, 32], (5100.0, 5100.0, 2))]
+    {
+        let mut s = two_circles()?;
+        let line = Handle(named(&s, "S0", 0)?.1.0);
+        idle_box(&mut s, bx, false)?;
+        assert_eq!((s.selection(), s.travel()), (vec![line], travel.clone()), "idle {bx:?}");
+        s.start("move")?;
+        points(&mut s, &[(0.0, 0.0), (100.0, 0.0)])?;
+        assert!(s.running.is_none());
+        assert_eq!(walls(&s)?, after, "idle {bx:?}");
+        s.undo()?;
+        assert_eq!(walls(&s)?, (5000.0, 5000.0, 2), "one undo");
+
+        // Verb first: the same box at the prompt takes the same circles.
+        for command in ["move", "stretch"] {
+            s.start(command)?;
+            points(&mut s, &[bx.0, bx.1])?;
+            assert_eq!((s.selection(), s.travel()), (vec![line], travel.clone()), "{command} {bx:?}");
+            if command == "stretch" && bx != ROUND {
+                // Only the vertices inside the box would move.
+                s.cancel();
+                assert!(s.travel().is_empty());
+                continue;
+            }
+            s.input(cadcraft_engine::Input::Enter)?;
+            points(&mut s, &[(0.0, 0.0), (100.0, 0.0)])?;
+            assert!(s.running.is_none());
+            assert_eq!(walls(&s)?, after, "{command} {bx:?}");
+            s.undo()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn boxes_add_and_remove_circles() -> R {
+    let mut s = two_circles()?;
+    let line = Handle(named(&s, "S0", 0)?.1.0);
+    // A window round a circle but not its line selects nothing, so it picks no circle.
+    idle_box(&mut s, ((4800.0, 800.0), (5200.0, 1200.0)), false)?;
+    assert!(s.selection().is_empty() && s.travel().is_empty());
+    idle_box(&mut s, LOW, false)?;
+    // With the line selected, the same window picks the circle it encloses.
+    idle_box(&mut s, ((4800.0, 3800.0), (5200.0, 4200.0)), false)?;
+    assert_eq!((s.selection(), s.travel()), (vec![line], vec![31, 32]));
+    // Shift: a window round one circle takes it out and leaves the line; a crossing one takes both.
+    idle_box(&mut s, ((4800.0, 800.0), (5200.0, 1200.0)), true)?;
+    assert_eq!((s.selection(), s.travel()), (vec![line], vec![32]));
+    idle_box(&mut s, LOW, false)?;
+    assert_eq!(s.travel(), vec![32, 31]);
+    idle_box(&mut s, HIGH, true)?;
+    assert!(s.selection().is_empty() && s.travel().is_empty(), "no line left, no circle left");
+    idle_box(&mut s, LOW, false)?;
+    idle_box(&mut s, HIGH, false)?;
+    assert_eq!(s.travel(), vec![31, 32], "a second crossing box adds");
+    s.cancel();
+    assert!(s.selection().is_empty() && s.travel().is_empty(), "Esc");
+    // The edge of the drawn circle is what counts: 40 from its centre, not 41.
+    s.idle_click(cadcraft_geom::Vec2::new(5000.0, 2500.0), false)?;
+    for (gap, travel) in [(41.0, vec![]), (39.0, vec![31])] {
+        idle_box(&mut s, ((5200.0, 1200.0), (5000.0 + gap, 900.0)), false)?;
+        assert_eq!(s.travel(), travel, "{gap}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clicked_line_carries_only_the_circles_clicked_after_it() -> R {
+    use cadcraft_geom::Vec2;
+    for circle in [false, true] {
+        let mut s = two_circles()?;
+        s.idle_click(Vec2::new(5000.0, 2500.0), false)?;
+        assert_eq!(s.selection().len(), 1);
+        assert!(s.travel().is_empty(), "clicking a line picks no circle");
+        if circle {
+            s.idle_click(Vec2::new(5030.0, 1000.0), false)?;
+            assert_eq!(s.travel(), vec![31]);
+        }
+        s.start("move")?;
+        points(&mut s, &[(0.0, 0.0), (100.0, 0.0)])?;
+        assert_eq!(walls(&s)?, if circle { (5100.0, 5000.0, 1) } else { (5000.0, 5000.0, 0) });
+    }
+    Ok(())
 }

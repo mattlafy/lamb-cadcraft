@@ -11,8 +11,8 @@ impl Session {
     /// for everything around it: the passes after a command (constraints, associativity, groups)
     /// are as able to panic as the command, and a panic there restores the drawing the same way.
     ///
-    /// `"carryLinks": true` beside `"handles"` runs it as if a crossing box had selected those
-    /// handles: the registered box observer ([`crate::travel`]) seeds the travel set for this one
+    /// `"carryLinks": true` beside `"handles"` runs it with everything attached to those
+    /// handles: the registered box observer, told no box ([`crate::travel`]) seeds the travel set for this one
     /// command, and the set the session had comes back after it.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let handles = params.get("handles").and_then(Value::as_array).filter(|_| params.get("carryLinks") == Some(&Value::Bool(true)));
@@ -21,7 +21,7 @@ impl Session {
         };
         let handles: Vec<Handle> = handles.iter().filter_map(|h| Handle::parse_hex(h.as_str()?)).collect();
         let (held, uid) = (self.travel(), self.state().ok().map(|s| s.uid));
-        observer(self, &handles, true);
+        observer(self, &handles, None);
         let result = self.execute_unwinding(id, params);
         if let Some(st) = self.docs.iter_mut().find(|d| Some(d.uid) == uid) {
             st.set_travel_ids(held);

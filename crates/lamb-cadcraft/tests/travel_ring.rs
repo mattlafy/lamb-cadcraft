@@ -130,10 +130,14 @@ fn a_crossing_box_rings_its_links_and_a_marker_click_toggles_one() -> R {
     let (mut s, plan) = editing_plan()?;
     assert!(rings(&s, plan)?.values().all(|n| *n == 0), "no rings before a gather");
 
-    // Crossing box over the plan wall: the wall's links travel and their markers ring.
+    // Crossing box over the plan wall's filled markers: their links travel and they ring.
+    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for (m, _) in markers(&s, plan)?.iter().filter(|(m, _)| m.filled) {
+        (lo, hi) = (lo.min(Vec2::new(m.position.x, m.position.y)), hi.max(Vec2::new(m.position.x, m.position.y)));
+    }
     let g = overlays_generation();
-    assert!(s.begin_window(Vec2::new(5100.0, 100.0)));
-    s.idle_click(Vec2::new(4900.0, -100.0), false)?;
+    assert!(s.begin_window(Vec2::new(hi.x + 10.0, hi.y + 10.0)));
+    s.idle_click(Vec2::new(lo.x - 10.0, lo.y - 10.0), false)?;
     assert!(overlays_generation() > g, "the travel set redraws the overlays");
     let sel = s.selection();
     let seeded = s.travel();
