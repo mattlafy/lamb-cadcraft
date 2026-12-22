@@ -241,6 +241,11 @@ pub struct Session {
     /// ([`Session::input_object`]): a pick at exactly that point picks that object
     /// ([`Session::pick_object`]).
     pick_hint: Option<(Handle, Vec2)>,
+    /// A grip edit brings the links of what it moves along, rather than leaving them behind
+    /// (LAMB fork patch 19, [`Session::toggle_grip_links`]). Kept from one grip edit to the next.
+    pub grip_carries_links: bool,
+    /// The travel set the running grip edit put aside ([`travel::GripLinks`]).
+    grip_links: Option<travel::GripLinks>,
 }
 
 impl Default for Session {
@@ -311,6 +316,8 @@ impl Session {
             bars_shown: Default::default(),
             bars_request: Default::default(),
             pick_hint: None,
+            grip_carries_links: true,
+            grip_links: None,
         }
     }
 

@@ -1009,3 +1009,78 @@ fn a_grid_held_crosshair_takes_its_ink_from_the_paper_it_sits_on() {
     assert_eq!(ink, crate::theme::crosshair_color(t.paper), "the ink of the paper under the crosshair");
     assert_ne!(ink, crate::theme::crosshair_color(surround));
 }
+
+// LAMB (fork-only): T754
+/// Ctrl pressed and let go during a grip edit flips whether links come along; anything between the
+/// two, or no grip edit, and it does not. Ctrl held through the click still copies.
+#[test]
+fn a_ctrl_tap_flips_the_links_of_a_grip_edit_only() {
+    use egui::{Event, Modifiers};
+    fn no_links(_: &mut cadcraft_engine::Session, _: &[Handle], _: Option<cadcraft_engine::travel::SelBox>) {}
+    let _ = cadcraft_engine::travel::register_box_observer(no_links);
+    let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+    app.run("line", serde_json::json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+    app.session.zoom_extents().unwrap();
+    let line = app.session.doc().unwrap().model.handles()[0];
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut time = 0.0;
+    let mut frame = |app: &mut CadApp, events: Vec<Event>| {
+        time += 1.0;
+        touch_frame(app, &ctx, time, events);
+    };
+    frame(&mut app, Vec::new());
+    let at = app.canvas.xf.unwrap().to_screen(Vec2::new(4.0, 2.0));
+    frame(&mut app, vec![Event::PointerMoved(at)]);
+    let held = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let down = || Event::ModifiersChanged(held);
+    let up = || Event::ModifiersChanged(Modifiers::NONE);
+    let key = |pressed| Event::Key { key: egui::Key::K, physical_key: None, pressed, repeat: false, modifiers: held };
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: held };
+    let tap = |app: &mut CadApp, frame: &mut dyn FnMut(&mut CadApp, Vec<Event>), between: Vec<Event>| {
+        let before = app.session.grip_carries_links;
+        frame(app, vec![down()]);
+        assert_eq!(app.session.grip_carries_links, before, "nothing on the press");
+        frame(app, between);
+        frame(app, vec![up()]);
+        app.session.grip_carries_links != before
+    };
+
+    assert!(!tap(&mut app, &mut frame, Vec::new()), "no command");
+    app.session.cmdline("move").unwrap();
+    assert!(!tap(&mut app, &mut frame, Vec::new()), "MOVE");
+    app.session.cancel();
+
+    app.session.set_selection(vec![line]);
+    app.session.start_grip_edit(&[(line, 0)]).unwrap();
+    assert!(tap(&mut app, &mut frame, Vec::new()), "a tap flips");
+    assert!(app.session.prompt_text().contains("(links stay)"));
+    frame(&mut app, Vec::new());
+    assert!(!app.session.grip_carries_links, "once");
+    assert!(tap(&mut app, &mut frame, vec![Event::PointerMoved(at + vec2(3.0, 0.0))]), "the pointer may move");
+    frame(&mut app, vec![down(), up()]);
+    assert!(!app.session.grip_carries_links, "a tap within one frame");
+    frame(&mut app, vec![down(), up()]);
+
+    let wheel = wheel(egui::MouseWheelUnit::Line, 1.0, held);
+    for (what, between) in [
+        ("Ctrl+C", vec![Event::Copy]),
+        ("Ctrl+K", vec![key(true), key(false)]),
+        ("Ctrl+wheel", vec![wheel]),
+        ("Ctrl+Shift", vec![Event::ModifiersChanged(held | Modifiers::SHIFT), down()]),
+        ("losing the window", vec![Event::WindowFocused(false)]),
+    ] {
+        if app.session.running.is_none() {
+            app.session.start_grip_edit(&[(line, 0)]).unwrap();
+        }
+        assert!(!tap(&mut app, &mut frame, between), "{what}");
+    }
+    app.session.cancel();
+
+    app.session.set_selection(vec![line]);
+    app.session.start_grip_edit(&[(line, 0)]).unwrap();
+    frame(&mut app, vec![Event::WindowFocused(true), Event::PointerMoved(at)]);
+    let count = app.session.doc().unwrap().model.handles().len();
+    assert!(!tap(&mut app, &mut frame, vec![button(true), button(false)]), "Ctrl+click");
+    assert_eq!(app.session.doc().unwrap().model.handles().len(), count + 1, "it copies");
+}

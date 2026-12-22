@@ -584,6 +584,9 @@ impl Session {
                 if let Ok(st) = self.state_mut() {
                     st.restore_drawing(run.before.clone());
                 }
+                if run.id == "grip" {
+                    self.restore_grip_links();
+                }
                 self.echo(format!("Internal error in {id}: {m}"));
                 self.resume_suspended();
                 Err(EngineError::Internal(id, m))
@@ -608,6 +611,10 @@ impl Session {
                 st.selection = selection;
             }
             self.echo(format!("Internal error in {id}: {}", crate::guard::message(&*p)));
+        }
+        // LAMB fork patch 19: the observers have read the grip edit's travel set.
+        if id == "grip" {
+            self.restore_grip_links();
         }
     }
 
