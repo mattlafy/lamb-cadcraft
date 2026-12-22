@@ -15,7 +15,9 @@ use cadcraft_geom::Vec2;
 use cadcraft_render::{DPrim, DisplayList, Kind, Options, register_overlay_provider};
 use lamb_core::derivation::datums::compute_datum_lines_for_view;
 use lamb_core::derivation::linking::find_link_for_marker;
-use lamb_core::derivation::markers::{Marker, MarkerShape, compute_cut_lines_for_view, compute_markers_for_view, compute_plan_cut_lines_for_view};
+use lamb_core::derivation::markers::{
+    Marker, MarkerShape, compute_cut_lines_for_view, compute_link_markers_for_view, compute_plan_cut_lines_for_view,
+};
 use lamb_core::model::Id;
 
 use crate::project::DrawingProject;
@@ -66,7 +68,7 @@ pub(crate) fn marker_radius_at(view_height: f64) -> f64 {
 /// Semi-axes (along local X, along local Y) of a marker of radius `r`.
 pub(crate) fn semi_axes(shape: MarkerShape, r: f64) -> (f64, f64) {
     match shape {
-        MarkerShape::Circle => (r, r),
+        MarkerShape::Circle | MarkerShape::Diamond => (r, r),
         MarkerShape::Ellipse2 => (2.0 * r, r),
         MarkerShape::Ellipse5 => (5.0 * r, r),
     }
@@ -74,10 +76,14 @@ pub(crate) fn semi_axes(shape: MarkerShape, r: f64) -> (f64, f64) {
 
 fn outline(m: &Marker, r: f64) -> Vec<Vec2> {
     let (a, b) = semi_axes(m.shape, r);
+    let c = m.position;
+    if m.shape == MarkerShape::Diamond {
+        return vec![Vec2::new(c.x + a, c.y), Vec2::new(c.x, c.y + b), Vec2::new(c.x - a, c.y), Vec2::new(c.x, c.y - b)];
+    }
     (0..MARKER_SEGMENTS)
         .map(|i| {
             let t = std::f64::consts::TAU * i as f64 / MARKER_SEGMENTS as f64;
-            Vec2::new(m.position.x + a * t.cos(), m.position.y + b * t.sin())
+            Vec2::new(c.x + a * t.cos(), c.y + b * t.sin())
         })
         .collect()
 }
@@ -110,7 +116,7 @@ pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
     append_list(&mut list, crate::outside::draw(d, space, opts));
     append_list(&mut list, crate::asmview::draw(d, space, opts));
     let Some((dp, id)) = view_of(d, space) else { return list };
-    let Ok(markers) = compute_markers_for_view(&dp, id) else { return list };
+    let Ok(markers) = compute_link_markers_for_view(&dp, id) else { return list };
     let Ok(cuts) = compute_cut_lines_for_view(&dp, id) else { return list };
     let plan_cuts = compute_plan_cut_lines_for_view(&dp, id);
     let datums = compute_datum_lines_for_view(&dp, id).unwrap_or_default();
@@ -196,7 +202,7 @@ pub fn lamb_snaps(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmod
     }
     let mut hits = underlay::snaps(d, space, cursor, aperture, osmode);
     let Some((dp, id)) = view_of(d, space) else { return hits };
-    let Ok(markers) = compute_markers_for_view(&dp, id) else { return hits };
+    let Ok(markers) = compute_link_markers_for_view(&dp, id) else { return hits };
     hits.extend(markers.iter().map(|m| Vec2::new(m.position.x, m.position.y)).filter(|p| p.dist(cursor) <= aperture).map(|point| SnapHit {
         point,
         mode: 0,
@@ -223,4 +229,71 @@ pub fn register_providers() -> Result<(), &'static str> {
         crate::rounding::register()?;
         cadcraft_doc::register_model_hidden(crate::views::model_hidden)
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::schedule::tests::{elevation, layer, window_south};
+    use cadcraft_engine::Session;
+    use lamb_core::derivation::markers::compute_seen_markers_for_vertical_view;
+    use lamb_core::derivation::read::ProjectRead;
+    use serde_json::json;
+
+    type T<X> = std::result::Result<X, Box<dyn std::error::Error>>;
+
+    /// `window_south` cut at 1200 with a WALL-EXT cap (2000,0)-(2000,200) and the South elevation
+    /// along y = -1000, edited. Returns (session, plan, elevation, cap, the cap's seen marker).
+    pub(crate) fn seen_cap() -> T<(Session, Id, Id, Id, Vec2)> {
+        let (mut s, plan) = window_south()?;
+        s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": 1200 }))?;
+        layer(&mut s, "WALL-EXT")?;
+        let cap = upright(&mut s, Vec2::new(2000.0, 0.0), 0.0, 200.0)?;
+        let elev = elevation(&mut s, plan, "South", (-500.0, -1000.0), (5500.0, -1000.0))?;
+        s.execute("editview", &json!({ "viewId": elev.0 }))?;
+        let at = {
+            let dp = DrawingProject::new(s.doc()?)?;
+            let v = dp.view(elev).ok_or("no elevation")?;
+            let m = compute_seen_markers_for_vertical_view(&dp, &v)?.into_iter().find(|m| m.source_entity_id == cap).ok_or("no seen marker")?;
+            Vec2::new(m.position.x, m.position.y)
+        };
+        Ok((s, plan, elev, cap, at))
+    }
+
+    /// A line up through `at` on the current layer, from `below` under it to `above` over it.
+    pub(crate) fn upright(s: &mut Session, at: Vec2, below: f64, above: f64) -> T<Id> {
+        let r = s.execute("line", &json!({ "points": [[at.x, at.y - below], [at.x, at.y + above]] }))?;
+        Ok(Id(Handle::parse_hex(r["handles"][0].as_str().ok_or("no handle")?).ok_or("bad handle")?.0))
+    }
+
+    #[test]
+    fn an_elevation_draws_a_seen_marker_as_a_diamond_filled_once_linked_and_snaps_to_it() -> T<()> {
+        let (mut s, _, elev, cap, at) = seen_cap()?;
+        let space = Space::Block(view_block_name(elev));
+        let opts = Options { view_height: 15_000.0, ..Options::default() };
+        let r = 100.0;
+        let tips = [Vec2::new(at.x + r, at.y), Vec2::new(at.x, at.y + r), Vec2::new(at.x - r, at.y), Vec2::new(at.x, at.y - r)];
+        // The cap's drawn prims: its outlines and its fans.
+        let drawn = |s: &Session| -> T<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+            let l = lamb_overlay(s.doc()?, &space, &opts);
+            let of = |kind: Kind, buf: &[Vec2]| -> Vec<Vec<Vec2>> {
+                let mine = l.prims.iter().filter(|p| p.kind == kind && p.handle == Handle(cap.0));
+                mine.filter_map(|p| buf.get(p.start as usize..(p.start + p.len) as usize)).map(<[Vec2]>::to_vec).collect()
+            };
+            Ok((of(Kind::Polyline, &l.verts), of(Kind::Tris, &l.tris)))
+        };
+        let ring = vec![tips[0], tips[1], tips[2], tips[3], tips[0]];
+        assert_eq!(drawn(&s)?, (vec![ring.clone()], vec![]), "hollow");
+
+        let hits = lamb_snaps(s.doc()?, &space, Vec2::new(at.x + 5.0, at.y), 50.0, 0);
+        assert!(hits.iter().any(|h| h.name == SNAP_NAME && h.point == at), "snaps to the diamond");
+
+        layer(&mut s, "WALL-EXT")?;
+        upright(&mut s, at, 300.0, 900.0)?;
+        let (rings, fans) = drawn(&s)?;
+        assert_eq!(rings, [ring], "same outline");
+        let fan: Vec<Vec2> = (0..4).flat_map(|i| [at, tips[i], tips[(i + 1) % 4]]).collect();
+        assert_eq!(fans, [fan], "filled");
+        Ok(())
+    }
 }
