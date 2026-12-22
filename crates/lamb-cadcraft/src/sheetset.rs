@@ -1063,7 +1063,7 @@ pub(crate) mod tests {
         assert_eq!(laid(&r), want, "{r}");
         assert_eq!(
             r["message"],
-            "Sheet set: A001 Drawing List, A001 Legend, A101 Ground Floor, A102 First, A201 North, A301 Section A, A401 Ground Floor framing, A501 (2 details); 8 lines weighted by role."
+            "Sheet set: A001 Drawing List, A001 Legend, A101 Ground Floor, A102 First, A201 North, A301 Section A, A401 Ground Floor framing, A501 (2 details); 6 lines weighted by role."
         );
         assert_eq!(view_sheet_ref(s.doc()?, ground), Some((1, "A101".to_owned())));
         let mut want_tabs: Vec<String> = ["A001", "A101", "A102", "A201", "A301", "A401", "A501"].map(String::from).to_vec();
@@ -1836,8 +1836,10 @@ pub(crate) mod tests {
             write: |d, n| cadcraft_io::write(d, n).map_err(|e| e.to_string()),
             plot: Some(|d, space, opts| cadcraft_io::plotter::plot(d, space, opts).map_err(|e| e.to_string())),
         });
-        // The room crossing the section line gives the section its proposed lines.
-        let (mut s, [_, _, _, sec]) = set()?;
+        // A section made across the drawn room starts with its proposed lines.
+        let (mut s, [ground, ..]) = set()?;
+        let cut = json!({ "name": "Section B", "hostViewId": ground.0, "cutFrom": {"x": 0, "y": 3000}, "cutTo": {"x": 5000, "y": 3000}, "inferLines": true });
+        let sec = id(&s.execute("newsectionline", &cut)?)?;
         let proposals = |s: &Session| -> T<Vec<cadcraft_doc::Handle>> {
             let d = s.doc()?;
             let block = d.block(&view_block_name(sec)).ok_or("no block")?;
