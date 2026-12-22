@@ -3,7 +3,7 @@
 //! the cuts one view's plane derives from those solids.
 //!
 //! ```text
-//! cargo run -p lamb-cadcraft --example lamb_solids -- [FILE] [--faces] [--cuts <view name>] < records
+//! cargo run -p lamb-cadcraft --example lamb_solids -- [FILE] [--faces] [--cuts <view name>] [--check] < records
 //! ```
 //!
 //! - FILE and the stdin records are exactly `lamb_cli`'s (`crate::cli`): `.dxf` or `.lamb.json`,
@@ -13,10 +13,14 @@
 //! - `--cuts NAME` adds the cuts the view named NAME (exact match) derives from the solids, in
 //!   that view's own local 2D; no such view → `no view named NAME`.
 //!
+//! - `--check` adds one line per place a view and the 3D sliced at its cut plane disagree
+//!   (`lamb_core::derivation::consistency`), or `views agree`. It never changes the exit code.
+//!
 //! Numbers are rounded to 3 dp. Exit 0 ok, 1 any failure (one line on stderr).
 
 use std::io::Write;
 
+use lamb_core::derivation::consistency::view_mismatches;
 use lamb_core::derivation::markers::compute_solid_cuts_for_view;
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::synthesis::synthesize;
@@ -26,13 +30,14 @@ use serde::Serialize;
 use crate::cli::{Record, apply, baseline, parse_records};
 use crate::project::DrawingProject;
 
-const USAGE: &str = "usage: lamb_solids [FILE] [--faces] [--cuts <view name>] < records";
+const USAGE: &str = "usage: lamb_solids [FILE] [--faces] [--cuts <view name>] [--check] < records";
 
 #[derive(Default)]
 struct Opts {
     file: Option<String>,
     faces: bool,
     cuts: Option<String>,
+    check: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
@@ -41,6 +46,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--faces" => o.faces = true,
+            "--check" => o.check = true,
             "--cuts" => o.cuts = Some(it.next().cloned().ok_or_else(|| format!("--cuts needs a view name\n{USAGE}"))?),
             f if f.starts_with("--") => return Err(format!("unknown flag {f}\n{USAGE}")),
             p if o.file.is_none() => o.file = Some(p.to_owned()),
@@ -159,6 +165,16 @@ fn run_inner(args: &[String], stdin: &str, out: &mut dyn Write, err: &mut dyn Wr
         }
     }
 
+    if o.check {
+        let found = view_mismatches(&read, &syn)?;
+        text += if found.is_empty() { "\nviews agree\n" } else { "\nview mismatches:\n" };
+        for m in &found {
+            let view = read.view(m.view_id).map_or("", |v| v.name);
+            let what = if m.missing { "drawn, not in the 3D" } else { "in the 3D, not drawn" };
+            text += &format!("  {view} at ({},{}): {what} entityIds=[{}]\n", r(m.location.x), r(m.location.y), join(&m.entity_ids));
+        }
+    }
+
     out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(code)
 }
@@ -210,6 +226,16 @@ mod tests {
         let (code, _, err) = go(&[&fixture(), "--cuts", "no such view"], "");
         assert_eq!(code, 1);
         assert!(err.contains("no view named no such view"), "{err}");
+    }
+
+    #[test]
+    fn check_says_whether_the_views_agree() {
+        let (code, out, err) = go(&["--check"], BOX);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.ends_with("\nviews agree\n"), "{out}");
+        let (code, out, err) = go(&[&fixture(), "--check"], "");
+        assert_eq!(code, 0, "{err}");
+        assert!(out.ends_with("\nviews agree\n"), "{out}");
     }
 
     #[test]

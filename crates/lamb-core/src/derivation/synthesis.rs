@@ -226,13 +226,13 @@ fn closed_cut_loop(doc: &impl ProjectRead, entity: &EntityRef<'_>) -> Option<Vec
 }
 
 /// One closed `cut` loop of a view, sampled in that view's 2D space.
-struct ClosedLoop<'a> {
-    entity: EntityRef<'a>,
+pub(super) struct ClosedLoop<'a> {
+    pub(super) entity: EntityRef<'a>,
     segs: Vec<ResolvedSegment>,
-    loop2: Vec<Point2>,
+    pub(super) loop2: Vec<Point2>,
 }
 
-fn closed_loops<'a>(doc: &'a impl ProjectRead, view: Id) -> Vec<ClosedLoop<'a>> {
+pub(super) fn closed_loops<'a>(doc: &'a impl ProjectRead, view: Id) -> Vec<ClosedLoop<'a>> {
     doc.entities(view)
         .filter_map(|entity| {
             let segs = closed_cut_loop(doc, &entity)?;
@@ -268,7 +268,7 @@ fn nesting(loops: &[ClosedLoop<'_>]) -> Vec<(usize, Option<usize>)> {
 }
 
 /// The solid loops of a view: each even-depth loop's index and the indices of its holes.
-fn solids_with_holes(loops: &[ClosedLoop<'_>]) -> Vec<(usize, Vec<usize>)> {
+pub(super) fn solids_with_holes(loops: &[ClosedLoop<'_>]) -> Vec<(usize, Vec<usize>)> {
     let nest = nesting(loops);
     nest.iter()
         .enumerate()

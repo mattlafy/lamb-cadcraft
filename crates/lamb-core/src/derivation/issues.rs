@@ -34,6 +34,9 @@ pub enum IssueKind {
     /// A marker with more than one same-layer line through it, a drawing error that leaves it
     /// unlinked. Adapter-only, like [`IssueKind::WidthConflict`].
     CrowdedMarker,
+    /// A view whose closed cut outlines and the 3D sliced at its cut plane disagree
+    /// (`consistency::view_mismatches`). Listed by RESOLVE, never by [`find_issues`].
+    ViewMismatch,
 }
 
 impl IssueKind {
@@ -43,7 +46,7 @@ impl IssueKind {
         match self {
             IssueKind::ConflictedExtent => 0,
             IssueKind::ConflictedSeenZ => 1,
-            IssueKind::AmbiguousExtent => 2,
+            IssueKind::AmbiguousExtent | IssueKind::ViewMismatch => 2,
             IssueKind::StaleLink | IssueKind::CrowdedMarker => 3,
             IssueKind::DefaultedExtent => 4,
             IssueKind::WidthConflict => 5,
