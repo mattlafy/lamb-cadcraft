@@ -1,7 +1,8 @@
 //! Which other view a reference pane may show beside the edited one — a port of the TS app's
-//! `viewport2d/referenceViews.ts` (`findEligibleReferenceViews`, `findReferenceViewId`) and
-//! `ReferenceView.tsx`'s `splitOrientationFor`.
+//! `viewport2d/referenceViews.ts` (`findEligibleReferenceViews`, `findReferenceViewId`; the fork's
+//! rule is by visible cut line, LAMB T602) and `ReferenceView.tsx`'s `splitOrientationFor`.
 
+use super::markers::{compute_cut_lines_for_view, compute_plan_cut_lines_for_view};
 use super::read::{ProjectRead, ViewKind};
 use crate::model::Id;
 
@@ -13,29 +14,33 @@ pub enum SplitOrientation {
     Vertical,
 }
 
-/// Every view the reference pane may show beside `main`, in this order: for a placed vertical
-/// view, its host plan (when it exists) then every other vertical placed on the same host, in
-/// document order; for a plan, every vertical placed on it. An unplaced or unknown `main`, or a
-/// detail, has none.
+/// Every view the reference pane may show beside `main`: exactly those whose cut line is drawn in
+/// it. For a placed plan, the placed vertical views [`compute_cut_lines_for_view`] draws, whichever
+/// plan hosts them, its own first; for a placed vertical view, the placed plans
+/// [`compute_plan_cut_lines_for_view`] draws, its host first. Each group is in document order.
+/// Never plan with plan or vertical with vertical. A vertical view whose host is missing or
+/// unplaced has no cut line in any plan, so it has none either; nor has a detail, an unplaced or an
+/// unknown `main`. This is the one place the rule lives.
 pub fn find_eligible_reference_views(p: &impl ProjectRead, main: Id) -> Vec<Id> {
-    let Some(m) = p.view(main) else { return Vec::new() };
-    if m.placement.is_none() {
-        return Vec::new();
-    }
-    match m.kind {
-        ViewKind::Vertical => {
-            let Some(host) = m.host_view_id() else { return Vec::new() };
-            let mut out: Vec<Id> = p.view(host).map(|h| h.id).into_iter().collect();
-            out.extend(p.views().filter(|v| v.kind == ViewKind::Vertical && v.id != main && v.host_view_id() == Some(host)).map(|v| v.id));
-            out
+    let Some(m) = p.view(main).filter(|m| m.placement.is_some()) else { return Vec::new() };
+    let (drawn, first): (Vec<Id>, Vec<Id>) = match m.kind {
+        ViewKind::Plan => {
+            let drawn = compute_cut_lines_for_view(p, main).unwrap_or_default().into_iter().map(|c| c.source_view_id).collect();
+            (drawn, p.views().filter(|v| v.host_view_id() == Some(main)).map(|v| v.id).collect())
         }
-        ViewKind::Plan => p.views().filter(|v| v.kind == ViewKind::Vertical && v.host_view_id() == Some(main)).map(|v| v.id).collect(),
-        ViewKind::Detail => Vec::new(),
-    }
+        ViewKind::Vertical => {
+            let Some(host) = m.host_view_id().and_then(|h| p.view(h)).filter(|h| h.placement.is_some()) else { return Vec::new() };
+            (compute_plan_cut_lines_for_view(p, main).into_iter().map(|c| c.source_view_id).collect(), vec![host.id])
+        }
+        ViewKind::Detail => return Vec::new(),
+    };
+    let (mut out, rest): (Vec<Id>, Vec<Id>) = drawn.into_iter().partition(|id| first.contains(id));
+    out.extend(rest);
+    out
 }
 
 /// The reference pane's default for `main`: the first eligible view (a vertical's host plan, a
-/// plan's first hosted vertical).
+/// plan's first hosted vertical, else the first one hosted elsewhere).
 pub fn find_reference_view_id(p: &impl ProjectRead, main: Id) -> Option<Id> {
     find_eligible_reference_views(p, main).into_iter().next()
 }
@@ -71,20 +76,33 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_lists_every_hosted_vertical_and_defaults_to_the_first() {
-        let p = project(vec![plan(10, true), section(20, Some(10)), plan(11, true), section(30, Some(11)), section(21, Some(10))]);
-        assert_eq!(find_eligible_reference_views(&p, Id(10)), [Id(20), Id(21)]);
+    fn a_plan_lists_every_placed_vertical_its_own_first() {
+        let p = project(vec![section(30, Some(11)), plan(10, true), section(20, Some(10)), plan(11, true), section(21, Some(10)), section(22, None)]);
+        assert_eq!(find_eligible_reference_views(&p, Id(10)), [Id(20), Id(21), Id(30)]);
         assert_eq!(find_reference_view_id(&p, Id(10)), Some(Id(20)));
-        assert_eq!(find_eligible_reference_views(&p, Id(11)), [Id(30)]);
+        assert_eq!(find_eligible_reference_views(&p, Id(11)), [Id(30), Id(20), Id(21)]);
     }
 
     #[test]
-    fn a_section_lists_its_host_then_its_sibling_sections() {
-        let p = project(vec![section(20, Some(10)), plan(10, true), section(21, Some(10)), section(30, Some(11))]);
-        assert_eq!(find_eligible_reference_views(&p, Id(20)), [Id(10), Id(21)]);
+    fn a_section_lists_every_placed_plan_its_host_first() {
+        let p = project(vec![plan(11, true), section(20, Some(10)), plan(10, true), section(21, Some(10)), plan(12, false)]);
+        assert_eq!(find_eligible_reference_views(&p, Id(20)), [Id(10), Id(11)]);
         assert_eq!(find_reference_view_id(&p, Id(21)), Some(Id(10)));
-        // A missing host leaves just the siblings.
-        assert_eq!(find_eligible_reference_views(&p, Id(30)), Vec::<Id>::new());
+    }
+
+    #[test]
+    fn a_plan_with_no_section_of_its_own_offers_another_plans() {
+        let p = project(vec![plan(10, true), section(20, Some(10)), plan(11, true)]);
+        assert_eq!(find_eligible_reference_views(&p, Id(11)), [Id(20)]);
+        assert_eq!(find_reference_view_id(&p, Id(11)), Some(Id(20)));
+    }
+
+    #[test]
+    fn a_section_on_a_missing_or_unplaced_host_pairs_with_nothing() {
+        let p = project(vec![plan(10, true), plan(12, false), section(20, Some(12)), section(21, Some(99))]);
+        for id in [20, 21, 10] {
+            assert!(find_eligible_reference_views(&p, Id(id)).is_empty(), "{id}");
+        }
     }
 
     #[test]
