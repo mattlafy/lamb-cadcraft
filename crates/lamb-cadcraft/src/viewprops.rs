@@ -5,7 +5,7 @@
 //! word for word; undo is the engine's snapshot of the LAMB slot, so no inverse is written here.
 //!
 //! The interactive form is the command-line shape of the TS Properties panel's view form: on the
-//! edited view, `Enter an option or [Name/Elevation/Intent/Flip]:` with only the options that view
+//! edited view, `Choose what to change [Name/Elevation/Intent/Flip]:` with only the options that view
 //! has, then one prompt for the new value (Flip applies at once). A rename leaves the view's block
 //! (`LAMB_VIEW_<id>`) as it is; the Views palette re-reads names every frame.
 
@@ -143,19 +143,19 @@ impl Interactive for ViewProps {
         CMD
     }
     fn prompt(&self, s: &Session) -> Prompt {
-        let Some(v) = self.view.and_then(|id| Self::current(s, id)) else { return Prompt::new("Enter an option", Accept::TEXT) };
+        let Some(v) = self.view.and_then(|id| Self::current(s, id)) else { return Prompt::new("Choose what to change", Accept::TEXT) };
         match self.field {
-            None => Prompt::new("Enter an option", Accept::TEXT).kw(Self::options(&v)),
+            None => Prompt::new("Choose what to change", Accept::TEXT).kw(Self::options(&v)).options_only(),
             Some(Field::Name) => Prompt::new("Enter view name", Accept::TEXT).default(v.name().to_owned()),
             Some(Field::Elevation) => {
-                let p = Prompt::new("Specify cut elevation", Accept::NUMBER);
+                let p = Prompt::new("Specify cut height above project zero", Accept::NUMBER);
                 match cut_elevation(&v) {
                     Some(c) => p.default(c.to_string()),
                     None => p,
                 }
             }
             Some(Field::Intent) => {
-                let p = Prompt::new("Enter intent", Accept::TEXT).kw(&["Section", "Elevation"]);
+                let p = Prompt::new("Show as", Accept::TEXT).kw(&["Section", "Elevation"]).options_only();
                 match &v {
                     AnyView::Vertical(vv) => p.default(intent_word(vv.intent)),
                     _ => p,
@@ -164,9 +164,10 @@ impl Interactive for ViewProps {
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo("VIEWPROPS: changes this view's name and how it cuts.");
         self.view = edited_view(s);
         if self.view.is_none() {
-            s.echo("Edit a view first (EDITVIEW).");
+            s.echo(crate::viewlife::needs_view("VIEWPROPS", "a view"));
             return Ok(Step::Done);
         }
         Ok(Step::Continue)
@@ -444,7 +445,7 @@ mod tests {
 
         s.start(CMD)?;
         s.input(Input::Text("e".into()))?;
-        assert_eq!(s.current_prompt().map(|p| p.message).as_deref(), Some("Specify cut elevation"));
+        assert_eq!(s.current_prompt().map(|p| p.message).as_deref(), Some("Specify cut height above project zero"));
         s.input(Input::Text("1200".into()))?;
         assert_eq!(cut_elevation(&view(&s, plan)?), Some(1200.0));
 
@@ -462,6 +463,15 @@ mod tests {
     }
 
     #[test]
+    fn viewprops_says_what_it_does() -> R {
+        let (mut s, ..) = project()?;
+        let intro = "VIEWPROPS: changes this view's name and how it cuts.";
+        crate::viewlife::said::starts_with(&mut s, CMD, intro, "Choose what to change [Name/Elevation]:")?;
+        let refusal = "VIEWPROPS needs a view: open one from the Views palette or with EDITVIEW.";
+        crate::viewlife::said::refuses_with_no_view(&mut s, CMD, intro, refusal)
+    }
+
+    #[test]
     fn machine_flips_at_once_sets_intent_and_refuses_outside_a_view() -> R {
         let (mut s, _plan, sec, ..) = project()?;
         s.execute("editview", &json!({ "viewId": sec.0 }))?;
@@ -475,7 +485,7 @@ mod tests {
 
         s.start(CMD)?;
         s.input(Input::Keyword("Intent".into()))?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Enter intent or [Section/Elevation] <Section>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Show as [Section/Elevation] <Section>:"));
         s.input(Input::Text("e".into()))?;
         assert!(matches!(view(&s, sec)?, AnyView::Vertical(v) if v.intent == VerticalIntent::Elevation));
 
@@ -483,7 +493,7 @@ mod tests {
         assert_eq!(s.state()?.space, Space::Model);
         s.start(CMD)?;
         assert!(s.running.is_none());
-        assert!(s.log.iter().any(|l| l == "Edit a view first (EDITVIEW)."), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l == &crate::viewlife::needs_view("VIEWPROPS", "a view")), "{:?}", s.log);
         Ok(())
     }
 }

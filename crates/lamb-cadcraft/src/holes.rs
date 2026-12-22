@@ -21,8 +21,8 @@
 //!   view (smallest perpendicular distance between the cut lines in global XY, ties → first).
 //! - `viewhole {boundary, remove: true}` untags. One undo step each; refusals change nothing.
 //!
-//! Interactive: `Select hole boundary or [Remove/List]:`, then `Enter source view name or
-//! [Nearest] <Nearest>:`.
+//! Interactive: `Select the closed outline to look through or [Remove/List]:`, then `View to show
+//! through it or [Nearest/?] <Nearest>:`.
 
 use std::sync::Arc;
 
@@ -427,17 +427,18 @@ impl Interactive for ViewHoleM {
         "VIEWHOLE"
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
-        if let Err(e) = edited_vertical(s) {
-            s.echo(e.to_string());
+        s.echo("VIEWHOLE: shows another view through a closed outline in this one.");
+        if edited_vertical(s).is_err() {
+            s.echo(crate::viewlife::needs_view("VIEWHOLE", "a placed section or elevation"));
             return Ok(Step::Done);
         }
         Ok(Step::Continue)
     }
     fn prompt(&self, _s: &Session) -> Prompt {
         match self.phase {
-            Phase::Boundary => Prompt::new("Select hole boundary", Accept::SELECT).kw(&["Remove", "List"]),
-            Phase::Remove => Prompt::new("Select hole boundary to remove", Accept::SELECT),
-            Phase::Source(_) => Prompt::new("Enter source view name", Accept::TEXT).kw(&["Nearest", "?"]).default("Nearest".to_owned()),
+            Phase::Boundary => Prompt::new("Select the closed outline to look through", Accept::SELECT).kw(&["Remove", "List"]),
+            Phase::Remove => Prompt::new("Select the closed outline to stop looking through", Accept::SELECT),
+            Phase::Source(_) => Prompt::new("View to show through it", Accept::TEXT).kw(&["Nearest", "?"]).default("Nearest".to_owned()),
         }
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
@@ -728,12 +729,21 @@ mod tests {
     }
 
     #[test]
+    fn viewhole_says_what_it_does() -> R {
+        let mut f = fixture()?;
+        let intro = "VIEWHOLE: shows another view through a closed outline in this one.";
+        crate::viewlife::said::starts_with(&mut f.s, "viewhole", intro, "Select the closed outline to look through or [Remove/List]:")?;
+        let refusal = "VIEWHOLE needs a placed section or elevation: open one from the Views palette or with EDITVIEW.";
+        crate::viewlife::said::refuses_with_no_view(&mut f.s, "viewhole", intro, refusal)
+    }
+
+    #[test]
     fn interactive_pick_then_enter_tags_the_nearest_view() -> R {
         let mut f = fixture()?;
         f.s.start("vhole")?;
-        assert_eq!(f.s.current_prompt().map(|p| p.display()).as_deref(), Some("Select hole boundary or [Remove/List]:"));
+        assert_eq!(f.s.current_prompt().map(|p| p.display()).as_deref(), Some("Select the closed outline to look through or [Remove/List]:"));
         f.s.input(Input::Pick(vec![f.rect]))?;
-        assert_eq!(f.s.current_prompt().map(|p| p.display()).as_deref(), Some("Enter source view name or [Nearest/?] <Nearest>:"));
+        assert_eq!(f.s.current_prompt().map(|p| p.display()).as_deref(), Some("View to show through it or [Nearest/?] <Nearest>:"));
         f.s.input(Input::Enter)?;
         assert!(f.s.running.is_none());
         assert!(f.s.log.iter().any(|l| l == "Hole shows \"B-B\""), "{:?}", f.s.log);
@@ -755,7 +765,7 @@ mod tests {
         let before = f.s.log.len();
         f.s.input(Input::Keyword("?".into()))?;
         assert_eq!(f.s.log[before..], rows[..], "{:?}", f.s.log);
-        assert_eq!(f.s.current_prompt().map(|p| p.display()).as_deref(), Some("Enter source view name or [Nearest/?] <Nearest>:"));
+        assert_eq!(f.s.current_prompt().map(|p| p.display()).as_deref(), Some("View to show through it or [Nearest/?] <Nearest>:"));
         f.s.input(Input::Text("4".into()))?;
         assert!(f.s.running.is_none());
         assert_eq!(hole_of(&f.s, f.rect)?.hole, Some(HoleTag { source: f.c }));
