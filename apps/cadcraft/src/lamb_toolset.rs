@@ -82,6 +82,14 @@ const OUTSIDE_POINT: IconDef =
 const DETAIL_TAGS: IconDef =
     &[a(Circle(7.0, 7.0, 4.0)), b(Line(&[(13.0, 7.0), (21.0, 7.0)])), a(Circle(7.0, 17.0, 4.0)), b(Line(&[(13.0, 17.0), (21.0, 17.0)]))];
 
+/// A detail bubble going down into a tray.
+const SAVE_DETAIL: IconDef = &[
+    b(Circle(12.0, 6.5, 4.5)),
+    a(Line(&[(12.0, 11.0), (12.0, 17.0)])),
+    a(Line(&[(9.0, 14.0), (12.0, 17.0), (15.0, 14.0)])),
+    b(Line(&[(3.0, 15.0), (3.0, 21.0), (21.0, 21.0), (21.0, 15.0)])),
+];
+
 const DIMENSION_PLAN: IconDef = &[
     b(Loop(&[(5.0, 2.0), (22.0, 2.0), (22.0, 16.0), (5.0, 16.0)])),
     a(Line(&[(5.0, 21.0), (22.0, 21.0)])),
@@ -208,7 +216,7 @@ pub const LAMB_TAB: ExtTab = ExtTab {
                 tool(REPEAT, "repeat", "Repeat"),
                 tool(OUTSIDE_POINT, "outsidepoint", "Outside Point"),
             ],
-            small: &[tool(DETAIL_TAGS, "detailtags", "Detail Tags Report")],
+            small: &[tool(DETAIL_TAGS, "detailtags", "Detail Tags Report"), tool(SAVE_DETAIL, "detailsave", "Save Detail")],
         },
         ExtGroup {
             name: "Assembly",
