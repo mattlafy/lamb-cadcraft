@@ -193,7 +193,7 @@ fn ai_slot_keys_name_the_loaded_ids_and_the_first_sweep_is_a_no_op() {
         assert_eq!(o.proposal_id, ai_proposal_slot_key(source, index, view));
     }
     let mut n = 1u64 << 50;
-    let r = reconcile_ai_lines(&mut p, "2026-01-01T00:00:00.000Z", &mut || {
+    let r = reconcile_ai_lines(&mut p, "2026-01-01T00:00:00.000Z", None, &mut || {
         n += 1;
         Id(n)
     })

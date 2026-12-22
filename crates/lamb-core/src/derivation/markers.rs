@@ -819,11 +819,11 @@ mod floor_cut_tests {
             k.sort();
             k
         };
-        reconcile_solid_cut_lines_once(&mut p, &mut mint)?;
+        reconcile_solid_cut_lines_once(&mut p, None, &mut mint)?;
         let k = solid_cut_slot_key(&[Id(1), Id(2)], SEC);
         assert_eq!(keys(&p), [k.clone(), format!("{k}#1")]);
         p.set_suppressed_proposals(vec![format!("{k}#1")]);
-        reconcile_solid_cut_lines_once(&mut p, &mut mint)?;
+        reconcile_solid_cut_lines_once(&mut p, None, &mut mint)?;
         assert_eq!(keys(&p), [k]);
         Ok(())
     }

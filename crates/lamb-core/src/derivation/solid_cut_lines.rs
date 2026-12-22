@@ -101,18 +101,28 @@ struct DesiredSolidCut {
 /// TS-faithful (the golden cases replay it): a slot whose line was accepted or erased is
 /// re-proposed. The fork's after-command sweep runs [`reconcile_solid_cut_lines_once`] instead.
 pub fn reconcile_solid_cut_lines(doc: &mut impl ProjectWrite, mint: &mut impl FnMut() -> Id) -> Result<ReconcileResult, String> {
-    reconcile(doc, mint, false)
+    reconcile(doc, mint, false, None)
 }
 
 /// [`reconcile_solid_cut_lines`] where a slot filled once stays filled (T513): a key in
 /// [`filled_slots`] — suppressed by an erase, or held by an accepted / assistant-produced line —
 /// is never (re-)proposed, and a pending line on it is removed. Diverges from TS on purpose (user
-/// feedback 2026-10-24).
-pub fn reconcile_solid_cut_lines_once(doc: &mut impl ProjectWrite, mint: &mut impl FnMut() -> Id) -> Result<ReconcileResult, String> {
-    reconcile(doc, mint, true)
+/// feedback 2026-10-24). Missing lines are created only in the views of `create_in`, `None` meaning
+/// every view; existing ones follow in every view.
+pub fn reconcile_solid_cut_lines_once(
+    doc: &mut impl ProjectWrite,
+    create_in: Option<&HashSet<Id>>,
+    mint: &mut impl FnMut() -> Id,
+) -> Result<ReconcileResult, String> {
+    reconcile(doc, mint, true, create_in)
 }
 
-fn reconcile(doc: &mut impl ProjectWrite, mint: &mut impl FnMut() -> Id, keep_filled: bool) -> Result<ReconcileResult, String> {
+fn reconcile(
+    doc: &mut impl ProjectWrite,
+    mint: &mut impl FnMut() -> Id,
+    keep_filled: bool,
+    create_in: Option<&HashSet<Id>>,
+) -> Result<ReconcileResult, String> {
     let mut result = ReconcileResult::default();
     let views: Vec<(Id, ViewKind, bool)> = doc.views().map(|v| (v.id, v.kind, v.placement.is_some())).collect();
 
@@ -221,6 +231,9 @@ fn reconcile(doc: &mut impl ProjectWrite, mint: &mut impl FnMut() -> Id, keep_fi
             result.updated_entities.push(UpdatedEntity { view_id, entity_id, previous_geometry: EntityGeometry::Polyline { geometry: previous } });
             continue;
         }
+        if create_in.is_some_and(|views| !views.contains(&want.view_id)) {
+            continue;
+        }
 
         let entity = DrawingEntity {
             id: mint(),
@@ -297,7 +310,7 @@ mod filled_slot_tests {
             n += 1;
             Id(n)
         };
-        reconcile_solid_cut_lines_once(p, &mut mint).expect("sweep")
+        reconcile_solid_cut_lines_once(p, None, &mut mint).expect("sweep")
     }
 
     /// The fixture swept to rest, and one pending line this sweep owns: (id, view, origin).

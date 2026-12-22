@@ -389,7 +389,7 @@ fn dispatch() -> HashMap<&'static str, Handler> {
                 n += 1;
                 Id(n)
             };
-            let result = proposals::reconcile_ai_lines(&mut project, GOLDEN_NOW, &mut mint)?;
+            let result = proposals::reconcile_ai_lines(&mut project, GOLDEN_NOW, None, &mut mint)?;
             a[0] = out(&project)?;
             out(result)
         }),

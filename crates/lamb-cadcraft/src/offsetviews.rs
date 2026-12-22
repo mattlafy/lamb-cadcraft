@@ -7,7 +7,7 @@
 //!   and `flipped`; its cut line is the from-view's, shifted `offsetMm` along the CCW perpendicular
 //!   of the first segment's from→to direction in the host's local frame (positive = left of the
 //!   cut's own direction; `flipped` never changes the sign). Named `<from name> offset <±mm>` unless
-//!   given a name. One undo step, returns `{viewId}`, then edits the new view.
+//!   given a name. `inferLines?` as in [`crate::newviews`]. One undo step, returns `{viewId}`, then edits the new view.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -76,12 +76,16 @@ fn offset_view(s: &mut Session, p: &Value, intent: VerticalIntent) -> Result<Val
     let Some(Placement::Vertical { cut_line, host_view_id, transform, flipped }) = src.placement else {
         return Err(other(format!("fromViewId must be a placed {}", word(intent).to_lowercase())));
     };
+    let infer = crate::sweeps::infer_param(cmd, p)?;
     let moved = shifted_cut_line(&cut_line, offset)?;
     let name = p.get("name").and_then(Value::as_str).map_or_else(|| format!("{} offset {}", src.name, signed_mm(offset)), str::to_owned);
     let placement = Placement::Vertical { cut_line: moved, host_view_id, transform, flipped };
     let r = create(s, AnyView::Vertical(VerticalView { id: Id(0), name: name.clone(), intent, entities: Vec::new(), placement: Some(placement) }))?;
     if let Some(id) = r.get("viewId").and_then(Value::as_u64) {
         enter_space(s, Space::Block(view_block_name(Id(id))))?;
+    }
+    if infer {
+        crate::sweeps::infer_into(&r);
     }
     Ok(json!({ "viewId": r["viewId"], "name": name }))
 }
