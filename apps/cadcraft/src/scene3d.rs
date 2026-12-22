@@ -144,6 +144,8 @@ mod tests {
     use cadcraft_engine::doc::color::Color;
     use lamb_cadcraft::{ConstructionState, SceneMeshKind, project_to_drawing, scene};
     use lamb_core::derivation::resolve::ProvenanceKind;
+    use lamb_core::geometry::IDENTITY_TRANSFORM;
+    use lamb_core::model::{AnyView, Id, Level, Placement, PlanView, defaulted_field};
     use lamb_core::persistence::files_to_project;
 
     use super::{MASSING_ALPHA, build, built, pick, rgba, shown, to_scene3};
@@ -155,8 +157,15 @@ mod tests {
         Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
     }
 
+    /// The project of `files` as a drawing, with an empty plan at 2700 that gives unlinked walls their
+    /// height.
     fn drawing(files: &BTreeMap<String, String>) -> Result<Drawing, Box<dyn std::error::Error>> {
-        Ok(project_to_drawing(&files_to_project(files).map_err(|e| format!("{e:?}"))?)?.0)
+        let mut p = files_to_project(files).map_err(|e| format!("{e:?}"))?;
+        let (level_id, floor) = (Id(1 << 41), 2700.0);
+        p.levels.push(Level { id: level_id, name: "above".into(), order: 9.0, floor_elevation: defaulted_field(floor, "test") });
+        let placement = Placement::Plan { level_id, cut_elevation: floor, transform: IDENTITY_TRANSFORM };
+        p.views.push(AnyView::Plan(PlanView { id: Id((1 << 41) + 1), name: "above".into(), entities: vec![], placement: Some(placement) }));
+        Ok(project_to_drawing(&p)?.0)
     }
 
     /// The u-wall plan plus a closed room, which derives a capped prism (as
