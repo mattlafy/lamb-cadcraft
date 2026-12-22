@@ -157,6 +157,15 @@ impl GripEdit {
         out
     }
 
+    /// What the current mode moves: STRETCH the hot grips' objects, the others every target.
+    fn moved(&self) -> Vec<Handle> {
+        if self.mode != GripMode::Stretch {
+            return self.targets.clone();
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.hot.iter().map(|(h, _)| *h).filter(|h| seen.insert(*h)).collect()
+    }
+
     fn label(&self) -> &'static str {
         match self.mode {
             GripMode::Stretch => "** STRETCH **",
@@ -354,6 +363,7 @@ impl GripEdit {
                     return Ok(Step::Done);
                 }
                 self.next_mode(s);
+                s.seed_grip_links(self.moved());
                 s.echo(self.label());
                 Ok(Step::Continue)
             }
@@ -420,22 +430,9 @@ impl GripEdit {
         }
         Ok(Step::Continue)
     }
-}
 
-impl Interactive for GripEdit {
-    fn name(&self) -> &'static str {
-        "GRIP"
-    }
-
-    fn begin(&mut self, _s: &mut Session) -> Result<Step> {
-        Ok(Step::Continue)
-    }
-
-    fn prompt(&self, s: &Session) -> Prompt {
-        if self.picking {
-            let msg = if self.hot.is_empty() { "Select grip" } else { "Select grip or <edit the hot grips>" };
-            return Prompt::new(msg, Accept::POINT);
-        }
+    /// The prompt once the grips are picked.
+    fn edit_prompt(&self, s: &Session) -> Prompt {
         let base = self.base;
         match self.ask {
             Ask::Base => Prompt::new("Specify base point", Accept::POINT),
@@ -485,6 +482,29 @@ impl Interactive for GripEdit {
             }
         }
     }
+}
+
+impl Interactive for GripEdit {
+    fn name(&self) -> &'static str {
+        "GRIP"
+    }
+
+    fn begin(&mut self, _s: &mut Session) -> Result<Step> {
+        Ok(Step::Continue)
+    }
+
+    fn prompt(&self, s: &Session) -> Prompt {
+        if self.picking {
+            let msg = if self.hot.is_empty() { "Select grip" } else { "Select grip or <edit the hot grips>" };
+            return Prompt::new(msg, Accept::POINT);
+        }
+        let mut p = self.edit_prompt(s);
+        // LAMB fork patch 19: the links are left behind ([`Session::toggle_grip_links`]).
+        if s.grip_edit_has_links() && !s.grip_carries_links {
+            p.message.push_str(" (links stay)");
+        }
+        p
+    }
 
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         if self.picking {
@@ -501,6 +521,7 @@ impl Interactive for GripEdit {
                 }
                 Input::Enter if !self.hot.is_empty() => {
                     self.picking = false;
+                    s.seed_grip_links(self.moved());
                     s.echo(self.label());
                     Ok(Step::Continue)
                 }
@@ -600,13 +621,14 @@ impl Session {
         if g.hot.is_empty() {
             return Err(other("no grip"));
         }
-        let label = g.label();
+        let (label, moved) = (g.label(), g.moved());
         let machine = crate::guard::Guarded::wrap(Box::new(g));
         let st = self.state()?;
         let (before, selection_before) = (st.doc.clone(), st.selection.clone());
         self.running = Some(Running { id: "grip".into(), machine, before, selection_before });
         self.pending_window = None;
         self.point_mods.clear();
+        self.seed_grip_links(moved);
         self.echo(label);
         Ok(())
     }

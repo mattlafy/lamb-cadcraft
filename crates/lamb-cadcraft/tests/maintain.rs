@@ -2309,3 +2309,65 @@ fn a_clicked_line_carries_only_the_circles_clicked_after_it() -> R {
     }
     Ok(())
 }
+
+// --------------------- LAMB T754: a grip edit's links come along, until a Ctrl tap says otherwise --
+
+/// Grabs the middle grip of S0's line, taps Ctrl `taps` times, places it 100 to the right. The
+/// `Links:` echo.
+fn drag_middle(s: &mut Session, taps: usize) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let line = Handle(named(s, "S0", 0)?.1.0);
+    s.set_selection(vec![line]);
+    let d = s.doc()?;
+    let grips = cadcraft_engine::grips::shown_grips(d, d.entity(line).ok_or("no line")?, s.anno_view());
+    let middle = grips.iter().position(|g| (g.y - 3000.0).abs() < 1e-6).ok_or("no middle grip")?;
+    let x = grips.get(middle).ok_or("no middle grip")?.x;
+    let mark = s.log_mark();
+    s.start_grip_edit(&[(line, middle)])?;
+    for _ in 0..taps {
+        s.toggle_grip_links();
+    }
+    points(s, &[(x + 100.0, 3000.0)])?;
+    assert!(s.running.is_none());
+    Ok(s.log_since(mark).iter().find(|l| l.starts_with("Links: ")).cloned())
+}
+
+#[test]
+fn a_grip_drag_carries_its_links_until_told_to_leave_them() -> R {
+    let mut s = two_circles()?;
+    drag_middle(&mut s, 0)?;
+    assert_eq!(walls(&s)?, (5100.0, 5100.0, 2));
+    assert!(s.travel().is_empty(), "the set was the grip edit's own");
+    s.undo()?;
+
+    let echo = drag_middle(&mut s, 1)?;
+    assert_eq!(walls(&s)?, (5000.0, 5000.0, 0));
+    assert_eq!(echo.as_deref(), Some("Links: 2 links broken (tap Ctrl while dragging to carry them)"));
+    s.undo()?;
+    drag_middle(&mut s, 0)?;
+    assert_eq!(walls(&s)?, (5000.0, 5000.0, 0), "the next drag remembers");
+    s.undo()?;
+    drag_middle(&mut s, 1)?;
+    assert_eq!(walls(&s)?, (5100.0, 5100.0, 2), "another tap brings them again");
+    Ok(())
+}
+
+#[test]
+fn a_circle_picked_by_a_box_is_still_picked_after_a_grip_edit() -> R {
+    let mut s = two_circles()?;
+    let line = Handle(named(&s, "S0", 0)?.1.0);
+    idle_box(&mut s, LOW, false)?;
+    assert_eq!(s.travel(), vec![31]);
+    s.start_grip_edit(&[(line, 0)])?;
+    assert_eq!(s.travel(), vec![31, 32], "every link of the line: its rings show");
+    s.cancel();
+    assert_eq!((s.selection(), s.travel()), (vec![line], vec![31]));
+    // A link the edit broke does not come back into the set.
+    s.toggle_grip_links();
+    s.start_grip_edit(&[(line, 0)])?;
+    s.toggle_grip_links();
+    s.input(cadcraft_engine::Input::Enter)?;
+    points(&mut s, &[(5100.0, 0.0)])?;
+    assert_eq!(walls(&s)?, (5000.0, 5000.0, 0));
+    assert!(s.travel().is_empty());
+    Ok(())
+}
