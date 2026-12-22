@@ -92,6 +92,15 @@ impl Interactive for Guarded {
             Vec::new()
         })
     }
+    fn moved(&self, s: &Session, cursor: Vec2) -> Vec<(cadcraft_doc::Handle, EntityKind)> {
+        if self.broken.get().is_some() {
+            return Vec::new();
+        }
+        catch_unwind(AssertUnwindSafe(|| self.inner.moved(s, cursor))).unwrap_or_else(|_| {
+            self.broken.set(Some("panic in preview"));
+            Vec::new()
+        })
+    }
     fn live_value(&self, s: &Session, cursor: Vec2) -> Option<String> {
         if self.broken.get().is_some() {
             return None;
