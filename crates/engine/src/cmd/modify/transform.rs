@@ -23,6 +23,21 @@ pub(crate) fn transform_entities_quiet(s: &mut Session, hs: &[Handle], m: &Mat3,
     })
 }
 
+/// The objects [`transform_entities`] would change in place, as it would leave them.
+pub(crate) fn transformed(d: &cadcraft_doc::Drawing, hs: &[Handle], m: &Mat3) -> Vec<(Handle, EntityKind)> {
+    let mut seen = HashSet::new();
+    hs.iter()
+        .filter(|h| seen.insert(**h))
+        .filter_map(|h| d.entity(*h).map(|e| (*h, e)))
+        .filter(|(_, e)| e.kind.transforms() && !d.layer(&e.common.layer).is_some_and(|l| l.locked))
+        .map(|(h, e)| {
+            let mut k = e.kind.clone();
+            k.transform(m);
+            (h, k)
+        })
+        .collect()
+}
+
 /// MIRROR's default hatch policy retains the fill direction while reflecting its boundary.
 /// Keep this in the command layer: a reflection of an entire inserted block still transforms
 /// all of its contents, rather than applying the policy for individually selected hatches.

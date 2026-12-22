@@ -385,6 +385,12 @@ pub trait Interactive: Send {
     fn preview_objects(&self, _s: &Session, _cursor: Vec2) -> Vec<cadcraft_doc::Entity> {
         Vec::new()
     }
+    /// Each existing object as a pick at `cursor` would leave it (LAMB fork patch 19,
+    /// [`crate::travel::MovedObserver`]). Empty where a pick changes none: it makes copies, sets a
+    /// base point, or would be refused.
+    fn moved(&self, _s: &Session, _cursor: Vec2) -> Vec<(Handle, EntityKind)> {
+        Vec::new()
+    }
     /// The value the cursor would give, as the prompt asks for it (an angle as the drawing
     /// shows angles): what Dynamic Input shows in its box before anything is typed.
     fn live_value(&self, _s: &Session, _cursor: Vec2) -> Option<String> {

@@ -1,6 +1,6 @@
 use super::break_join::{join, join_makes_circle};
 use super::explode::explode;
-use super::transform::{at_elevation, erase, say_skipped, scale_entities, transform_entities, transform_entities_quiet};
+use super::transform::{at_elevation, erase, say_skipped, scale_entities, transform_entities, transform_entities_quiet, transformed};
 use super::{
     Accept, EngineError, EntityKind, Handle, Input, Interactive, Mat3, Prompt, Result, SelOutcome, SelectPhase, Session, Step, Vec2, line,
     mirror_entities, mirror_kind, number,
@@ -1017,6 +1017,21 @@ impl Interactive for DisplaceM {
             return self.preview_base(c).map(|base| self.inner.preview_from(s, base, c)).unwrap_or_default();
         }
         self.inner.preview(s, c)
+    }
+    /// MOVE at its second point, or at its displacement; COPY changes no object.
+    fn moved(&self, s: &Session, c: Vec2) -> Vec<(Handle, EntityKind)> {
+        if self.inner.op != Op::Move || !self.inner.sel.done {
+            return Vec::new();
+        }
+        let by = if self.displacement {
+            Some(c)
+        } else if self.deferred_base.is_some() {
+            self.preview_base(c).map(|base| c - base)
+        } else {
+            self.inner.pts.first().map(|base| c - *base)
+        };
+        let (Some(by), Ok(d)) = (by, s.doc()) else { return Vec::new() };
+        transformed(d, &self.inner.objs, &Mat3::translate(by))
     }
     fn drag(&self, s: &Session, c: Vec2) -> Option<crate::prompt::Drag> {
         if self.displacement {

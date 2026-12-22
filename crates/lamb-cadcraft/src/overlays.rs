@@ -104,7 +104,8 @@ pub(crate) fn push(list: &mut DisplayList, handle: Handle, color: Rgb, kind: Kin
 /// ([`crate::detailref`], magenta), a detail's repeat ghosts ([`crate::repeats::draw`], one pale copy
 /// of each repeat's members at its pitch), its outside points ([`crate::outside::draw`]), an assembly block's ghost ([`crate::asmview::draw`]),
 /// then its markers, cut lines and the datum planes of other views that cross it, in its block's
-/// coordinates.
+/// coordinates; on screen, last, the lines that would follow the one being placed
+/// ([`crate::viewpick::following`]).
 pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
     let mut list = underlay::draw(d, space, opts);
     append_list(&mut list, crate::layerhatch::draw(d, space, opts));
@@ -176,6 +177,15 @@ pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
         } else {
             list.bounds.add(to);
             push(&mut list, handle, DATUM_LINE_COLOR, Kind::Polyline, &[from, to]);
+        }
+    }
+    if opts.min_dash > 0.0 {
+        for line in crate::viewpick::following(id) {
+            let pts = crate::layerhatch::flattened(&line);
+            for p in &pts {
+                list.bounds.add(*p);
+            }
+            push(&mut list, Handle(0), MARKER_COLOR, Kind::Polyline, &pts);
         }
     }
     list
@@ -294,6 +304,31 @@ pub(crate) mod tests {
         assert_eq!(rings, [ring], "same outline");
         let fan: Vec<Vec2> = (0..4).flat_map(|i| [at, tips[i], tips[(i + 1) % 4]]).collect();
         assert_eq!(fans, [fan], "filled");
+        Ok(())
+    }
+
+    #[test]
+    fn clicking_a_filled_diamond_toggles_its_link_within_the_drawn_outline() -> T<()> {
+        let (mut s, _, _, _, at) = seen_cap()?;
+        layer(&mut s, "WALL-EXT")?;
+        let line = upright(&mut s, at, 300.0, 900.0)?;
+        s.viewport_px = (3000.0, 2000.0);
+        let mut v = s.state()?.view();
+        v.height = 6000.0;
+        s.state_mut()?.set_view(v);
+        // In marker radii: the first two are in the bounding box, one of them in a circle's outline.
+        for (dx, dy, travels) in [(0.9, 0.9, false), (0.6, 0.6, false), (0.7, 0.2, true)] {
+            s.set_selection(vec![Handle(line.0)]);
+            let p = Vec2::new(at.x + 40.0 * dx, at.y + 40.0 * dy);
+            s.idle_click(p, false)?;
+            assert_eq!(s.travel().len(), usize::from(travels), "({dx}, {dy})");
+            if travels {
+                s.idle_click(p, false)?;
+                assert!(s.travel().is_empty(), "a second click takes it out");
+            }
+            s.cancel();
+            s.cancel();
+        }
         Ok(())
     }
 }

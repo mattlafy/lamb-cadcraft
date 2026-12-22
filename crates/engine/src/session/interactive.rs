@@ -522,6 +522,7 @@ impl Session {
     pub(crate) fn feed(&mut self, input: Option<Input>) -> Result<()> {
         let base = if matches!(input, Some(Input::Point(_))) { self.current_prompt().and_then(|p| p.base) } else { None };
         let Some(mut run) = self.running.take() else { return Ok(()) };
+        self.forget_moved();
         let step = match input {
             Some(Input::Cancel) => {
                 run.machine.cancelled(self);
@@ -587,6 +588,7 @@ impl Session {
                 if run.id == "grip" {
                     self.restore_grip_links();
                 }
+                self.clear_moved();
                 self.echo(format!("Internal error in {id}: {m}"));
                 self.resume_suspended();
                 Err(EngineError::Internal(id, m))
@@ -616,6 +618,7 @@ impl Session {
         if id == "grip" {
             self.restore_grip_links();
         }
+        self.clear_moved();
     }
 
     fn finish_guarded(&mut self, run: Running, cancelled: bool) {
@@ -851,6 +854,7 @@ impl Session {
     /// ([`Interactive::preview_objects`]), then the rubber band with the current properties, in
     /// the grip blue over such objects (so it shows over their fills, whatever their colour).
     pub fn preview(&self, cursor: Vec2) -> Vec<Entity> {
+        self.tell_moved(cursor);
         let mut common = self.current_common();
         let (kinds, mut out) = match (self.lisp_preview(cursor), &self.running) {
             (Some(k), _) => (k, Vec::new()),
@@ -926,6 +930,7 @@ impl Session {
     /// The active command's preview as a transform of existing objects (see
     /// [`Interactive::drag`]), with its extra rubber-band geometry as entities.
     pub fn drag(&self, cursor: Vec2) -> Option<(Drag, Vec<Entity>)> {
+        self.tell_moved(cursor);
         let r = self.running.as_ref()?;
         let d = r.machine.drag(self, cursor)?;
         let common = self.current_common();
