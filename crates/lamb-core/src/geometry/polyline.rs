@@ -1,6 +1,7 @@
 //! Bulge polylines: segments, arcs, virtual corners, sliding and co-arc merging. Port of
 //! `geometry-primitives/src/polyline.ts`.
 
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
@@ -566,6 +567,81 @@ pub fn slide_segment_by_delta(poly: &Polyline2, segment_index: usize, delta: Poi
     }
 
     SegmentSlideResult { poly: Polyline2 { start, segments, closed: poly.closed }, unreachable: None, inserted }
+}
+
+/// [`set_segment_lines`]'s result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentLinesResult {
+    pub poly: Polyline2,
+    /// Segments that could not take their line, ascending. They keep the line they had.
+    pub held: Vec<usize>,
+}
+
+/// A neighbour closer than this to parallel cannot meet a turned segment's new line.
+const TURN_PARALLEL_DEG: f64 = 1.0;
+
+/// LAMB T755: puts straight segments onto new infinite lines, each (segment index, a point, unit
+/// direction). Each corner lands where the final lines of its two segments meet, a neighbour without
+/// a new line keeping its own; an open end goes to the closest point on the new line. A segment is
+/// held when it, or a neighbour, is an arc, or a neighbour's final line is within
+/// [`TURN_PARALLEL_DEG`] of its new one. `corner_at_to` tags are left untouched.
+pub fn set_segment_lines(poly: &Polyline2, lines: &[(usize, Point2, Point2)]) -> SegmentLinesResult {
+    let resolved = resolved_segments(poly);
+    let n = resolved.len();
+    let wrap = poly.closed && n >= 2;
+    let before = |i: usize| if i > 0 { Some(i - 1) } else { wrap.then(|| n - 1) };
+    let after = |i: usize| if i + 1 < n { Some(i + 1) } else { wrap.then_some(0) };
+    let is_straight = |i: usize| resolved.get(i).is_some_and(|s| !is_arc(s.bulge));
+
+    let mut new_lines: BTreeMap<usize, (Point2, Point2)> = lines.iter().filter(|(i, ..)| *i < n).map(|&(i, at, dir)| (i, (at, dir))).collect();
+    let line_of = |new_lines: &BTreeMap<usize, (Point2, Point2)>, i: usize| {
+        new_lines.get(&i).copied().or_else(|| resolved.get(i).map(|s| (s.from, normalize2(sub2(s.to, s.from)))))
+    };
+    let least_cross = TURN_PARALLEL_DEG.to_radians().sin();
+    let mut held: Vec<usize> = Vec::new();
+    // A held segment goes back to its own line, which a turned neighbour may not be able to meet.
+    loop {
+        let stuck: Vec<usize> = new_lines
+            .iter()
+            .filter(|&(&i, &(_, dir))| {
+                !is_straight(i)
+                    || [before(i), after(i)]
+                        .into_iter()
+                        .flatten()
+                        .any(|j| !is_straight(j) || line_of(&new_lines, j).is_none_or(|(_, other)| cross2(dir, other).abs() < least_cross))
+            })
+            .map(|(&i, _)| i)
+            .collect();
+        if stuck.is_empty() {
+            break;
+        }
+        new_lines.retain(|i, _| !stuck.contains(i));
+        held.extend(stuck);
+    }
+    held.sort_unstable();
+
+    let mut out = poly.clone();
+    // Vertex `v` starts segment `v` and ends the one before it.
+    for v in 0..=n {
+        let (ending, starting) = (if v == n { n.checked_sub(1) } else { before(v) }, if v == n { wrap.then_some(0) } else { Some(v) });
+        if ![ending, starting].into_iter().flatten().any(|i| new_lines.contains_key(&i)) {
+            continue;
+        }
+        let old = if v == 0 { Some(poly.start) } else { poly.segments.get(v - 1).map(|s| s.to) };
+        let line = |i: Option<usize>| i.and_then(|i| line_of(&new_lines, i));
+        let point = match (line(ending), line(starting), old) {
+            (Some((a, da)), Some((b, db)), _) => intersect_rays(a, da, b, db),
+            (Some((a, d)), None, Some(p)) | (None, Some((a, d)), Some(p)) => Some(closest_point_on_infinite_line(a, d, p)),
+            _ => None,
+        };
+        let Some(point) = point else { continue };
+        if v == 0 {
+            out.start = point;
+        } else if let Some(s) = out.segments.get_mut(v - 1) {
+            s.to = point;
+        }
+    }
+    SegmentLinesResult { poly: out, held }
 }
 
 /// The bulge that makes an arc from `from` to `to` pass through `through`. Returns 0 (a straight
