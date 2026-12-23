@@ -151,3 +151,105 @@ fn non_finite_query_inputs_return_no_hit() {
     assert!(hit(&d, Vec2::ZERO, f64::NAN, mode::INT).is_none());
     assert!(hit(&d, Vec2::new(f64::INFINITY, 0.0), 0.1, mode::INT).is_none());
 }
+
+const DEFAULT: u32 = mode::END | mode::MID | mode::CEN | mode::INT | mode::NEA;
+/// The middle of the radius-200 arc round (1000, 0) between lines along y = 0 and x = 1000.
+const ARC_MID: Vec2 = Vec2 { x: 800.0 + 200.0 * std::f64::consts::FRAC_1_SQRT_2, y: 200.0 - 200.0 * std::f64::consts::FRAC_1_SQRT_2 };
+const CORNER: Vec2 = Vec2 { x: 1000.0, y: 0.0 };
+
+fn add_arc(d: &mut Drawing, center: Vec2, radius: f64, start: f64, end: f64) {
+    d.add(&Space::Model, Common::default(), EntityKind::Arc(cadcraft_doc::Arc { center: center.to3(0.0), radius, start, end })).unwrap();
+}
+
+fn tab(d: &Drawing, cursor: Vec2, aperture: f64, osmode: u32) -> Vec<SnapHit> {
+    cadcraft_engine::pointmod::snap_candidates(d, &Space::Model, cursor, aperture, osmode, None, false)
+}
+
+/// Two lines filleted at radius 200 by FILLET itself, in separate objects or one polyline.
+fn filleted(polyline: bool) -> Drawing {
+    let mut s = cadcraft_engine::Session::new();
+    if polyline {
+        s.execute("pline", &serde_json::json!({ "points": [[0, 0], [1000, 0], [1000, 900]] })).unwrap();
+    } else {
+        s.execute("line", &serde_json::json!({ "points": [[0, 0], [1000, 0]] })).unwrap();
+        s.execute("line", &serde_json::json!({ "points": [[1000, 0], [1000, 900]] })).unwrap();
+    }
+    let handles: Vec<String> = s.doc().unwrap().model.iter().map(|e| e.handle.hex()).collect();
+    let (h1, h2) = (handles.first().unwrap(), handles.last().unwrap());
+    s.execute("fillet", &serde_json::json!({ "h1": h1, "p1": [500, 0], "h2": h2, "p2": [1000, 500], "radius": 200 })).unwrap();
+    s.doc().unwrap().clone()
+}
+
+#[test]
+fn a_filleted_corner_offers_the_sharp_corner() {
+    for polyline in [false, true] {
+        let d = filleted(polyline);
+        // On the arc: Tab reaches it after every other snap but Nearest.
+        let all = tab(&d, ARC_MID, 5.0, DEFAULT);
+        let at = all.iter().position(|h| h.mode == mode::INT && h.point.near(CORNER, 1e-6));
+        let at = at.unwrap_or_else(|| panic!("polyline {polyline}: no sharp corner in {all:?}"));
+        assert_eq!(all.first().map(|h| h.mode), Some(mode::MID), "{all:?}");
+        assert!(all.iter().take(at).all(|h| h.mode != mode::NEA) && all.iter().skip(at + 1).all(|h| h.mode == mode::NEA), "{all:?}");
+        // With only Intersection and Nearest it is what a click takes.
+        let h = hit(&d, ARC_MID, 5.0, mode::INT | mode::NEA).unwrap();
+        assert!(h.mode == mode::INT && h.point.near(CORNER, 1e-6) && h.source.is_some(), "{h:?}");
+        assert!(hit(&d, ARC_MID, 5.0, mode::END).is_none(), "only with Intersection running");
+        // Near the corner itself, well off the arc.
+        let h = hit(&d, Vec2::new(1003.0, -3.0), 5.0, DEFAULT).unwrap();
+        assert!(h.mode == mode::INT && h.point.near(CORNER, 1e-6), "{h:?}");
+    }
+}
+
+#[test]
+fn a_sharp_corner_outside_the_bounds_of_its_arc_is_found_with_and_without_an_index() {
+    // The lines make a V whose arc is a shallow piece at the bottom, below which the corner lies.
+    for crowd in [0, 400] {
+        let mut d = Drawing::new_metric();
+        for i in 0..crowd {
+            add_line(&mut d, Vec2::new(5000.0 + f64::from(i), 5000.0), Vec2::new(5000.0 + f64::from(i), 5001.0));
+        }
+        let a = std::f64::consts::FRAC_PI_4;
+        add_arc(&mut d, Vec2::ZERO, 100.0, -3.0 * a, -a);
+        for sx in [-1.0, 1.0] {
+            let end = Vec2::new(sx * 100.0 * a.cos(), -100.0 * a.sin());
+            add_line(&mut d, end, end + Vec2::new(sx * 300.0, 300.0));
+        }
+        let sharp = Vec2::new(0.0, -100.0 * std::f64::consts::SQRT_2);
+        let h = hit(&d, sharp + Vec2::new(1.0, -1.0), 3.0, DEFAULT).unwrap_or_else(|| panic!("crowd {crowd}: no snap"));
+        assert!(h.mode == mode::INT && h.point.near(sharp, 1e-6), "{h:?}");
+    }
+}
+
+#[test]
+fn an_arc_with_no_sharp_corner_offers_none() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let none = |d: &Drawing, cursor: Vec2, what: &str| {
+        let all = tab(d, cursor, 5.0, mode::INT);
+        assert!(all.is_empty(), "{what}: {all:?}");
+    };
+    // A quarter arc with nothing at one end, then with a line there that is not tangent.
+    let mut d = Drawing::new_metric();
+    add_arc(&mut d, Vec2::new(800.0, 200.0), 200.0, 3.0 * FRAC_PI_2, 0.0);
+    add_line(&mut d, Vec2::ZERO, Vec2::new(800.0, 0.0));
+    none(&d, ARC_MID, "one line");
+    none(&d, CORNER, "one line, at the corner");
+    add_line(&mut d, Vec2::new(1000.0, 200.0), Vec2::new(1010.0, 900.0));
+    none(&d, ARC_MID, "not tangent");
+    // A tangent line that stops short of the arc's end.
+    let mut d = Drawing::new_metric();
+    add_arc(&mut d, Vec2::new(800.0, 200.0), 200.0, 3.0 * FRAC_PI_2, 0.0);
+    add_line(&mut d, Vec2::ZERO, Vec2::new(800.0, 0.0));
+    add_line(&mut d, Vec2::new(1000.0, 201.0), Vec2::new(1000.0, 900.0));
+    none(&d, ARC_MID, "a gap");
+    // A semicircle between parallel lines, and an arc of more than half a turn.
+    let mut d = Drawing::new_metric();
+    add_arc(&mut d, Vec2::ZERO, 100.0, -FRAC_PI_2, FRAC_PI_2);
+    add_line(&mut d, Vec2::new(0.0, -100.0), Vec2::new(-500.0, -100.0));
+    add_line(&mut d, Vec2::new(0.0, 100.0), Vec2::new(-500.0, 100.0));
+    none(&d, Vec2::new(100.0, 0.0), "semicircle");
+    let mut d = Drawing::new_metric();
+    add_arc(&mut d, Vec2::ZERO, 100.0, -FRAC_PI_2, PI);
+    add_line(&mut d, Vec2::new(0.0, -100.0), Vec2::new(-500.0, -100.0));
+    add_line(&mut d, Vec2::new(-100.0, 0.0), Vec2::new(-100.0, -500.0));
+    none(&d, Vec2::polar(Vec2::ZERO, 100.0, PI / 4.0), "a major arc");
+}

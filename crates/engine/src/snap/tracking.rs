@@ -206,7 +206,9 @@ impl Path {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Acquired {
-    /// An object snap point; `ext` is the extension path when it is a line or arc endpoint.
+    /// An object snap point; `ext` is the extension path when it is a line or arc endpoint. For the
+    /// centre of a circle or arc rested on with Extension running it is that whole circle, and the
+    /// extensions are the lines through the centre (LAMB, T775).
     Point {
         at: Vec2,
         name: &'static str,
@@ -521,8 +523,13 @@ impl Tracker {
                             cross: None,
                         }));
                     }
-                    if let Some(shape) = ext.filter(|_| cfg.running(mode::EXT)) {
+                    let Some(shape) = ext.filter(|_| cfg.running(mode::EXT)) else { continue };
+                    if !matches!(shape, PathShape::Circle { center, .. } if center == at) {
                         out.push(Path { shape, kind: PathKind::Extension, from: at, name: "Extension", cross: None });
+                    } else if !cfg.otrack {
+                        // Object snap tracking sends the same lines.
+                        let (kind, name) = (PathKind::Extension, "Extension");
+                        out.extend(cfg.track_angles.iter().map(|a| Path { shape: ray(at, *a), kind, from: at, name, cross: None }));
                     }
                 }
                 Acquired::Parallel { dir, .. } => {
@@ -694,7 +701,8 @@ impl Tracker {
 
 /// What resting the cursor at `cursor` would acquire: the object snap `hit` there (with its
 /// extension when it is a line or arc endpoint and EXT runs), else with EXT a line or arc
-/// endpoint, else with PAR a line (there is a base point), else with APP a line, arc or circle.
+/// endpoint or the centre of the circle or arc there, else with PAR a line (there is a base point),
+/// else with APP a line, arc or circle.
 pub fn candidate(
     d: &Drawing,
     space: &Space,
@@ -759,20 +767,16 @@ fn candidate_from_prims(
     {
         return Some(Acquired::Point { at, name: hit.map_or("Endpoint", |h| h.name), ext: Some(ext) });
     }
+    if cfg.running(mode::EXT)
+        && let Some((at, ext)) = curve_centre(prims, cursor, aperture)
+        && hit.is_none_or(|h| !cfg.otrack || h.point.dist(at) <= cadcraft_geom::EPS * (1.0 + at.len()))
+    {
+        return Some(Acquired::Point { at, name: hit.filter(|_| cfg.otrack).map_or("Extension", |h| h.name), ext: Some(ext) });
+    }
     if let Some(h) = hit {
         return cfg.otrack.then_some(Acquired::Point { at: h.point, name: h.name, ext: None });
     }
-    let (prim, at) = prims
-        .iter()
-        .filter(|p| super::extendable(p))
-        .filter_map(|p| {
-            let at = super::prim_segments(p)
-                .iter()
-                .map(|s| super::fix_circle(s).closest(cursor))
-                .min_by(|a, b| a.dist(cursor).total_cmp(&b.dist(cursor)))?;
-            (at.is_finite() && at.dist(cursor) <= aperture).then_some((p, at))
-        })
-        .min_by(|a, b| a.1.dist(cursor).total_cmp(&b.1.dist(cursor)))?;
+    let (prim, at) = nearest_extendable(prims, cursor, aperture)?;
     let line = match prim {
         Prim::Seg(Segment::Line(l)) => Some((l.b - l.a).normalized()),
         Prim::Infinite { dir, .. } => Some(dir.normalized()),
@@ -794,6 +798,32 @@ fn candidate_from_prims(
         return shape.is_finite().then_some(Acquired::Apparent { at, shape });
     }
     None
+}
+
+/// The line, arc or circle passing nearest `cursor` within `aperture`, and its nearest point.
+fn nearest_extendable(prims: &[Prim], cursor: Vec2, aperture: f64) -> Option<(&Prim, Vec2)> {
+    prims
+        .iter()
+        .filter(|p| super::extendable(p))
+        .filter_map(|p| {
+            let at = super::prim_segments(p)
+                .iter()
+                .map(|s| super::fix_circle(s).closest(cursor))
+                .min_by(|a, b| a.dist(cursor).total_cmp(&b.dist(cursor)))?;
+            (at.is_finite() && at.dist(cursor) <= aperture).then_some((p, at))
+        })
+        .min_by(|a, b| a.1.dist(cursor).total_cmp(&b.1.dist(cursor)))
+}
+
+/// The centre of the circle or arc under `cursor`, away from an arc's ends, with its whole circle.
+fn curve_centre(prims: &[Prim], cursor: Vec2, aperture: f64) -> Option<(Vec2, PathShape)> {
+    let (center, radius) = match nearest_extendable(prims, cursor, aperture)?.0 {
+        Prim::Circle(c) => (c.center, c.radius),
+        Prim::Seg(s @ Segment::Arc { arc, .. }) if s.start().dist(cursor) > aperture && s.end().dist(cursor) > aperture => (arc.center, arc.radius),
+        _ => return None,
+    };
+    let shape = PathShape::Circle { center, radius, gap: None };
+    shape.is_finite().then_some((center, shape))
 }
 
 /// The open ends of a primitive and the extension path from each: a line runs on straight, an

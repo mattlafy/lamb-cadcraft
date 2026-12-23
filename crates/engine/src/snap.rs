@@ -1,5 +1,6 @@
 //! Object snaps (OSNAP), polar tracking and ortho.
 
+mod corners;
 mod curves;
 pub mod iso;
 pub mod tracking;
@@ -395,10 +396,13 @@ fn with_providers(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmod
     best
 }
 
+pub use corners::{CutCorner, SnapShape, SnapShapeFn, register_snap_shape};
+
 /// How a hit ranks against the hits of another space (paper space, another viewport) and, for
 /// Tab, against the other candidates: first the order [`finish`] tries them in (snap points, then
 /// a perpendicular or tangent on the object under the cursor or a center found from its curve,
-/// then deferred snaps, then Nearest), then its score within that tier, in the units of the cursor.
+/// then deferred snaps, then the sharp corner of a fillet, then Nearest), then its score within
+/// that tier, in the units of the cursor.
 #[derive(Clone, Copy, Debug)]
 struct Rank {
     tier: u8,
@@ -552,6 +556,10 @@ fn collect_in(
             }
         }
     }
+    // LAMB (fork, T775): the sharp corner of a fillet or chamfer.
+    if osmode & mode::INT != 0 {
+        corners::collect(d, space, ix, cursor, aperture, frozen, &near_prims, &mut cands, &mut src);
+    }
     Some((cands, near_prims, src))
 }
 
@@ -599,6 +607,10 @@ pub(crate) fn extendable(p: &Prim) -> bool {
 pub(crate) struct Sources {
     cands: Vec<Option<SnapSource>>,
     prims: Vec<Option<SnapSource>>,
+    /// The corners the drawn shapes of the gathered objects cut off ([`corners`]).
+    cuts: Vec<(CutCorner, Option<SnapSource>)>,
+    /// The sharp corners whose arc or cut is under the cursor, with its distance.
+    corners: Vec<(f64, Vec2, Option<SnapSource>)>,
 }
 
 /// What the nearby primitive `i` lies on.
@@ -724,7 +736,9 @@ pub(crate) fn gather_in(
         let mut sink = Sink { osmode, aperture, probe, cands: &mut cands, near: &mut near_prims };
         // A record kept as read snaps to its graphics one by one, below.
         if !matches!(e.kind, EntityKind::Unknown(_)) {
-            sink.object(&e.kind, None);
+            let shape = corners::shape_of(d, e);
+            sink.object(shape.as_ref().map_or(&e.kind, |s| &s.kind), None);
+            src.cuts.extend(shape.into_iter().flat_map(|s| s.cuts).map(|c| (c, own)));
         }
         // A block reference snaps to the objects inside it, placed by its transform; each snap
         // remembers the object it came from, whose Z it takes.
@@ -738,7 +752,7 @@ pub(crate) fn gather_in(
         // A proxy snaps to what its graphics draw, and a dimension kept as read to the objects of
         // the block it draws through a reference in them (#3438).
         if let EntityKind::Unknown(u) = &e.kind {
-            let f = &mut |be: &Entity, m: &Mat3, z| leaf_with_source(be, m, z, e.handle, &mut sink, &mut src);
+            let f = &mut |be: &Entity, m: &Mat3, z| leaf_with_source(d, be, m, z, e.handle, &mut sink, &mut src);
             graphics_leaves(d, u, &Mat3::IDENTITY, Some((0.0, 1.0)), 0, &mut budget, Inside::snapped(frozen), f);
         }
         src.cands.resize(cands.len(), own);
@@ -760,21 +774,23 @@ fn leaves_with_sources(
     sink: &mut Sink<'_>,
     src: &mut Sources,
 ) {
-    block_leaves(d, ins, &Mat3::IDENTITY, z, 0, budget, Inside::snapped(frozen), &mut |be, m, z| leaf_with_source(be, m, z, handle, sink, src));
+    block_leaves(d, ins, &Mat3::IDENTITY, z, 0, budget, Inside::snapped(frozen), &mut |be, m, z| leaf_with_source(d, be, m, z, handle, sink, src));
 }
 
 /// The snaps on `be`, an object drawn inside the drawing's object `handle` and placed by `m` and
 /// `z`, each remembering it.
-fn leaf_with_source(be: &Entity, m: &Mat3, z: Option<(f64, f64)>, handle: Handle, sink: &mut Sink<'_>, src: &mut Sources) {
+fn leaf_with_source(d: &Drawing, be: &Entity, m: &Mat3, z: Option<(f64, f64)>, handle: Handle, sink: &mut Sink<'_>, src: &mut Sources) {
     let own = Some(SnapSource { handle, leaf: None });
     let (c0, p0) = (sink.cands.len(), sink.near.len());
-    sink.object(&be.kind, Some(m));
+    let shape = corners::shape_of(d, be);
+    sink.object(shape.as_ref().map_or(&be.kind, |s| &s.kind), Some(m));
     let leaf = z.zip(m.inverse()).map(|((z0, zs), to_block)| BlockLeaf { handle: be.handle, to_block, z0, zs });
     let from = Some(SnapSource { handle, leaf });
     src.cands.resize(c0, own);
     src.cands.resize(sink.cands.len(), from);
     src.prims.resize(p0, own);
     src.prims.resize(sink.near.len(), from);
+    src.cuts.extend(shape.into_iter().flat_map(|s| s.cuts).filter_map(|c| Some((corners::placed(&c, m)?, from))));
 }
 
 /// Picks the best of the gathered candidates, adding the base-dependent and deferred snaps, with
@@ -787,7 +803,8 @@ fn leaf_with_source(be: &Entity, m: &Mat3, z: Option<(f64, f64)>, handle: Handle
 ///    wherever its point lies (see [`from_base_on_objects`]), or the center of a circle, arc or
 ///    ellipse under the cursor (see [`curve_centers`]): the object nearest the cursor;
 /// 2. a deferred perpendicular or tangent (no base point yet);
-/// 3. Nearest.
+/// 3. the sharp corner of a fillet or chamfer under the cursor (see [`corners`]);
+/// 4. Nearest.
 ///
 /// [`finish_all`] keeps every candidate in this order, for Tab.
 #[allow(clippy::too_many_arguments)]
@@ -840,6 +857,10 @@ fn finish(
         let score = h.point.dist(cursor);
         return Some((h, Rank { tier: 2, score }));
     }
+    let corner = src.corners.iter().filter(|(_, p, _)| visible(*p)).min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((score, p, source)) = corner {
+        return Some((SnapHit { source: *source, ..SnapHit::plain(mode::INT, *p) }, Rank { tier: 3, score: *score }));
+    }
     if osmode & mode::NEA != 0 {
         // The closest point of all nearby objects, whatever their drawing order.
         let nb = near_prims
@@ -848,7 +869,7 @@ fn finish(
             .filter_map(|(i, p)| nearest_point(p, cursor, aperture, &visible).map(|(score, q)| (score, q, i)))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((score, p, i)) = nb {
-            return Some((SnapHit { source: prim_source(src, i), ..SnapHit::plain(mode::NEA, p) }, Rank { tier: 3, score }));
+            return Some((SnapHit { source: prim_source(src, i), ..SnapHit::plain(mode::NEA, p) }, Rank { tier: 4, score }));
         }
     }
     None
@@ -856,8 +877,8 @@ fn finish(
 
 /// [`finish`], keeping every candidate with its [`Rank`], in the order [`finish`] prefers them:
 /// the snap points best first, then the perpendiculars and tangents on the objects under the
-/// cursor and the centers found from their curves, then the deferred snaps, then the nearest point
-/// of each object nearby.
+/// cursor and the centers found from their curves, then the deferred snaps, then the sharp corners of
+/// the fillets and chamfers there, then the nearest point of each object nearby.
 #[allow(clippy::too_many_arguments)]
 fn finish_all(
     mut cands: Vec<(u32, Vec2)>,
@@ -896,9 +917,11 @@ fn finish_all(
         let hits = deferred_hits(near_prims, &src.prims, cursor, aperture, deferrable, clip);
         out.extend(hits.into_iter().map(|h| (h, Rank { tier: 2, score: h.point.dist(cursor) })));
     }
+    let corners = src.corners.iter().filter(|(_, p, _)| visible(*p));
+    out.extend(corners.map(|(score, p, source)| (SnapHit { source: *source, ..SnapHit::plain(mode::INT, *p) }, Rank { tier: 3, score: *score })));
     if osmode & mode::NEA != 0 {
         let near = near_prims.iter().enumerate().filter_map(|(i, p)| nearest_point(p, cursor, aperture, &visible).map(|(score, q)| (score, q, i)));
-        out.extend(near.map(|(score, p, i)| (SnapHit { source: prim_source(src, i), ..SnapHit::plain(mode::NEA, p) }, Rank { tier: 3, score })));
+        out.extend(near.map(|(score, p, i)| (SnapHit { source: prim_source(src, i), ..SnapHit::plain(mode::NEA, p) }, Rank { tier: 4, score })));
     }
     out.sort_by(|a, b| a.1.cmp(&b.1));
     out
