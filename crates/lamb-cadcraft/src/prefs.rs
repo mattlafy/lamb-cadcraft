@@ -4,7 +4,8 @@
 //! [`get`] and [`set`] read and write one typed key. Keys this build does not know are kept. A file
 //! that is not a JSON object reads as empty and stays as it is until the next [`set`].
 //!
-//! Keys: `companyDetails`, the company detail library's folder ([`crate::detaillib`]).
+//! Keys: `companyDetails`, the company detail library's folder ([`crate::detaillib`]); `inferLines`,
+//! whether a new view starts with the lines the 3D implies, ghosted ([`infer_lines`]).
 
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -93,6 +94,20 @@ pub(crate) fn set<T: Serialize>(key: &str, value: Option<&T>) -> Result<(), Stri
         }
     }
     write_all(all)
+}
+
+const INFER_KEY: &str = "inferLines";
+
+/// Whether a new plan, section or elevation starts with the lines the 3D implies, ghosted. On until
+/// turned off, then off in every drawing until turned on (LAMB T611).
+pub(crate) fn infer_lines() -> bool {
+    get(INFER_KEY).unwrap_or(true)
+}
+
+/// Turns [`infer_lines`] over, giving what it now is.
+pub(crate) fn flip_infer_lines() -> Result<bool, String> {
+    let on = !infer_lines();
+    set(INFER_KEY, Some(&on)).map(|()| on)
 }
 
 #[cfg(test)]

@@ -205,8 +205,14 @@ fn source_id_prefix(key: &str) -> &str {
 
 /// The reconcile sweep: diff what is implied now against the unaccepted AI lines that exist —
 /// create the missing, re-place the moved, delete the no-longer-implied. Never touches accepted AI
-/// lines, assistant-produced ones, or user geometry.
-pub fn reconcile_ai_lines(doc: &mut impl ProjectWrite, now: &str, mint: &mut impl FnMut() -> Id) -> Result<ReconcileResult, String> {
+/// lines, assistant-produced ones, or user geometry. Missing ones are created only in the views of
+/// `create_in`, `None` meaning every view (as TS does); existing ones follow in every view.
+pub fn reconcile_ai_lines(
+    doc: &mut impl ProjectWrite,
+    now: &str,
+    create_in: Option<&HashSet<Id>>,
+    mint: &mut impl FnMut() -> Id,
+) -> Result<ReconcileResult, String> {
     let mut result = ReconcileResult::default();
     let view_ids: Vec<(Id, ViewKind, bool)> = doc.views().map(|v| (v.id, v.kind, v.placement.is_some())).collect();
 
@@ -352,6 +358,9 @@ pub fn reconcile_ai_lines(doc: &mut impl ProjectWrite, now: &str, mint: &mut imp
             result.created_links.extend(new_links);
             continue;
         }
+        if create_in.is_some_and(|views| !views.contains(&want.view_id)) {
+            continue;
+        }
 
         let entity = DrawingEntity {
             id: mint(),
@@ -488,7 +497,7 @@ mod filled_slot_tests {
             n += 1;
             Id(n)
         };
-        reconcile_ai_lines(p, "2026-01-01T00:00:00.000Z", &mut mint).expect("sweep")
+        reconcile_ai_lines(p, "2026-01-01T00:00:00.000Z", None, &mut mint).expect("sweep")
     }
 
     /// The fixture swept to rest, and one pending line this sweep owns: (id, view, origin).
@@ -513,6 +522,24 @@ mod filled_slot_tests {
             .flat_map(|v| v.entities().iter())
             .filter_map(|e| e.ai_origin.as_ref().filter(|o| o.proposal_id == key).map(|o| (e.id, o.accepted)))
             .collect()
+    }
+
+    #[test]
+    fn a_missing_line_is_created_only_in_the_views_asked_for() {
+        let (mut p, e) = settled();
+        p.remove_entities(&HashSet::from([e.id]));
+        let mut n = 1u64 << 45;
+        let mut run = |p: &mut Project, views: &HashSet<Id>| {
+            reconcile_ai_lines(p, "2026-01-01T00:00:00.000Z", Some(views), &mut || {
+                n += 1;
+                Id(n)
+            })
+            .expect("sweep")
+        };
+        let r = run(&mut p, &HashSet::new());
+        assert!(r.created_entities.is_empty() && r.removed_entities.is_empty(), "nothing added, the others stay: {r:?}");
+        let r = run(&mut p, &HashSet::from([e.view_id]));
+        assert_eq!(r.created_entities.iter().map(|c| c.view_id).collect::<Vec<_>>(), [e.view_id]);
     }
 
     #[test]
