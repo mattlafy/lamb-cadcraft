@@ -121,6 +121,7 @@ fn no_drawing(ctx: &egui::Context, title: &str, open: &mut bool) {
 /// Linetype Manager: current linetype and global scale, loaded linetypes, and load/current actions; returns the command to run after drawing.
 fn linetype(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let t = Tokens::get();
+    let phone = app.phone_layout();
     let Ok(d) = app.session.doc() else {
         no_drawing(ctx, "Linetype Manager", open);
         return None;
@@ -139,7 +140,8 @@ fn linetype(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let mut sel = temp::<String>(ctx, "ltmgr_sel").filter(|s| rows.iter().any(|r| r.0.eq_ignore_ascii_case(s))).unwrap_or_else(|| current.clone());
     let mut action = None;
     let mut pick_lin = false;
-    egui::Window::new("Linetype Manager").open(open).default_size(vec2(520.0, 360.0)).resizable(true).show(ctx, |ui| {
+    let window = egui::Window::new("Linetype Manager").open(open).default_size(vec2(520.0, 360.0)).resizable(true);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("ltmgr_load").selected_text("Load...").width(110.0).show_ui(ui, |ui| {
                 if library.is_empty() {
@@ -167,7 +169,9 @@ fn linetype(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         });
         ui.label(RichText::new(format!("Current linetype: {current}")).color(t.text_dim));
         ui.separator();
-        egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+        // LAMB (fork, T784): on a phone the table scrolls sideways too.
+        let height = crate::phone::list_height(phone, ctx, 240.0);
+        egui::ScrollArea::new([phone, true]).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             egui::Grid::new("ltmgr_grid").striped(true).num_columns(3).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
                 for h in ["Linetype", "Appearance", "Description"] {
                     ui.label(RichText::new(h).strong());
@@ -201,6 +205,7 @@ fn linetype(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                 action = Some(("ltscale", json!({ "scale": v })));
             }
         });
+        crate::phone::follow_focus(phone, ui);
     });
     set_temp(ctx, "ltmgr_sel", sel);
     // The user's .lin file, asked for once the window is drawn. Errors are echoed by `run`.
@@ -357,6 +362,7 @@ struct Style {
 }
 
 fn table_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
+    let phone = app.phone_layout();
     let Ok(d) = app.session.doc() else {
         no_drawing(ctx, "Table Style", open);
         return None;
@@ -379,10 +385,11 @@ fn table_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action
         styles.push(Style { name: s.name, fields: Vec::new() });
     }
     let current = d.header.str("CTABLESTYLE", "Standard");
-    style_manager(ctx, open, "Table Style", "tablestyle", &current, &styles)
+    style_manager(phone, ctx, open, "Table Style", "tablestyle", &current, &styles)
 }
 
 fn mleader_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
+    let phone = app.phone_layout();
     let Ok(d) = app.session.doc() else {
         no_drawing(ctx, "Multileader Style", open);
         return None;
@@ -408,12 +415,12 @@ fn mleader_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Acti
         styles.push(Style { name: s.name, fields: Vec::new() });
     }
     let current = d.header.str("CMLEADERSTYLE", "Standard");
-    style_manager(ctx, open, "Multileader Style", "mleaderstyle", &current, &styles)
+    style_manager(phone, ctx, open, "Multileader Style", "mleaderstyle", &current, &styles)
 }
 
 /// A style list (set current, new) beside the selected style's properties. `cmd` takes
 /// `{name, <field>: value, current?}`.
-fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'static str, current: &str, styles: &[Style]) -> Action {
+fn style_manager(phone: bool, ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'static str, current: &str, styles: &[Style]) -> Action {
     let t = Tokens::get();
     let sel_key = format!("{cmd}_sel");
     let new_key = format!("{cmd}_new");
@@ -422,45 +429,49 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
     let mut new_name = temp::<String>(ctx, &new_key).unwrap_or_default();
     let mut err_msg = temp::<Option<String>>(ctx, &err_key).flatten().or_else(|| temp::<String>(ctx, &err_key));
     let mut action = None;
-    egui::Window::new(title).open(open).default_size(vec2(540.0, 320.0)).resizable(true).show(ctx, |ui| {
+    let window = egui::Window::new(title).open(open).default_size(vec2(540.0, 320.0)).resizable(true);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         ui.label(RichText::new(format!("Current style: {current}")).color(t.text_dim));
         ui.separator();
-        ui.columns(2, |cols| {
-            let [left, right] = cols else { return };
+        let list = |left: &mut egui::Ui, (sel, err_msg, action, new_name): &mut (&mut String, &mut Option<String>, &mut Action, &mut String)| {
             left.label(RichText::new("Styles").strong());
-            egui::ScrollArea::vertical().id_salt((cmd, "list")).max_height(200.0).auto_shrink([false, true]).show(left, |ui| {
+            let height = crate::phone::list_height(phone, ctx, 200.0);
+            egui::ScrollArea::vertical().id_salt((cmd, "list")).max_height(height).auto_shrink([false, true]).show(left, |ui| {
                 for s in styles {
                     let mut label = RichText::new(&s.name);
                     if s.name.eq_ignore_ascii_case(current) {
                         label = label.strong();
                     }
-                    if ui.selectable_label(s.name == sel, label).clicked() {
-                        sel = s.name.clone();
-                        err_msg = None;
+                    if ui.selectable_label(s.name == **sel, label).clicked() {
+                        **sel = s.name.clone();
+                        **err_msg = None;
                     }
                 }
             });
             if left.add_enabled(!sel.eq_ignore_ascii_case(current), egui::Button::new("Set Current")).clicked() {
-                action = Some((cmd, json!({ "name": sel })));
-                err_msg = None;
+                **action = Some((cmd, json!({ "name": sel })));
+                **err_msg = None;
             }
             left.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut new_name).hint_text("New style name").desired_width(120.0)).on_hover_text("New style name");
+                ui.add(egui::TextEdit::singleline(*new_name).hint_text("New style name").desired_width(120.0)).on_hover_text("New style name");
                 let name = new_name.trim().to_string();
                 let ok = !name.is_empty() && !styles.iter().any(|s| s.name.eq_ignore_ascii_case(&name));
                 if ui.add_enabled(ok, egui::Button::new("New")).clicked() {
-                    action = Some((cmd, json!({ "name": name, "current": false })));
-                    sel = name;
+                    **action = Some((cmd, json!({ "name": name, "current": false })));
+                    **sel = name;
                     new_name.clear();
-                    err_msg = None;
+                    **err_msg = None;
                 }
             });
+        };
+        let details = |right: &mut egui::Ui, (sel, err_msg, action, _): &mut (&mut String, &mut Option<String>, &mut Action, &mut String)| {
             right.label(RichText::new(format!("Properties of {sel}")).strong());
-            if let Some(err) = &err_msg {
+            if let Some(err) = &**err_msg {
                 right.colored_label(t.warn, err);
             }
-            let Some(style) = styles.iter().find(|s| s.name == sel) else { return };
-            egui::ScrollArea::vertical().id_salt((cmd, "props_scroll")).max_height(200.0).auto_shrink([false, true]).show(right, |right| {
+            let Some(style) = styles.iter().find(|s| s.name == **sel) else { return };
+            let scroll = egui::ScrollArea::vertical().id_salt((cmd, "props_scroll")).max_height(200.0).auto_shrink([false, true]);
+            crate::phone::part(phone, right, scroll, |right| {
                 egui::Grid::new((cmd, "props")).num_columns(2).spacing(vec2(10.0, 6.0)).show(right, |ui| {
                     for f in &style.fields {
                         let change = match f {
@@ -470,16 +481,16 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
                                     match parsed {
                                         Ok(raw) => match rule.validate(raw) {
                                             Ok(valid) => {
-                                                err_msg = None;
+                                                **err_msg = None;
                                                 Some((*key, json!(valid)))
                                             }
                                             Err(why) => {
-                                                err_msg = Some(format!("{label}: {why}"));
+                                                **err_msg = Some(format!("{label}: {why}"));
                                                 None
                                             }
                                         },
                                         Err(()) => {
-                                            err_msg = Some(format!("{label}: Enter a valid number"));
+                                            **err_msg = Some(format!("{label}: Enter a valid number"));
                                             None
                                         }
                                     }
@@ -491,14 +502,15 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
                                 ui.label("");
                                 let mut b = *v;
                                 ui.checkbox(&mut b, *label).changed().then(|| {
-                                    err_msg = None;
+                                    **err_msg = None;
                                     (*key, json!(b))
                                 })
                             }
                             Field::Choice(key, label, v, choices) => {
                                 ui.label(*label);
                                 let mut picked = None;
-                                egui::ComboBox::from_id_salt((cmd, *key)).selected_text(v.as_str()).show_ui(ui, |ui| {
+                                let list = egui::ComboBox::from_id_salt((cmd, *key)).selected_text(v.as_str());
+                                if phone { list.truncate() } else { list }.show_ui(ui, |ui| {
                                     for c in choices.iter() {
                                         if ui.selectable_label(c == v, c).clicked() && c != v {
                                             picked = Some(c.clone());
@@ -506,19 +518,22 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
                                     }
                                 });
                                 picked.map(|c| {
-                                    err_msg = None;
+                                    **err_msg = None;
                                     (*key, json!(c))
                                 })
                             }
                         };
                         if let Some((key, v)) = change {
-                            action = Some((cmd, json!({ "name": style.name, key: v, "current": false })));
+                            **action = Some((cmd, json!({ "name": style.name, key: v, "current": false })));
                         }
                         ui.end_row();
                     }
                 });
             });
-        });
+        };
+        let mut state = (&mut sel, &mut err_msg, &mut action, &mut new_name);
+        crate::phone::panes(phone, ui, &mut state, list, details, crate::phone::columns);
+        crate::phone::follow_focus(phone, ui);
     });
     set_temp(ctx, &sel_key, sel);
     set_temp(ctx, &new_key, new_name);
@@ -531,6 +546,7 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
 /// Page Setup Manager over layouts sorted by tab order; returns the selected setup command.
 fn page_setup(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let t = Tokens::get();
+    let phone = app.phone_layout();
     let uid = drawing_uid(app);
     let Ok(d) = app.session.doc() else {
         no_drawing(ctx, "Page Setup Manager", open);
@@ -565,58 +581,67 @@ fn page_setup(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action 
         set_temp(ctx, "pagesetup_opened", pass);
     }
     set_temp(ctx, "pagesetup_pass", pass);
-    egui::Window::new("Page Setup Manager").open(open).default_size(vec2(560.0, 300.0)).resizable(true).show(ctx, |ui| {
+    // LAMB (fork, T784): the width the phone's screen leaves the lists beside their labels.
+    let list_width = phone.then(|| (crate::phone::fit_width(phone, ctx, &egui::Frame::window(&ctx.global_style()), 480.0) - 125.0).clamp(0.0, 190.0));
+    let window = egui::Window::new("Page Setup Manager").open(open).default_size(vec2(560.0, 300.0)).resizable(true);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         if layouts.is_empty() {
             ui.label("This drawing has no layouts.");
             return;
         }
-        ui.columns(2, |cols| {
-            let [left, right] = cols else { return };
+        type Picked = (Vec<String>, String, String);
+        type State<'a> = (Option<Picked>, &'a mut Vec<String>, &'a mut String, &'a mut String);
+        let list = |left: &mut egui::Ui, (clicked, chosen, sel, anchor): &mut State<'_>| {
             left.label(RichText::new("Layouts").strong());
             // Another layout is shown from the next pass: this one's fields first keep what was
             // typed in them when the click took their focus. The click's outcome (the picked
-            // layouts, the one shown, where a Shift range starts) is kept here until then.
-            let mut clicked: Option<(Vec<String>, String, String)> = None;
-            egui::ScrollArea::vertical().id_salt("pagesetup_list").max_height(200.0).auto_shrink([false, true]).show(left, |ui| {
+            // layouts, the one shown, where a Shift range starts) is kept in `clicked` until then.
+            let height = crate::phone::list_height(phone, ctx, 200.0);
+            egui::ScrollArea::vertical().id_salt("pagesetup_list").max_height(height).auto_shrink([false, true]).show(left, |ui| {
                 for (_, name, _) in &layouts {
                     if ui.selectable_label(chosen.contains(name), name).clicked() {
                         let order: Vec<&str> = layouts.iter().map(|l| l.1.as_str()).collect();
-                        let (mut c, mut s, mut a) = (chosen.clone(), sel.clone(), anchor.clone());
+                        let (mut c, mut s, mut a) = (chosen.to_vec(), sel.to_string(), anchor.to_string());
                         click_layout(&mut c, &mut s, &mut a, &order, name, ui.input(|i| i.modifiers));
-                        clicked = Some((c, s, a));
+                        *clicked = Some((c, s, a));
                     }
                 }
             });
             left.horizontal(|ui| {
                 if ui.small_button("Select all").on_hover_text("Ctrl+click or Shift+click pick several layouts").clicked() {
-                    clicked = Some((layouts.iter().map(|l| l.1.clone()).collect(), sel.clone(), anchor.clone()));
+                    *clicked = Some((layouts.iter().map(|l| l.1.clone()).collect(), sel.to_string(), anchor.to_string()));
                 }
             });
-            let Some((_, name, page)) = layouts.iter().find(|l| l.1 == sel) else { return };
+        };
+        let details = |right: &mut egui::Ui, (clicked, chosen, sel, anchor): &mut State<'_>| {
+            let Some((_, name, page)) = layouts.iter().find(|l| l.1 == **sel) else { return };
             right.label(RichText::new(format!("Page setup of {name}")).strong());
             if chosen.len() > 1 {
                 right.label(RichText::new(crate::tf!("{n} layouts selected: a change applies to all of them", n = chosen.len())).color(t.text_dim));
             }
             // Layout plotting always prints the whole sheet, so only that area is offered.
             let unit_mm = cadcraft_render::paper::page_unit_mm(d, page);
-            let rows = PageRows { areas: &["layout"], scale: true, center: true, paper_mm: Some(unit_mm == 1.0), unit_mm, list: None };
+            let rows = PageRows { areas: &["layout"], scale: true, center: true, paper_mm: Some(unit_mm == 1.0), unit_mm, list: list_width };
             egui::Grid::new("pagesetup_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(right, |ui| {
                 if let Some((k, v)) = page_rows(ui, egui::Id::unique(("pagesetup", uid, name, opened)), page, &rows, &choices, None, chosen.len() > 1)
                 {
                     if k == NEW_TABLE || k == EDIT_TABLE {
                         menu = Some(((k, v), name.clone()));
                     } else {
-                        action = Some(("pagesetup", pagesetup_change(&chosen, name, k, v)));
+                        action = Some(("pagesetup", pagesetup_change(chosen, name, k, v)));
                     }
                 }
             });
             let (w, h) = if page.landscape { (page.height_mm, page.width_mm) } else { (page.width_mm, page.height_mm) };
             right.label(RichText::new(format!("{w:.1} × {h:.1} mm")).color(t.text_dim));
-            if let Some((c, s, a)) = clicked {
-                (chosen, sel, anchor) = (c, s, a);
+            if let Some((c, s, a)) = clicked.take() {
+                (**chosen, **sel, **anchor) = (c, s, a);
                 ctx.request_repaint();
             }
-        });
+        };
+        let mut state: State<'_> = (None, &mut chosen, &mut sel, &mut anchor);
+        crate::phone::panes(phone, ui, &mut state, list, details, crate::phone::columns);
+        crate::phone::follow_focus(phone, ui);
     });
     set_temp(ctx, "pagesetup_anchor", anchor);
     set_temp(ctx, "pagesetup_sel", sel);
