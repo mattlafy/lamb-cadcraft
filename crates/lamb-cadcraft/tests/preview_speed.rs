@@ -1,0 +1,486 @@
+//! The live preview of travelling lines in a large project (LAMB T782): how long one cursor move
+//! takes ([`dragging_a_linked_wall_keeps_up`], ignored, run in release), and that nothing it keeps
+//! from one move to the next is ever stale.
+//!
+//! ```text
+//! cargo test --release -p lamb-cadcraft --test preview_speed -- --ignored --nocapture
+//! ```
+//! `LAMB_SPEED_MOVES` (200) and `LAMB_SPEED_ROUNDS` (3) set how much is measured.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use cadcraft_color::Rgb;
+use cadcraft_doc::{Common, Drawing, EntityKind, Handle, Line, Space};
+use cadcraft_engine::{Input, Session};
+use cadcraft_geom::{Vec2, Vec3};
+use cadcraft_render::{Kind, Options, overlays};
+use lamb_cadcraft::{DrawingProject, commands, install, lamb_overlay, project_to_drawing, read_document, travel_box_observer, view_block_name};
+use lamb_core::derivation::linking::link_still_coincides;
+use lamb_core::derivation::markers::compute_link_markers_for_view;
+use lamb_core::derivation::read::ProjectRead;
+use lamb_core::derivation::travel::{SegmentMove, travel_faces};
+use lamb_core::geometry::{Point2, Polyline2};
+use lamb_core::model::{Id, Project};
+use serde_json::{Value, json};
+
+type T<X> = Result<X, Box<dyn std::error::Error>>;
+type R = T<()>;
+
+/// The preview is process-global: one test at a time.
+static PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// ------------------------------------------------------------------------------- the fixture --
+
+const STOREY: f64 = 3000.0;
+const CUT: f64 = 1200.0;
+const COLUMN: f64 = 6000.0;
+const ROW: f64 = 5000.0;
+const ROOM: (f64, f64) = (4200.0, 4000.0);
+
+/// `floors` plans P0.. of `columns` x `rows` rooms, each a closed wall outline, the same on every
+/// floor. Rows are shifted along X, so no two walls share a place in an elevation. Each wall a
+/// section S0.. or an elevation E0.. shows is one full-height line there, linked where it crosses
+/// each floor.
+struct Size {
+    floors: usize,
+    columns: usize,
+    rows: usize,
+    /// One along each row, then one along each column.
+    sections: usize,
+    /// One in front of each row, then as many again as asked, 100 further out.
+    elevations: usize,
+    /// Lines in model space.
+    objects: usize,
+    /// Every room this much further right.
+    shift: f64,
+}
+
+const LARGE: Size = Size { floors: 8, columns: 15, rows: 10, sections: 12, elevations: 12, objects: 50_000, shift: 0.0 };
+const SMALL: Size = Size { floors: 3, columns: 3, rows: 2, sections: 3, elevations: 2, objects: 10, shift: 0.0 };
+
+impl Size {
+    /// The lower left corner of a room.
+    fn corner(&self, column: usize, row: usize) -> (f64, f64) {
+        (column as f64 * COLUMN + row as f64 * 173.0 + self.shift, row as f64 * ROW)
+    }
+
+    fn vertical(&self, i: usize) -> Value {
+        let (name, intent, from, to) = if i < self.sections {
+            let (from, to) = if i < self.rows {
+                let y = i as f64 * ROW + 2000.0;
+                ([-1000.0, y], [self.columns as f64 * COLUMN + 3000.0, y])
+            } else {
+                let x = (i - self.rows) as f64 * COLUMN + 3000.0;
+                ([x, -1000.0], [x, self.rows as f64 * ROW])
+            };
+            (format!("S{i}"), "section", from, to)
+        } else {
+            let e = i - self.sections;
+            let y = (e % self.rows) as f64 * ROW - 500.0 + 100.0 * (e / self.rows) as f64;
+            (format!("E{e}"), "elevation", [-1000.0, y], [self.columns as f64 * COLUMN + 3000.0, y])
+        };
+        json!({"id": 101 + i, "kind": "vertical", "intent": intent, "name": name, "entities": [], "placement": {"kind": "vertical",
+            "hostViewId": 1, "transform": ident(), "cutLine": outline(&[from, to])}})
+    }
+
+    /// The row an elevation shows; the walls behind it have markers there and no lines.
+    fn shown_row(&self, vertical: usize) -> Option<usize> {
+        vertical.checked_sub(self.sections).map(|e| e % self.rows)
+    }
+
+    fn drawing(&self) -> T<Drawing> {
+        let mut next = 1000u64;
+        let mut row_of: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut views = Vec::new();
+        for f in 0..self.floors {
+            let mut walls = Vec::new();
+            for row in 0..self.rows {
+                for column in 0..self.columns {
+                    let (x, y) = self.corner(column, row);
+                    let (r, t) = (x + ROOM.0, y + ROOM.1);
+                    walls.push(entity(next, 1 + f as u64, &[[x, y], [r, y], [r, t], [x, t], [x, y]]));
+                    row_of.insert(next, row);
+                    next += 1;
+                }
+            }
+            views.push(json!({"id": 1 + f, "kind": "plan", "name": format!("P{f}"), "entities": walls,
+                "placement": {"kind": "plan", "cutElevation": CUT + STOREY * f as f64, "levelId": 41, "transform": ident()}}));
+        }
+        let verticals = self.sections + self.elevations;
+        views.extend((0..verticals).map(|i| self.vertical(i)));
+        let unlinked: Project = serde_json::from_value(project(&views, &[]))?;
+
+        let height = STOREY * self.floors as f64;
+        let mut links = Vec::new();
+        for i in 0..verticals {
+            let view = 101 + i as u64;
+            // Where a line belongs (thousandths of u) and the markers it runs through.
+            let mut lines: BTreeMap<i64, Vec<_>> = BTreeMap::new();
+            for m in compute_link_markers_for_view(&unlinked, Id(view))? {
+                if self.shown_row(i).is_none_or(|row| row_of.get(&m.source_entity_id.0) == Some(&row)) {
+                    lines.entry((m.position.x * 1e3).round() as i64).or_default().push(m);
+                }
+            }
+            let mut drawn = Vec::new();
+            for (u, markers) in lines {
+                let x = u as f64 / 1e3;
+                drawn.push(entity(next, view, &[[x, 0.0], [x, height]]));
+                for m in markers {
+                    links.push(json!({"id": 1_000_000 + links.len(), "origin": "automatic", "createdAt": "2026-01-01T00:00:00.000Z",
+                        "createdBy": {"kind": "user", "userId": "t"},
+                        "a": {"entityId": next, "segmentIndex": 0, "segmentParam": m.position.y / height},
+                        "b": {"entityId": m.source_entity_id.0, "segmentIndex": m.source_segment_index, "segmentParam": m.source_segment_param}}));
+                }
+                next += 1;
+            }
+            let v = views.iter_mut().find(|v| v["id"] == json!(view)).ok_or("no view")?;
+            v["entities"] = json!(drawn);
+        }
+        let mut d = project_to_drawing(&serde_json::from_value(project(&views, &links))?)?.0;
+        for i in 0..self.objects {
+            let (x, y) = ((i % 250) as f64 * 100.0, (i / 250) as f64 * 100.0);
+            let line = Line { a: Vec3::new(x, y, 0.0), b: Vec3::new(x + 80.0, y + 40.0, 0.0) };
+            d.add(&Space::Model, Common::default(), EntityKind::Line(line))?;
+        }
+        let p = DrawingProject::new(&d)?;
+        for l in p.document().links.iter().step_by(1 + links.len() / 50) {
+            assert!(link_still_coincides(&p, l)?, "fixture link holds: {l:?}");
+        }
+        drop(p);
+        Ok(d)
+    }
+
+    /// Its index among the open drawings.
+    fn open(&self, s: &mut Session) -> T<usize> {
+        let i = s.open_drawing(self.drawing()?, "t782", None);
+        install(s);
+        s.viewport_px = (1600.0, 1000.0);
+        Ok(i)
+    }
+}
+
+fn ident() -> Value {
+    json!({"originX": 0, "originY": 0, "rotation": 0})
+}
+
+fn outline(pts: &[[f64; 2]]) -> Value {
+    let at = |p: &[f64; 2]| json!({"x": p[0], "y": p[1]});
+    json!({"closed": pts.len() > 2, "start": at(&pts[0]), "segments": pts[1..].iter().map(|p| json!({"bulge": 0, "to": at(p)})).collect::<Vec<_>>()})
+}
+
+fn entity(id: u64, view: u64, pts: &[[f64; 2]]) -> Value {
+    json!({"id": id, "layerId": "layer-0", "role": "cut", "viewId": view, "geometry": {"kind": "polyline", "geometry": outline(pts)}})
+}
+
+fn project(views: &[Value], links: &[Value]) -> Value {
+    json!({"commandLog": [], "name": "T782", "patterns": {}, "schemaVersion": 3, "levels": [], "views": views, "links": links,
+        "defaults": {"defaultCutHeightMm": 1000, "defaultFloorToFloorMm": 3000, "defaultSurfaceDepthMm": 2700,
+            "defaultSurfaceHeightMm": 2700, "dimTextHeightPaperMm": 3, "plotScale": 50, "units": "mm"},
+        "layers": [{"color": "#d0d0d0", "defaultRole": "cut", "id": "layer-0", "lineweight": 0.25, "locked": false, "name": "0", "visible": true}]})
+}
+
+fn session() -> Session {
+    commands::install_app().expect("register LAMB");
+    Session::new()
+}
+
+// --------------------------------------------------------------------------------- the edits --
+
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    /// The middle grip of a wall linked through every floor.
+    Wall,
+    /// A room's corner grip, so two walls turn.
+    Corner,
+    /// MOVE of the first rooms of the lowest floor, every circle picked.
+    Move(usize),
+}
+
+fn view_named(d: &Drawing, name: &str) -> T<Id> {
+    Ok(DrawingProject::new(d)?.views().find(|v| v.name == name).ok_or("no such view")?.id)
+}
+
+/// The rooms of P0, in drawing order.
+fn rooms(d: &Drawing) -> T<Vec<Handle>> {
+    let plan = view_named(d, "P0")?;
+    Ok(DrawingProject::new(d)?.entities(plan).map(|e| Handle(e.id.0)).collect())
+}
+
+/// Starts `edit` in P0, up to where the cursor places it; where it starts from.
+fn grab(s: &mut Session, edit: Edit, size: &Size) -> T<Vec2> {
+    let plan = view_named(s.doc()?, "P0")?;
+    s.execute("editview", &json!({"viewId": plan.0}))?;
+    let rooms = rooms(s.doc()?)?;
+    let (x, y) = size.corner(0, 0);
+    if let Edit::Move(n) = edit {
+        let picked = rooms.get(..n).ok_or("too few rooms")?.to_vec();
+        s.set_selection(picked.clone());
+        travel_box_observer(s, &picked, None);
+        s.start("move")?;
+        s.input(Input::Point(Vec2::new(x, y)))?;
+        return Ok(Vec2::new(x, y));
+    }
+    let at = if matches!(edit, Edit::Wall) { Vec2::new(x + ROOM.0, y + ROOM.1 / 2.0) } else { Vec2::new(x + ROOM.0, y + ROOM.1) };
+    let room = *rooms.first().ok_or("no room")?;
+    s.set_selection(vec![room]);
+    let d = s.doc()?;
+    let grips = cadcraft_engine::grips::shown_grips(d, d.entity(room).ok_or("no room")?, s.anno_view());
+    let i = grips.iter().position(|g| (g.x - at.x).hypot(g.y - at.y) < 1e-6).ok_or("no grip there")?;
+    s.start_grip_edit(&[(room, i)])?;
+    Ok(at)
+}
+
+fn block(d: &Drawing, name: &str) -> T<Space> {
+    Ok(Space::Block(view_block_name(view_named(d, name)?)))
+}
+
+// ------------------------------------------------------------------------- nothing is stale --
+
+type Lines = Vec<Vec<[i64; 2]>>;
+
+fn rounded(pts: impl Iterator<Item = (f64, f64)>) -> Vec<[i64; 2]> {
+    pts.map(|(x, y)| [(x * 1e3).round() as i64, (y * 1e3).round() as i64]).collect()
+}
+
+/// Every polyline of every view, by view and entity.
+fn drawn(d: &Drawing) -> T<BTreeMap<(u64, u64), Polyline2>> {
+    let p = DrawingProject::new(d)?;
+    let lines = p.views().flat_map(|v| p.entities(v.id).filter_map(|e| Some(((e.view_id.0, e.id.0), e.polyline?.into_owned()))).collect::<Vec<_>>());
+    Ok(lines.collect())
+}
+
+/// The lines each view shows as following. Its overlay is checked against one built from nothing.
+fn following(s: &Session) -> T<BTreeMap<u64, Lines>> {
+    let d = s.doc()?;
+    let views: Vec<Id> = DrawingProject::new(d)?.views().map(|v| v.id).collect();
+    let mut out = BTreeMap::new();
+    for view in views {
+        let space = Space::Block(view_block_name(view));
+        let opts = Options { view_height: 30_000.0, min_dash: 2.0, ..Options::default() };
+        let (lists, fresh) = (overlays(d, &space, &opts), lamb_overlay(d, &space, &opts));
+        let verts: Vec<Vec2> = lists.iter().flat_map(|l| l.verts.iter().copied()).collect();
+        let tris: Vec<Vec2> = lists.iter().flat_map(|l| l.tris.iter().copied()).collect();
+        let prims: Vec<_> = lists.iter().flat_map(|l| l.prims.iter().map(|p| (p.handle, p.color, p.kind, p.len))).collect();
+        assert!(verts == fresh.verts && tris == fresh.tris, "the kept overlay of view {} is stale", view.0);
+        assert_eq!(prims, fresh.prims.iter().map(|p| (p.handle, p.color, p.kind, p.len)).collect::<Vec<_>>());
+
+        // As the canvas asks for it: no `min_dash`.
+        let lists = overlays(d, &space, &Options { view_height: 30_000.0, ..Options::default() });
+        let mut lines: Lines = Vec::new();
+        for l in &lists {
+            let mine = l.prims.iter().filter(|p| p.handle == Handle(0) && p.color == Rgb(0, 190, 255) && p.kind == Kind::Polyline);
+            lines.extend(mine.map(|p| rounded(l.points(p).iter().map(|p| (p.x, p.y)))));
+        }
+        if !lines.is_empty() {
+            lines.sort();
+            out.insert(view.0, lines);
+        }
+    }
+    Ok(out)
+}
+
+/// Drags `edit` through several cursors and picks: the last preview is what the pick left.
+fn preview_equals_pick(s: &mut Session, edit: Edit, size: &Size) -> R {
+    let from = grab(s, edit, size)?;
+    following(s)?;
+    for k in 1..4 {
+        s.preview(Vec2::new(from.x + 20.0 * f64::from(k), from.y + 7.0 * f64::from(k)));
+        assert!(!following(s)?.is_empty(), "{edit:?} carries something");
+    }
+    let to = Vec2::new(from.x + 130.0, from.y + 40.0);
+    s.preview(to);
+    let shown = following(s)?;
+    let before = drawn(s.doc()?)?;
+    let rooms: Vec<u64> = rooms(s.doc()?)?.iter().map(|h| h.0).collect();
+    s.input(Input::Point(to))?;
+    assert!(s.running.is_none());
+    let mut left: BTreeMap<u64, Lines> = BTreeMap::new();
+    for ((view, id), now) in drawn(s.doc()?)? {
+        // The objects the command itself moved have CADCraft's preview.
+        if rooms.contains(&id) || before.get(&(view, id)) == Some(&now) {
+            continue;
+        }
+        let pts = std::iter::once(now.start).chain(now.segments.iter().map(|s| s.to));
+        left.entry(view).or_default().push(rounded(pts.map(|p| (p.x, p.y))));
+    }
+    left.values_mut().for_each(|l| l.sort());
+    assert_eq!(shown, left, "{edit:?}");
+    assert!(following(s)?.is_empty(), "placed");
+    Ok(())
+}
+
+const EDITS: [Edit; 3] = [Edit::Wall, Edit::Corner, Edit::Move(3)];
+
+#[test]
+fn the_preview_is_what_the_pick_leaves() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = session();
+    SMALL.open(&mut s)?;
+    for edit in EDITS {
+        preview_equals_pick(&mut s, edit, &SMALL)?;
+        s.undo()?;
+    }
+    Ok(())
+}
+
+const NUDGE: f64 = 60.0;
+
+/// The first room of P1, which follows P0's.
+fn room_above(d: &Drawing) -> T<(Id, Id)> {
+    let plan = view_named(d, "P1")?;
+    let room = DrawingProject::new(d)?.entities(plan).next().ok_or("no room")?.id;
+    Ok((plan, room))
+}
+
+/// The drawing changes under the running command: the room above moves up, and the preview with it.
+fn a_change_mid_drag_shows(s: &mut Session, edit: Edit, size: &Size) -> R {
+    let from = grab(s, edit, size)?;
+    // Sideways: a wall that turned would put the room above on its own face, wherever that room was.
+    let to = Vec2::new(from.x + 130.0, from.y);
+    s.preview(to);
+    let was = following(s)?;
+    let held = s.state()?.doc.clone();
+    let (plan, room) = room_above(s.doc()?)?;
+    s.doc_mut()?.modify_entity(Handle(room.0), |e| {
+        if let EntityKind::LwPolyline(p) = &mut e.kind {
+            p.vertices.iter_mut().for_each(|v| v.p.y += NUDGE);
+        }
+    })?;
+    s.preview(Vec2::new(from.x + 90.0, from.y));
+    s.preview(to);
+    let now = following(s)?;
+    let (was, now) = (was.get(&plan.0).ok_or("nothing above")?, now.get(&plan.0).ok_or("nothing above, nudged")?);
+    assert_ne!(was, now, "{edit:?}");
+    if !matches!(edit, Edit::Corner) {
+        let up = |l: &Vec<[i64; 2]>| l.iter().map(|p| [p[0], p[1] + (NUDGE * 1e3) as i64]).collect::<Vec<_>>();
+        let nudged = was.iter().filter(|l| !now.contains(l)).collect::<Vec<_>>();
+        assert_eq!(nudged.len(), 1, "{edit:?}");
+        assert!(now.contains(&up(nudged[0])), "{edit:?}");
+    }
+    s.cancel();
+    assert!(following(s)?.is_empty(), "Esc");
+    let st = s.state_mut()?;
+    st.doc = held;
+    st.revision += 1;
+    Ok(())
+}
+
+#[test]
+fn an_edit_an_undo_or_another_drawing_between_moves_leaves_nothing_stale() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = session();
+    let first = SMALL.open(&mut s)?;
+    // The same ids, other places.
+    let other = Size { shift: 410.0, ..SMALL };
+    let second = other.open(&mut s)?;
+    for edit in EDITS {
+        for (i, size) in [(first, &SMALL), (second, &other), (first, &SMALL)] {
+            s.active = i;
+            let original = drawn(s.doc()?)?;
+            a_change_mid_drag_shows(&mut s, edit, size)?;
+            assert!(drawn(s.doc()?)? == original);
+            // An edit between two commands, then its undo.
+            let (plan, room) = room_above(s.doc()?)?;
+            s.execute("editview", &json!({"viewId": plan.0}))?;
+            s.execute("move", &json!({"handles": [Handle(room.0).hex()], "delta": [0.0, NUDGE]}))?;
+            assert!(drawn(s.doc()?)? != original);
+            preview_equals_pick(&mut s, edit, size)?;
+            s.undo()?;
+            s.undo()?;
+            assert!(drawn(s.doc()?)? == original);
+            preview_equals_pick(&mut s, edit, size)?;
+            s.undo()?;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------- the timing --
+
+fn setting(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+/// Median and worst.
+fn spread(mut v: Vec<f64>) -> (f64, f64) {
+    v.sort_by(f64::total_cmp);
+    (v.get(v.len() / 2).copied().unwrap_or(0.0), v.last().copied().unwrap_or(0.0))
+}
+
+fn timed<X>(f: impl FnOnce() -> X) -> (X, f64) {
+    let t = Instant::now();
+    let x = f();
+    (x, ms(t.elapsed()))
+}
+
+#[test]
+#[ignore = "a measurement: run it in release, alone"]
+fn dragging_a_linked_wall_keeps_up() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (moves, rounds) = (setting("LAMB_SPEED_MOVES", 200), setting("LAMB_SPEED_ROUNDS", 3));
+    let mut s = session();
+    LARGE.open(&mut s)?;
+    describe(s.doc()?)?;
+    let spaces = [block(s.doc()?, "P0")?, block(s.doc()?, "S0")?, block(s.doc()?, "E0")?];
+    // As the canvas asks for them, but for `min_dash`, without which T756 drew no following line.
+    let opts = Options { view_height: 30_000.0, tolerance: 8.0, min_dash: 2.0, ..Options::default() };
+    let draw = |s: &Session| -> T<usize> {
+        let d = s.doc()?;
+        Ok(spaces.iter().map(|space| overlays(d, space, &opts).iter().map(|l| l.prims.len()).sum::<usize>()).sum())
+    };
+    println!("{moves} moves; ms per move, median / worst; budget 8 / 16");
+    for edit in [Edit::Wall, Edit::Corner, Edit::Move(20)] {
+        for round in 1..=rounds {
+            let (from, grabbed) = timed(|| grab(&mut s, edit, &LARGE));
+            let from = from?;
+            // The frame that shows the picked circles, before the cursor moves.
+            let (prims, frame) = timed(|| draw(&s));
+            let prims = prims?;
+            let (mut total, mut told, mut lists) = (Vec::new(), Vec::new(), Vec::new());
+            for k in 1..=moves {
+                let to = Vec2::new(from.x + 2.0 * k as f64, from.y + k as f64);
+                let first = timed(|| s.preview(to)).1;
+                // Asked again for the same cursor, only CADCraft's own preview is computed.
+                let tell = (first - timed(|| s.preview(to)).1).max(0.0);
+                let (n, list) = timed(|| draw(&s));
+                assert!(n? > prims, "{edit:?} previews nothing");
+                total.push(tell + list);
+                told.push(tell);
+                lists.push(list);
+            }
+            let (all, tell, list) = (spread(total), spread(told), spread(lists));
+            println!(
+                "{edit:?} round {round}: total {:.2} / {:.2}  observer {:.2} / {:.2}  overlays {:.2} / {:.2}  (grab {grabbed:.0}, its frame {frame:.0})",
+                all.0, all.1, tell.0, tell.1, list.0, list.1
+            );
+            s.cancel();
+        }
+    }
+    if std::env::var_os("LAMB_SPEED_PICK").is_some() {
+        let from = grab(&mut s, Edit::Wall, &LARGE)?;
+        let (r, pick) = timed(|| s.input(Input::Point(Vec2::new(from.x + 100.0, from.y))));
+        r?;
+        println!("the pick of Wall, every observer: {pick:.0} ms");
+    }
+    Ok(())
+}
+
+/// The fixture's counts, and what one reading of it and one walk over it cost.
+fn describe(d: &Drawing) -> R {
+    let links = read_document(d)?.links;
+    let (p, read) = timed(|| DrawingProject::new(d));
+    let p = p?;
+    let (views, lines) = (p.views().count(), p.views().map(|v| p.entities(v.id).count()).sum::<usize>());
+    println!("{views} views, {lines} lines in them, {} links, {} model objects", links.len(), d.model.len());
+    assert!(links.len() >= 5000 && d.model.len() >= 50_000);
+    let wall = Id(rooms(d)?.first().ok_or("no room")?.0);
+    let step = [SegmentMove { entity_id: wall, segment_index: 1, delta: Point2 { x: 10.0, y: 0.0 } }];
+    let (walk, took) = timed(|| travel_faces(&p, &step, |_| true, |id| id == wall));
+    println!("one reading {read:.1} ms, one walk over it {took:.1} ms ({} lines moved)", walk.moved.len());
+    Ok(())
+}
