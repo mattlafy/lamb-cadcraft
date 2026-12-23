@@ -31,8 +31,19 @@ const NEW_ELEVATION_LINE: IconDef = &[
     a(Line(&[(8.0, 21.0), (12.0, 17.0), (16.0, 21.0)])),
 ];
 const NEW_DETAIL: IconDef = &[b(Loop(&[(2.0, 2.0), (16.0, 2.0), (16.0, 16.0), (2.0, 16.0)])), a(Circle(15.0, 15.0, 6.5))];
-const UNPLACE_VIEW: IconDef =
-    &[b(Loop(&[(2.0, 2.0), (16.0, 2.0), (16.0, 16.0), (2.0, 16.0)])), a(Line(&[(14.0, 14.0), (22.0, 22.0)])), a(Line(&[(22.0, 14.0), (14.0, 22.0)]))];
+/// An eye with a stroke through it.
+const HIDE_VIEW: IconDef = &[
+    b(Line(&[(2.0, 12.0), (5.0, 8.5), (8.5, 6.5), (12.0, 6.0), (15.5, 6.5), (19.0, 8.5), (22.0, 12.0)])),
+    b(Line(&[(2.0, 12.0), (5.0, 15.5), (8.5, 17.5), (12.0, 18.0), (15.5, 17.5), (19.0, 15.5), (22.0, 12.0)])),
+    b(Circle(12.0, 12.0, 3.0)),
+    a(Line(&[(4.0, 21.0), (20.0, 3.0)])),
+];
+/// An open eye.
+const UNHIDE_VIEW: IconDef = &[
+    b(Line(&[(2.0, 12.0), (5.0, 8.5), (8.5, 6.5), (12.0, 6.0), (15.5, 6.5), (19.0, 8.5), (22.0, 12.0)])),
+    b(Line(&[(2.0, 12.0), (5.0, 15.5), (8.5, 17.5), (12.0, 18.0), (15.5, 17.5), (19.0, 15.5), (22.0, 12.0)])),
+    a(Circle(12.0, 12.0, 3.0)),
+];
 const VIEW_PROPS: IconDef = &[
     b(Loop(&[(3.0, 3.0), (21.0, 3.0), (21.0, 21.0), (3.0, 21.0)])),
     a(Line(&[(7.0, 8.0), (17.0, 8.0)])),
@@ -77,8 +88,14 @@ const REPEAT: IconDef = &[
     a(Loop(&[(18.0, 4.0), (21.0, 4.0), (21.0, 17.0), (18.0, 17.0)])),
     b(Line(&[(4.5, 21.0), (19.5, 21.0)])),
 ];
-const OUTSIDE_POINT: IconDef =
-    &[b(Loop(&[(3.0, 3.0), (15.0, 3.0), (15.0, 15.0), (3.0, 15.0)])), a(Line(&[(20.0, 20.0), (16.5, 16.5)])), a(Dot(20.0, 20.0, 2.0))];
+/// A wall line with an arrow to each side.
+const DETAIL_FLIP: IconDef = &[
+    b(Line(&[(12.0, 2.0), (12.0, 22.0)])),
+    a(Line(&[(9.5, 12.0), (2.0, 12.0)])),
+    a(Line(&[(5.0, 9.0), (2.0, 12.0), (5.0, 15.0)])),
+    a(Line(&[(14.5, 12.0), (22.0, 12.0)])),
+    a(Line(&[(19.0, 9.0), (22.0, 12.0), (19.0, 15.0)])),
+];
 const DETAIL_TAGS: IconDef =
     &[a(Circle(7.0, 7.0, 4.0)), b(Line(&[(13.0, 7.0), (21.0, 7.0)])), a(Circle(7.0, 17.0, 4.0)), b(Line(&[(13.0, 17.0), (21.0, 17.0)]))];
 
@@ -134,17 +151,6 @@ const STUD_MOVE: IconDef = &[
 ];
 
 // Sheets.
-const DXF_IMPORT: IconDef = &[
-    b(Loop(&[(6.0, 2.0), (16.0, 2.0), (20.0, 6.0), (20.0, 22.0), (6.0, 22.0)])),
-    a(Line(&[(1.0, 14.0), (12.0, 14.0)])),
-    a(Line(&[(9.0, 11.0), (12.0, 14.0), (9.0, 17.0)])),
-];
-const NEW_SHEET: IconDef = &[
-    b(Loop(&[(2.0, 5.0), (22.0, 5.0), (22.0, 19.0), (2.0, 19.0)])),
-    b(Line(&[(17.0, 5.0), (17.0, 19.0)])),
-    a(Loop(&[(4.5, 7.5), (14.5, 7.5), (14.5, 16.5), (4.5, 16.5)])),
-];
-
 /// A sheet whose drawing area holds a 2 × 2 grid of detail frames.
 const DETAIL_SHEETS: IconDef = &[
     b(Loop(&[(2.0, 5.0), (22.0, 5.0), (22.0, 19.0), (2.0, 19.0)])),
@@ -197,7 +203,8 @@ pub const LAMB_TAB: ExtTab = ExtTab {
             small: &[
                 tool(NEW_ELEVATION_LINE, "newelevationline", "New Elevation Line"),
                 tool(NEW_DETAIL, "newdetail", "New Detail"),
-                tool(UNPLACE_VIEW, "unplaceview", "Unplace View"),
+                tool(HIDE_VIEW, "hideview", "Hide View"),
+                tool(UNHIDE_VIEW, "unhideview", "Unhide View"),
                 tool(VIEW_PROPS, "viewprops", "View Properties"),
                 tool(LEVEL, "level", "Level"),
                 tool(CUT_LINE, "cutline", "Cut Line"),
@@ -214,7 +221,7 @@ pub const LAMB_TAB: ExtTab = ExtTab {
                 tool(DETAIL_TAG, "detailtag", "Detail Tag"),
                 tool(DETAIL_REF, "detailref", "Detail Reference"),
                 tool(REPEAT, "repeat", "Repeat"),
-                tool(OUTSIDE_POINT, "outsidepoint", "Outside Point"),
+                tool(DETAIL_FLIP, "detailflip", "Detail Flip"),
             ],
             small: &[tool(DETAIL_TAGS, "detailtags", "Detail Tags Report"), tool(SAVE_DETAIL, "detailsave", "Save Detail")],
         },
@@ -235,8 +242,6 @@ pub const LAMB_TAB: ExtTab = ExtTab {
             name: "Sheets",
             large: &[tool(SHEET_SET, "sheetset", "Sheet Set")],
             small: &[
-                tool(DXF_IMPORT, "dxfimport", "Import DXF as View"),
-                tool(NEW_SHEET, "newsheet", "New Sheet"),
                 tool(DETAIL_SHEETS, "detailsheets", "Detail Sheets"),
                 tool(ENLARGED_SHEET, "enlargedsheet", "Enlarged Sheet"),
                 tool(DIMENSION_PLAN, "autodim", "Dimension Plan"),
@@ -292,7 +297,7 @@ mod tests {
         }
     }
 
-    /// These stay typed and in the LAMB menu; only their buttons are gone.
+    /// These stay commands, on the LAMB menu or typed only; they have no button.
     #[test]
     fn duplicates_of_the_views_palette_properties_and_layers_have_no_button_but_still_run() {
         assert!(lamb_cadcraft::commands::install_app().is_ok());
@@ -309,6 +314,10 @@ mod tests {
             "panelock",
             "ucsalign",
             "lambproject",
+            "unplaceview",
+            "dxfimport",
+            "newsheet",
+            "outsidepoint",
         ] {
             assert!(tools().all(|t| t.command != c), "{c} still has a button");
             assert!(cadcraft_engine::find_command(c).is_some(), "{c} is no longer a command");
@@ -322,5 +331,42 @@ mod tests {
         for g in LAMB_TAB.groups {
             assert!(DRAFTING.iter().chain(MODELING).all(|(n, _, _)| *n != g.name), "{}", g.name);
         }
+    }
+
+    /// What stands in for Import DXF as View and New Sheet: IMPORT lands in model space and
+    /// COPYCLIP / PASTECLIP carry it onto a view; the layout + button's viewport takes a view.
+    #[test]
+    fn an_imported_drawing_pastes_onto_a_view_and_a_new_layouts_viewport_shows_it() -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        assert!(lamb_cadcraft::commands::install_app().is_ok());
+        crate::install_io();
+        let mut src = cadcraft_engine::Session::new();
+        src.new_drawing(true);
+        src.execute("line", &json!({ "points": [[0, 0], [3000, 0]] }))?;
+        let file = src.execute("export", &json!({ "format": "dxf" }))?;
+
+        let mut s = cadcraft_engine::Session::new();
+        s.new_drawing(true);
+        s.execute("lambproject", &json!({}))?;
+        s.execute("newplan", &json!({ "name": "Ground" }))?;
+        let doc = lamb_cadcraft::schema::read_document(s.doc()?)?;
+        let plan = doc.views.iter().find(|v| v.name() == "Ground").ok_or("no plan")?.id();
+        let block = lamb_cadcraft::schema::view_block_name(plan);
+        s.execute("layout.set", &json!({ "name": "Model" }))?;
+        let got = s.execute("import", &json!({ "data": file["data"], "name": "old.dxf" }))?;
+        let handles = got["handles"].as_array().ok_or("no handles")?;
+        assert_eq!((format!("{:?}", s.space()), handles.len()), ("Model".to_owned(), 1));
+
+        s.execute("copyclip", &json!({ "handles": handles }))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let count = |s: &cadcraft_engine::Session| s.doc().ok().and_then(|d| d.block(&block)).map(|b| b.entities.len());
+        let before = count(&s).ok_or("no view block")?;
+        s.execute("pasteclip", &json!({}))?;
+        assert_eq!(count(&s), Some(before + 1));
+
+        let made = s.execute("layout.new", &json!({}))?;
+        s.execute("vpview", &json!({ "handle": made["viewport"], "viewId": plan.0 }))?;
+        assert_eq!(lamb_cadcraft::sheets::view_sheet_ref(s.doc()?, plan).map(|r| r.1).as_deref(), made["name"].as_str());
+        Ok(())
     }
 }
