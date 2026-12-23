@@ -658,81 +658,88 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
     // The name being renamed in place: (old name, text typed so far).
     let rename_id = egui::Id::unique("par_rename");
     let mut renaming = ctx.data_mut(|d| d.get_temp::<(String, String)>(rename_id));
-    egui::Window::new(crate::tl!("Parameters Manager"))
+    // LAMB (fork, T785): on a phone the window fits its screen, and the table scrolls sideways in it.
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Parameters Manager"))
         .id(egui::Id::unique("Parameters Manager"))
         .open(open)
         .default_size(vec2(560.0, 300.0))
-        .resizable(true)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(crate::tl!("ƒx  New User Parameter")).on_hover_text(crate::tl!("Creates a user parameter")).clicked() {
-                    let mut n = 1;
-                    while rows.iter().any(|r| r.name == format!("user{n}")) {
-                        n += 1;
-                    }
-                    action = Some(json!({ "name": format!("user{n}"), "expr": "1" }));
+        .resizable(true);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        let mut search = |ui: &mut egui::Ui, width: f32| {
+            ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::tl!("Search for parameter")).desired_width(width))
+                .accessible_name(crate::tl!("Search for parameter"));
+        };
+        ui.horizontal(|ui| {
+            if ui.button(crate::tl!("ƒx  New User Parameter")).on_hover_text(crate::tl!("Creates a user parameter")).clicked() {
+                let mut n = 1;
+                while rows.iter().any(|r| r.name == format!("user{n}")) {
+                    n += 1;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::tl!("Search for parameter")).desired_width(170.0))
-                        .accessible_name(crate::tl!("Search for parameter"));
-                });
-            });
-            ui.separator();
-            let f = filter.to_ascii_lowercase();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("par_grid").striped(true).num_columns(5).spacing(vec2(12.0, 4.0)).min_col_width(60.0).show(ui, |ui| {
-                    for h in ["Name", "Expression", "Value", "Type", ""] {
-                        ui.label(egui::RichText::new(crate::i18n::t(h)).strong());
-                    }
+                action = Some(json!({ "name": format!("user{n}"), "expr": "1" }));
+            }
+            if !phone {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| search(ui, 170.0));
+            }
+        });
+        if phone {
+            search(ui, f32::INFINITY);
+        }
+        ui.separator();
+        let f = filter.to_ascii_lowercase();
+        egui::ScrollArea::new([phone, !phone]).auto_shrink([false, phone]).show(ui, |ui| {
+            egui::Grid::new("par_grid").striped(true).num_columns(5).spacing(vec2(12.0, 4.0)).min_col_width(60.0).show(ui, |ui| {
+                for h in ["Name", "Expression", "Value", "Type", ""] {
+                    ui.label(egui::RichText::new(crate::i18n::t(h)).strong());
+                }
+                ui.end_row();
+                for (kind, title) in [("dimensional", "Dimensional Constraint Parameters"), ("user", "User Parameters")] {
+                    let group: Vec<&Row> =
+                        rows.iter().filter(|r| r.kind == kind && (f.is_empty() || r.name.to_ascii_lowercase().contains(&f))).collect();
+                    ui.label(egui::RichText::new(crate::i18n::t(title)).color(t.text_dim).small());
                     ui.end_row();
-                    for (kind, title) in [("dimensional", "Dimensional Constraint Parameters"), ("user", "User Parameters")] {
-                        let group: Vec<&Row> =
-                            rows.iter().filter(|r| r.kind == kind && (f.is_empty() || r.name.to_ascii_lowercase().contains(&f))).collect();
-                        ui.label(egui::RichText::new(crate::i18n::t(title)).color(t.text_dim).small());
-                        ui.end_row();
-                        for r in group {
-                            let mut name_label = None;
-                            if let Some((old, buf)) = renaming.as_mut().filter(|(old, _)| *old == r.name) {
-                                if let Some(name) = rename_field(ui, rename_id.with("te"), old, buf) {
-                                    if !name.is_empty() && name != *old {
-                                        action = Some(json!({ "name": old.clone(), "rename": name }));
-                                    }
-                                    renaming = None;
+                    for r in group {
+                        let mut name_label = None;
+                        if let Some((old, buf)) = renaming.as_mut().filter(|(old, _)| *old == r.name) {
+                            if let Some(name) = rename_field(ui, rename_id.with("te"), old, buf) {
+                                if !name.is_empty() && name != *old {
+                                    action = Some(json!({ "name": old.clone(), "rename": name }));
                                 }
-                            } else {
-                                let label = ui.add(egui::Label::new(&r.name).selectable(false).sense(egui::Sense::click()));
-                                if label.double_clicked() {
-                                    renaming = Some((r.name.clone(), r.name.clone()));
-                                }
-                                name_label = Some(label.id);
+                                renaming = None;
                             }
-                            let id = egui::Id::unique(("par_expr", &r.name));
-                            if let Some(v) = expr_field(ui, id, &r.expr, name_label) {
-                                action = Some(json!({ "name": r.name, "expr": v }));
+                        } else {
+                            let label = ui.add(egui::Label::new(&r.name).selectable(false).sense(egui::Sense::click()));
+                            if label.double_clicked() {
+                                renaming = Some((r.name.clone(), r.name.clone()));
                             }
-                            match (&r.value, &r.error) {
-                                (Some(v), _) => ui.label(trim_num(*v, 4)),
-                                (None, Some(e)) => {
-                                    ui.label(egui::RichText::new(crate::tl!("error")).color(Color32::from_rgb(0xff, 0x8a, 0x6a))).on_hover_text(e)
-                                }
-                                _ => ui.label(""),
-                            };
-                            ui.label(
-                                egui::RichText::new(crate::i18n::t(if kind == "user" { "User" } else { r.description.as_str() })).color(t.text_dim),
-                            );
-                            if kind == "user" {
-                                if ui.small_button(crate::tl!("Delete")).clicked() {
-                                    action = Some(json!({ "delete": r.name }));
-                                }
-                            } else {
-                                ui.label("");
-                            }
-                            ui.end_row();
+                            name_label = Some(label.id);
                         }
+                        let id = egui::Id::unique(("par_expr", &r.name));
+                        if let Some(v) = expr_field(ui, id, &r.expr, name_label) {
+                            action = Some(json!({ "name": r.name, "expr": v }));
+                        }
+                        match (&r.value, &r.error) {
+                            (Some(v), _) => ui.label(trim_num(*v, 4)),
+                            (None, Some(e)) => {
+                                ui.label(egui::RichText::new(crate::tl!("error")).color(Color32::from_rgb(0xff, 0x8a, 0x6a))).on_hover_text(e)
+                            }
+                            _ => ui.label(""),
+                        };
+                        ui.label(egui::RichText::new(crate::i18n::t(if kind == "user" { "User" } else { r.description.as_str() })).color(t.text_dim));
+                        if kind == "user" {
+                            if ui.small_button(crate::tl!("Delete")).clicked() {
+                                action = Some(json!({ "delete": r.name }));
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
                     }
-                });
+                }
             });
         });
+        crate::phone::follow_focus(phone, ui);
+    });
     ctx.data_mut(|d| {
         d.insert_temp(filter_id, filter);
         if let Some(r) = renaming {

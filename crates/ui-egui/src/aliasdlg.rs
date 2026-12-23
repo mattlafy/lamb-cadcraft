@@ -238,12 +238,15 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let (mut ok, mut cancel, mut apply_clicked, mut import_clicked) = (false, false, false, false);
     // Without a native file picker (the web) Import… can't open one; ALIASEDIT's `text` form loads a file there.
     let can_pick = app.services.pick_pgp.is_some();
+    // LAMB (fork, T785): on a phone the window fits its screen, and the table scrolls sideways in it.
+    let phone = app.phone_layout();
     let Some(st) = app.alias_dlg.as_mut() else { return };
     let id = egui::Id::unique("aliasedit_dialog");
     if std::mem::take(&mut st.raise) {
         ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
     }
-    egui::Window::new(crate::tl!("Command Aliases")).id(id).open(open).collapsible(false).default_size(vec2(480.0, 460.0)).show(ctx, |ui| {
+    let window = egui::Window::new(crate::tl!("Command Aliases")).id(id).open(open).collapsible(false).default_size(vec2(480.0, 460.0));
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         match &st.file {
             Some(f) => ui.label(crate::tf!("Alias file: {file}", file = f)),
             None => ui.label(crate::tl!("No alias file loaded. REINIT replaces these aliases with a file's.")),
@@ -258,7 +261,8 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         names.sort();
         // Edit and Remove act only on a selected row the filter shows.
         let mut selected_shown = false;
-        egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+        let scroll = if phone { egui::ScrollArea::horizontal() } else { egui::ScrollArea::vertical().max_height(240.0) };
+        scroll.auto_shrink([false, true]).show(ui, |ui| {
             egui::Grid::new("alias_rows").striped(true).num_columns(3).show(ui, |ui| {
                 ui.strong(crate::tl!("Alias"));
                 ui.strong(crate::tl!("Command"));
@@ -292,7 +296,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         let sel = st.selected.clone().filter(|_| selected_shown);
         let sel_mine = sel.as_ref().is_some_and(|s| st.user.contains_key(s));
         let sel_known = sel.as_ref().is_some_and(|s| sel_mine || built.contains_key(s));
-        ui.horizontal(|ui| {
+        crate::dialogs::row(phone, ui, |ui| {
             if ui.button(crate::tl!("Add…")).clicked() {
                 st.form = Some(Form::default());
                 st.error = None;
@@ -323,7 +327,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         if st.confirm_import {
             ui.group(|ui| {
                 ui.label(crate::tf!("Importing a file replaces your {n} aliases, and any changes not applied yet.", n = st.user.len()));
-                ui.horizontal(|ui| {
+                crate::dialogs::row(phone, ui, |ui| {
                     if ui.button(crate::tl!("Import and replace")).clicked() {
                         st.confirm_import = false;
                         import_clicked = true;
@@ -338,7 +342,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         let mut discard = false;
         if let Some(form) = st.form.as_mut() {
             ui.group(|ui| {
-                egui::Grid::new("alias_form").num_columns(2).show(ui, |ui| {
+                crate::phone::rows(phone, ui, egui::Grid::new("alias_form").num_columns(2), |ui| {
                     let alias_label = ui.label(crate::tl!("Alias"));
                     ui.text_edit_singleline(&mut form.alias).labelled_by(alias_label.id);
                     ui.end_row();
@@ -388,6 +392,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             cancel = ui.button(crate::tl!("Cancel")).clicked();
             apply_clicked = ui.button(crate::tl!("Apply")).clicked();
         });
+        crate::phone::follow_focus(phone, ui);
     });
     if import_clicked {
         let _ = pick_and_import(app);

@@ -427,75 +427,94 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         }
     }
     let mut reset_all = false;
-    egui::Window::new(crate::tl!("Keyboard Shortcuts"))
+    // LAMB (fork, T785): on a phone the window fits its screen, and the table scrolls sideways in it.
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Keyboard Shortcuts"))
         .id(egui::Id::unique("shortcuts_dialog"))
         .open(open)
         .collapsible(false)
-        .default_size(vec2(600.0, 520.0))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let label = ui.label(crate::tl!("Filter"));
-                ui.text_edit_singleline(&mut filter).labelled_by(label.id);
-            });
-            let f = filter.trim().to_lowercase();
-            let rows: Vec<(&'static str, String, String)> = rows()
-                .into_iter()
-                .filter(|(_, label, detail)| f.is_empty() || label.to_lowercase().contains(&f) || detail.to_lowercase().contains(&f))
-                .collect();
-            let row_h = ui.spacing().interact_size.y + 4.0;
-            egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show_rows(ui, row_h, rows.len(), |ui, range| {
-                for (id, label, detail) in rows.get(range).unwrap_or_default() {
-                    ui.horizontal(|ui| {
-                        let cell = |ui: &mut egui::Ui, w: f32, text: RichText| {
-                            ui.allocate_ui_with_layout(vec2(w, row_h - 4.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.set_width(w);
-                                ui.add(egui::Label::new(text).truncate());
-                            });
-                        };
-                        cell(ui, 190.0, RichText::new(label.as_str()));
-                        cell(ui, 140.0, RichText::new(detail.as_str()).color(t.text_dim).small());
-                        let fixed = FIXED.contains(id);
-                        let key = shown(&app.ui.shortcuts, id, default_key(id));
-                        let text = if recording.as_deref() == Some(*id) {
-                            crate::tl!("Press the keys").to_string()
-                        } else {
-                            key.as_deref().map_or_else(|| crate::tl!("None").to_string(), |k| crate::menus::shortcut_label(k, mac))
-                        };
-                        let b = egui::Button::new(text).selected(recording.as_deref() == Some(*id)).min_size(vec2(120.0, 0.0));
-                        if ui.add_enabled(!fixed, b).clicked() {
-                            recording = Some(id.to_string());
-                            note = None;
-                        }
-                        if !fixed && key.is_some() && ui.small_button(crate::tl!("Clear")).clicked() {
-                            let _ = assign(&mut app.ui.shortcuts, id, "");
-                        }
-                        if app.ui.shortcuts.contains_key(*id)
-                            && ui.small_button(crate::tl!("Default")).on_hover_text(crate::tl!("Back to CADCraft's shortcut")).clicked()
-                        {
-                            app.ui.shortcuts.remove(*id);
-                        }
-                    });
-                }
-            });
-            match &note {
-                Some((n, true)) => {
-                    ui.colored_label(t.warn, n.as_str());
-                }
-                Some((n, false)) if !n.is_empty() => {
-                    ui.label(RichText::new(n.as_str()).color(t.text_dim));
-                }
-                _ => {}
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                reset_all = ui.button(crate::tl!("Reset to Defaults")).clicked();
-            });
-            ui.label(
-                RichText::new(crate::tl!("A shortcut you give wins over CADCraft's own. Changes apply at once and are kept for next time."))
-                    .color(t.text_dim)
-                    .small(),
-            );
+        .default_size(vec2(600.0, 520.0));
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            let label = ui.label(crate::tl!("Filter"));
+            ui.text_edit_singleline(&mut filter).labelled_by(label.id);
         });
+        let f = filter.trim().to_lowercase();
+        let rows: Vec<(&'static str, String, String)> = rows()
+            .into_iter()
+            .filter(|(_, label, detail)| f.is_empty() || label.to_lowercase().contains(&f) || detail.to_lowercase().contains(&f))
+            .collect();
+        let row_h = ui.spacing().interact_size.y + 4.0;
+        let mut show = |ui: &mut egui::Ui, range: std::ops::Range<usize>| {
+            for (id, label, detail) in rows.get(range).unwrap_or_default() {
+                ui.horizontal(|ui| {
+                    let cell = |ui: &mut egui::Ui, w: f32, text: RichText| {
+                        ui.allocate_ui_with_layout(vec2(w, row_h - 4.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_width(w);
+                            ui.add(egui::Label::new(text).truncate());
+                        });
+                    };
+                    cell(ui, 190.0, RichText::new(label.as_str()));
+                    cell(ui, 140.0, RichText::new(detail.as_str()).color(t.text_dim).small());
+                    let fixed = FIXED.contains(id);
+                    let key = shown(&app.ui.shortcuts, id, default_key(id));
+                    let text = if recording.as_deref() == Some(*id) {
+                        crate::tl!("Press the keys").to_string()
+                    } else {
+                        key.as_deref().map_or_else(|| crate::tl!("None").to_string(), |k| crate::menus::shortcut_label(k, mac))
+                    };
+                    let b = egui::Button::new(text).selected(recording.as_deref() == Some(*id)).min_size(vec2(120.0, 0.0));
+                    if ui.add_enabled(!fixed, b).clicked() {
+                        recording = Some(id.to_string());
+                        note = None;
+                    }
+                    if !fixed && key.is_some() && ui.small_button(crate::tl!("Clear")).clicked() {
+                        let _ = assign(&mut app.ui.shortcuts, id, "");
+                    }
+                    if app.ui.shortcuts.contains_key(*id)
+                        && ui.small_button(crate::tl!("Default")).on_hover_text(crate::tl!("Back to CADCraft's shortcut")).clicked()
+                    {
+                        app.ui.shortcuts.remove(*id);
+                    }
+                });
+            }
+        };
+        if phone {
+            egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
+                // Only the rows the window shows are laid out; the others keep their room.
+                for (i, (id, ..)) in rows.iter().enumerate() {
+                    let room = egui::Rect::from_min_size(ui.cursor().min, vec2(1.0, row_h - 4.0));
+                    if ui.clip_rect().y_range().intersects(room.y_range()) {
+                        ui.push_id(id, |ui| show(ui, i..i + 1));
+                    } else {
+                        ui.allocate_space(room.size());
+                    }
+                }
+            });
+        } else {
+            let list = egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]);
+            list.show_rows(ui, row_h, rows.len(), show);
+        }
+        match &note {
+            Some((n, true)) => {
+                ui.colored_label(t.warn, n.as_str());
+            }
+            Some((n, false)) if !n.is_empty() => {
+                ui.label(RichText::new(n.as_str()).color(t.text_dim));
+            }
+            _ => {}
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            reset_all = ui.button(crate::tl!("Reset to Defaults")).clicked();
+        });
+        ui.label(
+            RichText::new(crate::tl!("A shortcut you give wins over CADCraft's own. Changes apply at once and are kept for next time."))
+                .color(t.text_dim)
+                .small(),
+        );
+        crate::phone::follow_focus(phone, ui);
+    });
     if reset_all {
         app.ui.shortcuts.clear();
         note = None;

@@ -69,6 +69,8 @@ struct State {
     typing_at: usize,
     /// Height of the toolbar and ruler above the text box (last frame).
     top: f32,
+    /// LAMB (fork, T785): the bottom of the caret's line below the editor's top edge (last frame).
+    line: f32,
     /// Selection (characters) of the last frame, for toolbar actions of this one.
     sel: (usize, usize),
     /// A caret position to set on the text box in the next frame (after a toolbar insertion).
@@ -136,11 +138,24 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         }
         // An existing text opens with the caret at its end.
         let caret = (!fmt.is_empty()).then(|| fmt.len());
-        State { fmt, typing: CharFmt::default(), typing_at: 0, top: 70.0, sel: (0, 0), caret, focused: false, target: Some(target.clone()) }
+        State {
+            fmt,
+            typing: CharFmt::default(),
+            typing_at: 0,
+            top: 70.0,
+            line: 0.0,
+            sel: (0, 0),
+            caret,
+            focused: false,
+            target: Some(target.clone()),
+        }
     });
     let base_h = if mt.height > 0.0 { mt.height } else { 0.2 };
     let px = ((base_h * scale) as f32).clamp(MIN_PX, MAX_PX);
     let width = if mt.width > 0.0 { ((mt.width * scale) as f32).clamp(280.0, rect.width().max(280.0) * 0.9) } else { 380.0 };
+    // LAMB (fork, T785): no wider than a phone's drawing area.
+    let phone = app.phone_layout();
+    let width = if phone { width.min((rect.width() - 8.0).max(0.0)) } else { width };
     // The box's top-left corner on screen (rotation is ignored while editing).
     let code = usize::from(mt.attach.clamp(1, 9) - 1);
     let (col, row) = ((code % 3) as f64, (code / 3) as f64);
@@ -152,7 +167,13 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
 
     let mut done = Done::No;
     let top_start = pos.y - st.top;
-    egui::Area::new(egui::Id::unique("mtext_editor_area")).order(egui::Order::Foreground).fixed_pos(pos2(pos.x, top_start)).show(ctx, |ui| {
+    // LAMB (fork, T785): on a phone, whose keyboard leaves less height than the editor has, it goes up
+    // as far as the caret's line needs to show.
+    let top_start = if phone { top_start.min(rect.bottom() - st.line) } else { top_start };
+    let area = egui::Area::new(egui::Id::unique("mtext_editor_area")).order(egui::Order::Foreground).fixed_pos(pos2(pos.x, top_start));
+    // Kept inside the drawing area there, clear of the key toolbar under it.
+    let area = if phone { area.constrain_to(rect) } else { area };
+    let area = area.show(ctx, |ui| {
         egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.accent)).inner_margin(egui::Margin::same(0)).show(ui, |ui| {
             ui.set_width(width);
             let y0 = ui.cursor().top();
@@ -173,6 +194,10 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
             });
         });
     });
+    let caret = ctx.output(|o| o.ime.as_ref().map(|ime| ime.cursor_rect)).filter(|c| area.response.rect.intersects(*c));
+    if let Some(caret) = caret {
+        st.line = caret.bottom() - area.response.rect.top();
+    }
     // Esc or Ctrl+Enter while a shortcut is being recorded is the recorder's.
     let recording = crate::keys::recording(ctx);
     if !recording && crate::framework::escape_pressed(ctx) {
@@ -670,6 +695,7 @@ mod tests {
             typing: CharFmt::default(),
             typing_at: 0,
             top: 70.0,
+            line: 0.0,
             sel: (0, 1),
             caret: None,
             focused: true,
@@ -693,6 +719,7 @@ mod tests {
             typing: CharFmt::default(),
             typing_at: 0,
             top: 70.0,
+            line: 0.0,
             sel: (0, 1),
             caret: None,
             focused: true,
@@ -717,6 +744,7 @@ mod tests {
             typing: CharFmt::default(),
             typing_at: 0,
             top: 70.0,
+            line: 0.0,
             sel: (0, 0),
             caret: None,
             focused: false,
@@ -747,6 +775,7 @@ mod tests {
             typing: CharFmt::default(),
             typing_at: 0,
             top: 70.0,
+            line: 0.0,
             sel: (0, 0),
             caret: None,
             focused: false,
@@ -775,6 +804,7 @@ mod tests {
             typing: CharFmt::default(),
             typing_at: 0,
             top: 70.0,
+            line: 0.0,
             sel: (0, 0),
             caret: None,
             focused: false,

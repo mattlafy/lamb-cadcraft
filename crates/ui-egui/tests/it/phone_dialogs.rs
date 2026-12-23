@@ -19,7 +19,7 @@ const SHORT: Vec2 = Vec2::new(640.0, 200.0);
 type App = Harness<'static, CadApp>;
 
 /// Every dialog here, and its last button or other control; empty where [`last_control`] finds it.
-const DIALOGS: [(&str, &str); 46] = [
+const DIALOGS: [(&str, &str); 50] = [
     ("find", "Replace All"),
     ("rename", "Close"),
     ("textedit", "OK"),
@@ -69,10 +69,15 @@ const DIALOGS: [(&str, &str); 46] = [
     ("options:agents", "Close"),
     ("visual_effects", "Close"),
     ("right_click", "Close"),
+    // LAMB T785
+    ("layers", ""),
+    ("shortcuts", "Reset to Defaults"),
+    ("aliasedit", "Cancel"),
+    ("parameters", ""),
 ];
 
 /// Dialogs whose last control does not close them.
-const STAYS: [&str; 15] = [
+const STAYS: [&str; 18] = [
     "find",
     "dsettings",
     "commands",
@@ -88,10 +93,23 @@ const STAYS: [&str; 15] = [
     "tablestyle",
     "mleaderstyle",
     "pagesetup",
+    "layers",
+    "shortcuts",
+    "parameters",
 ];
 
 /// Dialogs with a table that scrolls sideways by itself, and that table's first heading.
-const SIDEWAYS: [(&str, &str); 3] = [("dimstyle_compare", "Variable"), ("stylesmanager", "Lineweight"), ("linetype", "Appearance")];
+const SIDEWAYS: [(&str, &str); 7] = [
+    ("dimstyle_compare", "Variable"),
+    ("stylesmanager", "Lineweight"),
+    ("linetype", "Appearance"),
+    ("layers", "Transparency"),
+    ("shortcuts", FIRST_COMMAND),
+    ("aliasedit", "Command"),
+    ("parameters", "Expression"),
+];
+/// The first row of Keyboard Shortcuts, whose table has no headings.
+const FIRST_COMMAND: &str = "1 Viewport";
 
 fn harness(size: Vec2, phone: bool) -> App {
     let mut app = CadApp::new(Session::new(), Services::default());
@@ -300,6 +318,29 @@ fn open(h: &mut App, dialog: &str) -> Id {
             app.ui.dialog = Some("pagesetup".into());
             "Page Setup Manager"
         }
+        // LAMB T785
+        "layers" => {
+            for i in 10..50 {
+                app.run("layer.new", json!({"name": format!("Walls {i}")})).unwrap();
+            }
+            app.ui.dialog = Some("layers".into());
+            "lpm_window"
+        }
+        "shortcuts" => {
+            app.ui.dialog = Some("shortcuts".into());
+            "shortcuts_dialog"
+        }
+        "aliasedit" => {
+            app.cmdline("ALIASEDIT");
+            "aliasedit_dialog"
+        }
+        "parameters" => {
+            for i in 10..50 {
+                app.run("parameters", json!({"name": format!("room{i}"), "expr": "1"})).unwrap();
+            }
+            app.ui.dialog = Some("parameters".into());
+            "Parameters Manager"
+        }
         "visual_effects" | "right_click" => {
             let (tab, name, id) = if dialog == "visual_effects" {
                 ("options:selection", "Visual Effect Settings...", "cc_visual_effects")
@@ -395,6 +436,8 @@ fn last_control(h: &App, within: Rect, dialog: &str, last: &str) -> Option<Rect>
             let folder = h.query_all_by_label_contains("lot styles folder").map(|n| n.rect());
             folder.filter(|r| within.x_range().contains(r.center().x)).max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
         }
+        "layers" => h.query_all_by_label_contains("Layers displayed").map(|n| n.rect()).next(),
+        "parameters" => button(h, within, "room49"),
         _ => button(h, within, last),
     }
 }
@@ -415,12 +458,16 @@ fn cut_off(h: &App, id: Id, table: Option<&str>) -> Option<Rect> {
 
 /// Scroll the window at `at` to its end.
 fn scroll_down(h: &mut App, at: Pos2) {
+    scroll(h, at, vec2(0.0, -5000.0));
+}
+
+fn scroll(h: &mut App, at: Pos2, delta: Vec2) {
     h.event(Event::PointerMoved(at));
     for _ in 0..10 {
         h.event(Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             source: egui::MouseWheelSource::Unknown,
-            delta: vec2(0.0, -5000.0),
+            delta,
             phase: egui::TouchPhase::Move,
             modifiers: Modifiers::NONE,
         });
@@ -485,7 +532,7 @@ fn dialogs_fit_the_phone_and_their_last_button_is_reached() {
 }
 
 /// The sizes the dialogs have off the phone layout, in the order of [`DIALOGS`].
-const DESKTOP_SIZES: [(Vec2, [(f32, f32); 46]); 3] = [
+const DESKTOP_SIZES: [(Vec2, [(f32, f32); 50]); 3] = [
     (
         PORTRAIT,
         [
@@ -535,6 +582,10 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 46]); 3] = [
             (594.0, 325.0),
             (349.6, 369.0),
             (474.0, 524.0),
+            (575.8, 453.0),
+            (476.0, 509.0),
+            (350.0, 422.0),
+            (479.8, 300.0),
         ],
     ),
     (
@@ -586,6 +637,10 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 46]); 3] = [
             (594.0, 325.0),
             (349.6, 369.0),
             (474.0, 524.0),
+            (671.8, 453.0),
+            (600.0, 256.0),
+            (480.0, 264.0),
+            (560.0, 190.0),
         ],
     ),
     (
@@ -637,6 +692,10 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 46]); 3] = [
             (594.0, 325.0),
             (349.6, 369.0),
             (474.0, 524.0),
+            (990.0, 453.0),
+            (600.0, 494.0),
+            (480.0, 422.0),
+            (560.0, 300.0),
         ],
     ),
 ];
@@ -712,6 +771,8 @@ fn the_last_text_box_of_a_long_dialog_stays_in_view_as_the_keyboard_opens() {
         ("dimstyle_edit", None),
         ("hatch", Some("Create a custom hatch pattern")),
         ("plot", Some("Fit to paper")),
+        ("aliasedit", Some("Add…")),
+        ("parameters", None),
     ] {
         let mut h = harness(PORTRAIT, true);
         let id = open(&mut h, dialog);
@@ -786,4 +847,101 @@ fn a_style_chosen_in_the_list_shows_its_details_below_and_leaves_the_list_where_
         let below = below.unwrap_or_else(|| panic!("{dialog} shows the chosen style"));
         assert!(below.top() > chosen.bottom() && r.x_range().contains(below.center().x), "{dialog}: {below:?} is under {chosen:?}");
     }
+}
+
+/// LAMB T785.
+#[test]
+fn a_wide_table_is_scrolled_sideways_to_its_last_column_and_with_the_window_to_its_last_row() {
+    let last_command = "Zoom Window";
+    let mut wrong = Vec::new();
+    for size in [PORTRAIT, SHORT] {
+        // The first column's heading or first cell, a cell of the last column, and the last row.
+        for (dialog, first, end, last) in [
+            ("layers", "Name ▲", "Description", "Transparency"),
+            ("shortcuts", FIRST_COMMAND, "Default", last_command),
+            ("aliasedit", "Alias", "built-in", "Z"),
+            ("parameters", "Name", "Delete", "room49"),
+        ] {
+            let mut h = harness(size, true);
+            if dialog == "shortcuts" {
+                h.state_mut().run("ui.shortcuts", json!({"set": {"vports.1": "Ctrl+Alt+9"}})).unwrap();
+            }
+            let id = open(&mut h, dialog);
+            let r = area(&h, id);
+            // The first and the last cell of a name that are inside the window's width.
+            let cell = |h: &App, name: &str, last: bool| {
+                let mut all = h.query_all_by_label(name).map(|n| n.rect()).filter(|c| c.left() > -2000.0);
+                if last { all.next_back() } else { all.next() }
+            };
+            let across = |c: Rect| r.x_range().contains(c.left()) && r.x_range().contains(c.right());
+            let start = cell(&h, first, false).unwrap_or_else(|| panic!("{dialog}: no {first}"));
+            if !across(start) || start.left() > r.left() + 40.0 {
+                wrong.push(format!("{dialog} at {size:?}: {first} at {start:?} is not first in {r:?}"));
+            }
+            // Over the table, which may be below what the window shows.
+            for _ in 0..20 {
+                if cell(&h, first, false).unwrap().bottom() < r.bottom() - 20.0 {
+                    break;
+                }
+                scroll(&mut h, r.left_center() + vec2(5.0, 10.0), vec2(0.0, -3.0));
+            }
+            let at = Pos2::new(r.center().x, cell(&h, first, false).unwrap().center().y);
+            scroll(&mut h, at, vec2(-5000.0, 0.0));
+            let shown = cell(&h, end, false);
+            if !shown.is_some_and(across) {
+                wrong.push(format!("{dialog} at {size:?}: {end} at {shown:?} is not reached in {r:?}"));
+            }
+            if (area(&h, id).x_range().span() - r.width()).abs() > 1.0 {
+                wrong.push(format!("{dialog} at {size:?}: the window moved"));
+            }
+            scroll(&mut h, r.left_center() + vec2(5.0, 10.0), vec2(5000.0, 0.0));
+            scroll_down(&mut h, r.left_center() + vec2(5.0, 10.0));
+            // A layer's name is painted, so the last row is known by what it is above.
+            if dialog != "layers" {
+                let row = cell(&h, last, true);
+                if !row.is_some_and(|c| area(&h, id).y_range().contains(c.center().y)) {
+                    wrong.push(format!("{dialog} at {size:?}: the last row {last} at {row:?} is not reached in {r:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// LAMB T785: the phone's screen above its keyboard, upright and held sideways.
+const WITH_KEYBOARD: [Vec2; 3] = [Vec2::new(360.0, 350.0), Vec2::new(360.0, 220.0), SHORT];
+
+/// LAMB T785.
+#[test]
+fn a_text_edited_in_place_at_the_bottom_of_the_screen_shows_its_caret_as_the_keyboard_opens() {
+    let many_lines = (1..=12).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\\P");
+    let mut wrong = Vec::new();
+    for (kind, text) in [("text", "A note about the wall under the window"), ("mtext", "A note"), ("mtext", many_lines.as_str())] {
+        for small in WITH_KEYBOARD {
+            let mut h = harness(if small == SHORT { vec2(640.0, 360.0) } else { PORTRAIT }, true);
+            let xf = h.state().canvas.xf.unwrap();
+            let height = 14.0 / xf.scale;
+            let at = xf.to_world(Pos2::new(xf.rect.left() + 20.0, xf.rect.bottom() - 30.0));
+            let app = h.state_mut();
+            app.run(kind, json!({"at": [at.x, at.y], "text": text, "height": height})).unwrap();
+            app.start("textedit");
+            app.session.input(Input::Point(Point::new(at.x + height * 0.3, at.y + if kind == "text" { 0.5 } else { -0.5 } * height))).unwrap();
+            h.run_steps(8);
+            assert!(h.ctx.text_edit_focused(), "{kind} opens");
+            h.event(Event::Text("s".into()));
+            h.run_steps(3);
+            h.set_size(small);
+            h.run_steps(20);
+            let caret = h.output().platform_output.ime.as_ref().map(|i| i.cursor_rect);
+            let room = h.state().canvas.rect.unwrap();
+            let text_box = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).unwrap().rect;
+            if !(room.x_range().contains(text_box.left()) && room.x_range().contains(text_box.right())) {
+                wrong.push(format!("{kind} at {small:?}: {text_box:?} is wider than {room:?}"));
+            }
+            if !caret.is_some_and(|c| room.expand(1.0).contains_rect(c)) {
+                wrong.push(format!("{kind} {:?} at {small:?}: caret {caret:?} in {room:?}", text.get(..8)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
