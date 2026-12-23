@@ -506,6 +506,7 @@ const LAYER_MENU_HEIGHT: f32 = 300.0;
 pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     section_header(ui, "Layers");
+    let two_state = cadcraft_engine::layer_rule::two_state();
     // Layer tools row.
     let mut cmd = None;
     let mut new_layer = false;
@@ -526,6 +527,9 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
             (Icon::LayerLock, "laylck", "Lock Layer"),
             (Icon::Unlock, "layulk", "Unlock Layer"),
         ] {
+            if two_state && c == "layfrz" {
+                continue;
+            }
             if icons::button(ui, icon, 26.0, tip, false).clicked() {
                 cmd = Some(c);
             }
@@ -552,14 +556,16 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let cur = d.header.str("CLAYER", "0");
     // By name, as the Layer Properties Manager lists them, not in the order they were made (#2858).
     let mut layers: Vec<(String, bool, bool, bool, Color)> =
-        layer_ext::visible_layers(d).map(|l| (l.name.clone(), l.on, l.frozen, l.locked, l.color)).collect();
+        layer_ext::visible_layers(d).map(|l| (l.name.clone(), layer_ext::is_on(l), l.frozen, l.locked, l.color)).collect();
     layers.sort_by_key(|l| crate::layers::natural_lower(&l.0));
     // The current layer shows even when it is one the app keeps for itself; it just isn't offered.
-    let cur_info = d.layer(&cur).map(|l| (l.name.clone(), l.on, l.frozen, l.locked, l.color));
+    let cur_info = d.layer(&cur).map(|l| (l.name.clone(), layer_ext::is_on(l), l.frozen, l.locked, l.color));
     let cells: Vec<_> = layers.iter().map(|l| layer_ext::cell_for(d, &l.0)).collect();
+    let on_notes: Vec<_> = layers.iter().map(|l| d.layer(&l.0).and_then(layer_ext::on_note)).collect();
     let mut cell_action = None;
     let mut set_current = None;
-    let mut toggle: Option<(String, &str, bool)> = None;
+    // The `layer.set` call of a clicked state button.
+    let mut toggle: Option<Value> = None;
     ui.horizontal(|ui| {
         ui.add_space(8.0);
         let w = ui.available_width() - 10.0;
@@ -569,10 +575,13 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
         if let Some((name, on, frozen, locked, color)) = &cur_info {
             let mut x = rect.left() + 6.0;
             for icon in [
-                if *on { Icon::Bulb } else { Icon::BulbOff },
-                if *locked { Icon::Lock } else { Icon::Unlock },
-                if *frozen { Icon::Snowflake } else { Icon::Sun },
-            ] {
+                Some(if *on { Icon::Bulb } else { Icon::BulbOff }),
+                Some(if *locked { Icon::Lock } else { Icon::Unlock }),
+                (!two_state).then_some(if *frozen { Icon::Snowflake } else { Icon::Sun }),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 icons::paint(p, Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(16.0, 16.0)), icon, false);
                 x += 18.0;
             }
@@ -589,19 +598,20 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
             // Scrolls, so layers past the bottom of the screen can still be reached (#3400).
             egui::ScrollArea::vertical().id_salt("layers_current_menu").max_height(LAYER_MENU_HEIGHT).show(ui, |ui| {
                 let mut rows = Vec::with_capacity(layers.len());
-                for (name, on, frozen, locked, color) in &layers {
+                for ((name, on, frozen, locked, color), note) in layers.iter().zip(&on_notes) {
                     ui.horizontal(|ui| {
                         let on_off = layer_row_icon(ui, if *on { Icon::Bulb } else { Icon::BulbOff }, "On/Off", name);
+                        let on_off = layer_ext::with_note(on_off, *note);
                         if on_off.clicked() {
-                            toggle = Some((name.clone(), "on", !*on));
+                            toggle = Some(layer_ext::set_on(name, !*on));
                         }
-                        let freeze = layer_row_icon(ui, if *frozen { Icon::Snowflake } else { Icon::Sun }, "Freeze/Thaw", name);
-                        if freeze.clicked() {
-                            toggle = Some((name.clone(), "frozen", !*frozen));
+                        let freeze = (!two_state).then(|| layer_row_icon(ui, if *frozen { Icon::Snowflake } else { Icon::Sun }, "Freeze/Thaw", name));
+                        if freeze.as_ref().is_some_and(|r| r.clicked()) {
+                            toggle = Some(json!({ "name": name, "frozen": !*frozen }));
                         }
                         let lock = layer_row_icon(ui, if *locked { Icon::Lock } else { Icon::Unlock }, "Lock/Unlock", name);
                         if lock.clicked() {
-                            toggle = Some((name.clone(), "locked", !*locked));
+                            toggle = Some(json!({ "name": name, "locked": !*locked }));
                         }
                         let (sr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                         swatch(ui.painter(), sr, *color);
@@ -609,7 +619,7 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
                         if label.clicked() {
                             set_current = Some(name.clone());
                         }
-                        let focused = [&on_off, &freeze, &lock, &label].iter().any(|r| r.has_focus());
+                        let focused = [Some(&on_off), freeze.as_ref(), Some(&lock), Some(&label)].into_iter().flatten().any(|r| r.has_focus());
                         rows.push((label, focused));
                     });
                 }
@@ -651,17 +661,18 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let mut rename: Option<(String, String)> = None;
     if app.ui.show_layer_list {
         ui.add_space(2.0);
-        for ((name, on, frozen, locked, color), cell) in layers.iter().zip(&cells) {
+        for (((name, on, frozen, locked, color), cell), note) in layers.iter().zip(&cells).zip(&on_notes) {
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
-                if icons::button(ui, if *on { Icon::Bulb } else { Icon::BulbOff }, 18.0, "On/Off", false).clicked() {
-                    toggle = Some((name.clone(), "on", !*on));
+                let on_off = icons::button(ui, if *on { Icon::Bulb } else { Icon::BulbOff }, 18.0, "On/Off", false);
+                if layer_ext::with_note(on_off, *note).clicked() {
+                    toggle = Some(layer_ext::set_on(name, !*on));
                 }
-                if icons::button(ui, if *frozen { Icon::Snowflake } else { Icon::Sun }, 18.0, "Freeze/Thaw", false).clicked() {
-                    toggle = Some((name.clone(), "frozen", !*frozen));
+                if !two_state && icons::button(ui, if *frozen { Icon::Snowflake } else { Icon::Sun }, 18.0, "Freeze/Thaw", false).clicked() {
+                    toggle = Some(json!({ "name": name, "frozen": !*frozen }));
                 }
                 if icons::button(ui, if *locked { Icon::Lock } else { Icon::Unlock }, 18.0, "Lock/Unlock", false).clicked() {
-                    toggle = Some((name.clone(), "locked", !*locked));
+                    toggle = Some(json!({ "name": name, "locked": !*locked }));
                 }
                 let (sr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                 swatch(ui.painter(), sr, *color);
@@ -703,8 +714,8 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
     if let Some(n) = set_current {
         let _ = app.run("layer.current", json!({ "name": n }));
     }
-    if let Some((n, k, v)) = toggle {
-        let _ = app.run("layer.set", json!({ "name": n, k: v }));
+    if let Some(params) = toggle {
+        let _ = app.run("layer.set", params);
     }
     if let Some((old, new)) = rename {
         let _ = app.run("layer.set", json!({ "name": old, "newName": new }));

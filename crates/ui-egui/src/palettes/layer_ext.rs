@@ -6,11 +6,16 @@
 //! A second slot, [`LayerHiddenSource`], names the layers the app keeps for itself: they stay in
 //! the drawing and its output but are left out of the Layers palette, the LAYER manager and the
 //! Properties layer drop-downs ([`visible_layers`]).
+//!
+//! The palette and the manager both read a layer's On/Off button from [`is_on`] and send what
+//! [`set_on`] gives, which fold Freeze into on or off under the two-state rule
+//! ([`cadcraft_engine::layer_rule`]).
 
 use std::sync::OnceLock;
 
 use cadcraft_doc::{Drawing, Layer};
-use serde_json::Value;
+use cadcraft_engine::layer_rule::two_state;
+use serde_json::{Value, json};
 
 use super::{pick_menu, value_box};
 
@@ -63,6 +68,39 @@ fn visible_layers_by(d: &Drawing, hide: LayerHiddenSource) -> impl Iterator<Item
     d.layers.iter().filter(move |l| !hide(d, &l.name))
 }
 
+/// Whether a layer's On/Off button shows it on: under the two-state rule a frozen layer is off.
+pub fn is_on(l: &Layer) -> bool {
+    is_on_by(l, two_state())
+}
+
+fn is_on_by(l: &Layer, two_state: bool) -> bool {
+    l.on && !(two_state && l.frozen)
+}
+
+/// The `layer.set` parameters that turn a layer on or off. Under the two-state rule turning it on
+/// thaws it too, in the same call, so one Undo restores both.
+pub fn set_on(name: &str, on: bool) -> Value {
+    set_on_by(name, on, two_state())
+}
+
+fn set_on_by(name: &str, on: bool, two_state: bool) -> Value {
+    if on && two_state { json!({ "name": name, "on": true, "frozen": false }) } else { json!({ "name": name, "on": on }) }
+}
+
+/// What a layer's On/Off button adds to its hover text: under the two-state rule, which has no
+/// Plot column, that the layer does not plot.
+pub fn on_note(l: &Layer) -> Option<&'static str> {
+    (two_state() && !l.plot).then(|| crate::tl!("This layer does not plot."))
+}
+
+/// `r` with `note` under its hover text.
+pub fn with_note(r: egui::Response, note: Option<&str>) -> egui::Response {
+    match note {
+        Some(n) => r.on_hover_text(n),
+        None => r,
+    }
+}
+
 /// Draw `cell` (≈90 px) and return the picked choice's (command id, params).
 pub fn show(ui: &mut egui::Ui, cell: &LayerCell) -> Option<(String, Value)> {
     let r = ui.scope(|ui| {
@@ -83,7 +121,7 @@ pub fn show(ui: &mut egui::Ui, cell: &LayerCell) -> Option<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use cadcraft_engine::Session;
 
     fn source(_: &Drawing, layer: &str) -> Option<LayerCell> {
         (layer != "skip").then(|| LayerCell {
@@ -102,6 +140,29 @@ mod tests {
         assert_eq!(c.value, "role of A-WALL");
         assert_eq!(c.choices[0].2, json!({ "layer": "A-WALL", "role": "seen" }));
         assert_eq!(cell_for(&d, "skip"), None);
+    }
+
+    #[test]
+    fn turning_a_frozen_layer_on_thaws_it_and_one_undo_restores_both() {
+        let mut s = Session::new();
+        s.execute("layer.new", &json!({ "name": "A", "on": false, "frozen": true })).unwrap();
+        let flags = |s: &Session| s.doc().unwrap().layer("A").map(|l| (l.on, l.frozen)).unwrap();
+        s.execute("layer.set", &set_on_by("A", true, true)).unwrap();
+        assert_eq!(flags(&s), (true, false));
+        s.execute("undo", &json!({})).unwrap();
+        assert_eq!(flags(&s), (false, true));
+    }
+
+    #[test]
+    fn a_frozen_layer_reads_as_off_only_under_the_two_state_rule() {
+        let l = |on, frozen| Layer { on, frozen, ..Layer::default() };
+        assert!(!is_on_by(&l(true, true), true));
+        assert!(is_on_by(&l(true, false), true));
+        assert!(!is_on_by(&l(false, false), true));
+        assert!(is_on_by(&l(true, true), false), "the standard states keep Freeze apart");
+        // Neither turning off, nor the standard states, touch the frozen flag.
+        assert_eq!(set_on_by("A", false, true), json!({ "name": "A", "on": false }));
+        assert_eq!(set_on_by("A", true, false), json!({ "name": "A", "on": true }));
     }
 
     fn internal(_: &Drawing, layer: &str) -> bool {

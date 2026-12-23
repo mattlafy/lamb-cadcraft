@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::CadApp;
 use crate::icons::{self, Icon};
+use crate::palettes::layer_ext;
 use crate::theme::Tokens;
 
 /// Dialog-local UI state (kept in egui memory between frames).
@@ -234,7 +235,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let linetypes: cadcraft_doc::NamedList<cadcraft_doc::Linetype> = d.linetypes.clone();
     let library: Vec<String> = cadcraft_doc::library::standard_linetypes().into_iter().map(|l| l.name).filter(|n| d.linetype(n).is_none()).collect();
     let states: Vec<String> = d.layer_states.iter().map(|s| s.name.clone()).collect();
-    let mut layers: Vec<Layer> = crate::palettes::layer_ext::visible_layers(d).cloned().collect();
+    let mut layers: Vec<Layer> = layer_ext::visible_layers(d).cloned().collect();
     layers.sort_by_key(|l| natural_lower(&l.name));
     if st.sort_desc {
         layers.reverse();
@@ -350,10 +351,17 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                     egui::ScrollArea::both().id_salt("lpm_table").auto_shrink([false, false]).max_height(avail).show(ui, |ui| {
                         let mut cols: Vec<&str> =
                             vec!["Status", "Name", "On", "Freeze", "Lock", "Plot", "Color", "Linetype", "Lineweight", "Transparency"];
+                        let two_state = cadcraft_engine::layer_rule::two_state();
+                        if two_state {
+                            cols.retain(|c| !["Freeze", "Plot"].contains(c));
+                        }
                         if vp.is_some() {
                             cols.extend(["VP Freeze", "VP Color"]);
                         }
-                        cols.extend(["New VP Freeze", "Description"]);
+                        if !two_state {
+                            cols.push("New VP Freeze");
+                        }
+                        cols.push("Description");
                         egui::Grid::new("lpm_grid").striped(true).num_columns(cols.len()).spacing(vec2(10.0, 3.0)).min_row_height(22.0).show(
                             ui,
                             |ui| {
@@ -432,22 +440,20 @@ fn row(ui: &mut egui::Ui, args: LayerRow<'_>) {
     let t = Tokens::get();
     let name = layer_identity(ui, l, cur, used, st, actions);
     // On / Freeze / Lock / Plot.
-    if icons::button(ui, if l.on { Icon::Bulb } else { Icon::BulbOff }, 20.0, "On/Off", false).clicked() {
-        actions.push(("layer.set", json!({ "name": name, "on": !l.on })));
+    let two_state = cadcraft_engine::layer_rule::two_state();
+    let on = layer_ext::is_on(l);
+    let on_off = icons::button(ui, if on { Icon::Bulb } else { Icon::BulbOff }, 20.0, "On/Off", false);
+    if layer_ext::with_note(on_off, layer_ext::on_note(l)).clicked() {
+        actions.push(("layer.set", layer_ext::set_on(&name, !on)));
     }
-    if icons::button(ui, if l.frozen { Icon::Snowflake } else { Icon::Sun }, 20.0, "Freeze/Thaw in all viewports", false).clicked() {
+    if !two_state && icons::button(ui, if l.frozen { Icon::Snowflake } else { Icon::Sun }, 20.0, "Freeze/Thaw in all viewports", false).clicked() {
         actions.push(("layer.set", json!({ "name": name, "frozen": !l.frozen })));
     }
     if icons::button(ui, if l.locked { Icon::Lock } else { Icon::Unlock }, 20.0, "Lock/Unlock", false).clicked() {
         actions.push(("layer.set", json!({ "name": name, "locked": !l.locked })));
     }
-    let pr = icons::button(ui, Icon::Plot, 20.0, if l.plot { "Plot (click: do not plot)" } else { "Do not plot (click: plot)" }, false);
-    if !l.plot {
-        let r = pr.rect.shrink(3.0);
-        ui.painter().line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.6, Color32::from_rgb(0xe0, 0x50, 0x50)));
-    }
-    if pr.clicked() {
-        actions.push(("layer.set", json!({ "name": name, "plot": !l.plot })));
+    if !two_state {
+        plot_cell(ui, l, actions);
     }
     // Color.
     if let Some(c) = color_button(ui, egui::Id::unique(("lpm_color", &name)), l.color, false, 96.0) {
@@ -588,14 +594,8 @@ fn row(ui: &mut egui::Ui, args: LayerRow<'_>) {
         });
     }
     // New VP Freeze.
-    let nvf = icons::button(ui, if l.vp_freeze_new { Icon::Snowflake } else { Icon::Sun }, 20.0, "Freeze in new viewports", false);
-    {
-        // A small "new" mark distinguishes it from the Freeze column.
-        let r = nvf.rect;
-        ui.painter().rect_filled(Rect::from_min_size(r.right_bottom() - vec2(7.0, 7.0), vec2(6.0, 6.0)), 1.0, t.icon_accent);
-    }
-    if nvf.clicked() {
-        actions.push(("layer.set", json!({ "name": name, "newVpFreeze": !l.vp_freeze_new })));
+    if !two_state {
+        new_vp_freeze_cell(ui, l, actions);
     }
     // Description (double-click to edit).
     match st.describing.clone() {
@@ -622,6 +622,29 @@ fn row(ui: &mut egui::Ui, args: LayerRow<'_>) {
                 st.describing = Some((name.clone(), l.description.clone()));
             }
         }
+    }
+}
+
+/// The Plot column's cell.
+fn plot_cell(ui: &mut egui::Ui, l: &Layer, actions: &mut Vec<(&'static str, Value)>) {
+    let pr = icons::button(ui, Icon::Plot, 20.0, if l.plot { "Plot (click: do not plot)" } else { "Do not plot (click: plot)" }, false);
+    if !l.plot {
+        let r = pr.rect.shrink(3.0);
+        ui.painter().line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.6, Color32::from_rgb(0xe0, 0x50, 0x50)));
+    }
+    if pr.clicked() {
+        actions.push(("layer.set", json!({ "name": l.name, "plot": !l.plot })));
+    }
+}
+
+/// The New VP Freeze column's cell.
+fn new_vp_freeze_cell(ui: &mut egui::Ui, l: &Layer, actions: &mut Vec<(&'static str, Value)>) {
+    let nvf = icons::button(ui, if l.vp_freeze_new { Icon::Snowflake } else { Icon::Sun }, 20.0, "Freeze in new viewports", false);
+    // A small "new" mark distinguishes it from the Freeze column.
+    let r = nvf.rect;
+    ui.painter().rect_filled(Rect::from_min_size(r.right_bottom() - vec2(7.0, 7.0), vec2(6.0, 6.0)), 1.0, Tokens::get().icon_accent);
+    if nvf.clicked() {
+        actions.push(("layer.set", json!({ "name": l.name, "newVpFreeze": !l.vp_freeze_new })));
     }
 }
 
