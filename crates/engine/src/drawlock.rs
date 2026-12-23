@@ -157,9 +157,28 @@ mod native {
     /// Write this instance's lock on `drawing` (staged, then renamed over any stale one).
     fn write(drawing: &Path, h: &Holder) -> std::io::Result<()> {
         let tmp = stage(drawing, h)?;
-        std::fs::rename(&tmp, lock_path(drawing)).inspect_err(|_| {
+        let lock = lock_path(drawing);
+        let renamed = std::fs::rename(&tmp, &lock);
+        if renamed.is_err() {
             let _ = std::fs::remove_file(&tmp);
-        })
+        }
+        match renamed {
+            // On Windows a virus scanner or indexer that has just opened either file blocks the
+            // rename, for seconds at times, but not writing to the lock already there.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => overwrite(&lock, h),
+            r => r,
+        }
+    }
+
+    /// Write `h` into the lock file at `lock` itself, which must be a plain file (no symlink there
+    /// is followed). [`claim`] reads it back, so of two apps doing this only the last keeps it.
+    fn overwrite(lock: &Path, h: &Holder) -> std::io::Result<()> {
+        use std::io::Write;
+        if !std::fs::symlink_metadata(lock)?.is_file() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(lock)?;
+        f.write_all(&serde_json::to_vec(h).unwrap_or_default())
     }
 
     /// Take the lock on `drawing` when there is none or it is stale: whether it is now this
