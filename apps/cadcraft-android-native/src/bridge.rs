@@ -71,7 +71,7 @@ pub enum ToRust {
 pub enum ToKotlin {
     /// What the field should hold, and what to do with the keyboard (`show`, `hide` or nothing).
     Field { text: String, caret: usize, rev: u64, keyboard: Option<String>, paste: bool },
-    /// T740: `ACTION_OPEN_DOCUMENT` for request `id`; the copy goes in `dir`. `kind`: `drawing`, `lisp`, `pgp`.
+    /// T740: `ACTION_OPEN_DOCUMENT` for request `id`; the copy goes in `dir`. `kind`: `drawing`, `pdf`, `plotstyle`, `lisp`, `pgp`.
     #[serde(rename = "pickOpen")]
     PickOpen { id: u64, kind: String, dir: String },
     /// T740: `ACTION_CREATE_DOCUMENT` named `name` for request `id`; the app writes `dir/<the name chosen>`.

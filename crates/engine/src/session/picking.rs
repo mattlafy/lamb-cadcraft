@@ -26,6 +26,36 @@ impl Session {
         (p - corner).rotate(twist).x < 0.0
     }
 
+    /// The corners, in drawing coordinates, of the selection window dragged from `corner` to `p`:
+    /// a rectangle aligned with the screen, so in a twisted view it is turned in the drawing.
+    pub fn window_corners(&self, corner: Vec2, p: Vec2) -> [Vec2; 4] {
+        let twist = self.state().map_or(0.0, |st| st.view().twist);
+        let d = (p - corner).rotate(twist);
+        [Vec2::new(0.0, 0.0), Vec2::new(d.x, 0.0), d, Vec2::new(0.0, d.y)].map(|v| corner + v.rotate(-twist))
+    }
+
+    /// The objects a selection window dragged from `corner` to `p` takes. At a twist that is a
+    /// whole number of quarter turns the window on screen is exactly the box between the two
+    /// corners, so it takes what the box takes; at any other twist it is a turned rectangle.
+    pub(super) fn drag_window_hits(&self, corner: Vec2, p: Vec2) -> Result<Vec<Handle>> {
+        let crossing = self.window_is_crossing(corner, p);
+        let (space, frozen) = (self.space(), self.viewport_frozen());
+        Ok(match self.turned_corners(corner, p) {
+            None => select::select_window_in(self.doc()?, &space, frozen, Bounds2::new(corner, p), crossing),
+            Some(corners) => select::select_turned_window_in(self.doc()?, &space, frozen, &corners, crossing),
+        })
+    }
+
+    /// [`Self::window_corners`] when the window is turned in the drawing; `None` at a whole number
+    /// of quarter turns, where it is the box between the two corners.
+    pub(super) fn turned_corners(&self, corner: Vec2, p: Vec2) -> Option<[Vec2; 4]> {
+        let twist = self.state().map_or(0.0, |st| st.view().twist);
+        // The rounding a twist set as an angle in degrees carries.
+        let quarter_turns = twist / std::f64::consts::FRAC_PI_2;
+        let square = !twist.is_finite() || (quarter_turns - quarter_turns.round()).abs() < 1e-9;
+        (!square).then(|| self.window_corners(corner, p))
+    }
+
     /// A click with no command running: pick/toggle objects or start a selection window.
     ///
     /// PICKADD on (the default): picks add to the selection and Shift removes. PICKADD off: each pick
@@ -46,8 +76,8 @@ impl Session {
         }
         if let Some(pw) = self.pending_window.take() {
             let crossing = self.window_is_crossing(pw.corner, p);
-            let bounds = Bounds2::new(pw.corner, p);
-            let hs = select::select_window_in(self.doc()?, &space, self.viewport_frozen(), bounds, crossing);
+            let (bounds, corners) = (Bounds2::new(pw.corner, p), self.turned_corners(pw.corner, p));
+            let hs = self.drag_window_hits(pw.corner, p)?;
             let hs = cmd::groups::expand(self, hs);
             let mut sel = self.selection_to_add_to(shift);
             let removing = shift && pickadd;
@@ -58,7 +88,7 @@ impl Session {
             }
             self.set_selection(sel);
             // LAMB fork patch 19: the adapter's box observer ([`travel`]).
-            self.tell_box(&hs, travel::SelBox { bounds, crossing, removing });
+            self.tell_box(&hs, travel::SelBox { bounds, corners, crossing, removing });
             return Ok(());
         }
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;

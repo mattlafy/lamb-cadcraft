@@ -91,6 +91,7 @@ pub fn viewport_content(d: &Drawing, space: &Space, handle: Handle, area: Bounds
         max_dashes: MAX_DASH_ELEMENTS,
         loops: &loops,
         fade: fade.as_ref(),
+        ole_keys: Default::default(),
     };
     contents(&mut b, d, vp, area, &Clip::Rect(area), paper::unit_mm_of(d, handle));
     b.list
@@ -138,9 +139,13 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
     // spent so a viewport's contents cannot start over with a fresh allowance and exceed the
     // documented limit (CWE-400). Both the serial sub-builder and the parallel chunks share it.
     let budget = std::sync::atomic::AtomicUsize::new(b.list.expanded);
+    // In a plotted viewport, relative POINT diameters use half its paper height as
+    // their percentage basis (#4382), not the layout's extents. POINT drawing already
+    // compensates for the model-to-paper transform. Leave on-screen sizing alone.
+    let plot_opts = b.plotting.then(|| Options { view_height: vp.height * 0.5, ..b.opts.clone() });
     let mut sub = Builder {
         list: DisplayList::default(),
-        opts: b.opts,
+        opts: plot_opts.as_ref().unwrap_or(b.opts),
         plotting: b.plotting,
         straight: b.straight,
         styles: b.styles,
@@ -157,6 +162,7 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
         max_dashes: b.max_dashes,
         loops: b.loops,
         fade: b.fade,
+        ole_keys: b.ole_keys.clone(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     let parallel = !b.plotting && b.styles.is_none() && d.model.len() >= 2 * PARALLEL_CHUNK;
@@ -192,6 +198,7 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
                         max_dashes,
                         loops,
                         fade,
+                        ole_keys: Default::default(),
                     };
                     // Each thread culls to the same window with block bounds of its own.
                     let cull = Cull::with(d, cull_win, &xf, decorated);

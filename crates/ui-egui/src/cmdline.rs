@@ -203,23 +203,41 @@ fn suggestions(prefix: &str, is_own_command: &dyn Fn(&str) -> bool) -> Vec<Sugge
         seen_ids.insert(c.id);
     }
 
-    // 3. Command alias prefix matches (for commands not yet added).
-    let mut alias_matches: Vec<(&'static str, &'static cadcraft_engine::CommandSpec)> = Vec::new();
+    // 3. Alias prefix matches (for commands not yet added): the user's aliases (ALIASEDIT) and the
+    //    built-in ones. A built-in alias the user gave to another command is not offered for its
+    //    old command, since Enter would run the user's.
+    //    A user alias is looked up as typed too: with the Greek-layout fallback `p` holds the Latin
+    //    keys, and an alias the user named in Greek would be missed.
+    let mut alias_matches: Vec<(String, &'static cadcraft_engine::CommandSpec)> = Vec::new();
+    let as_typed = prefix.to_ascii_lowercase();
+    let mut user_aliases = cadcraft_engine::cmd::file::user_aliases_starting_with(&p);
+    if as_typed != p {
+        user_aliases.extend(cadcraft_engine::cmd::file::user_aliases_starting_with(&as_typed));
+    }
+    for (alias, id) in user_aliases {
+        if let Some(c) = cadcraft_engine::cmd::find_command(&id)
+            && !c.id.contains('.')
+            && !seen_ids.contains(c.id)
+        {
+            alias_matches.push((alias, c));
+        }
+    }
     for c in cadcraft_engine::command_specs() {
         if c.id.contains('.') || seen_ids.contains(c.id) {
             continue;
         }
-        let matching_alias = c.aliases.iter().copied().filter(|a| a.starts_with(&p)).min_by_key(|a| (a.len(), *a));
+        let matching_alias =
+            c.aliases.iter().copied().filter(|a| a.starts_with(&p) && cadcraft_engine::cmd::resolve_alias(a) == c.id).min_by_key(|a| (a.len(), *a));
         if let Some(alias) = matching_alias {
-            alias_matches.push((alias, c));
+            alias_matches.push((alias.to_string(), c));
         }
     }
-    alias_matches.sort_by_key(|(alias, c)| (alias.len(), *alias, c.id));
+    alias_matches.sort_by(|(a, c), (b, d)| (a.chars().count(), a.as_str(), c.id).cmp(&(b.chars().count(), b.as_str(), d.id)));
     for (alias, c) in alias_matches {
         if seen_ids.insert(c.id) {
             out.push(Suggestion {
                 id: c.id.to_ascii_uppercase(),
-                display: format!("{} ({})", alias.to_ascii_uppercase(), c.id.to_ascii_uppercase()),
+                display: format!("{} ({})", alias.to_uppercase(), c.id.to_ascii_uppercase()),
                 label: c.label,
             });
         }
@@ -419,6 +437,40 @@ fn enable_ime(app: &mut CadApp, ctx: &egui::Context) {
     });
 }
 
+/// Whether the running prompt collects text (TEXT's "Enter text"), not a number or a point.
+fn collects_text(app: &CadApp) -> bool {
+    app.session.current_prompt().is_some_and(|p| p.accept.text && !p.accept.point && !p.accept.number)
+}
+
+/// Whether the keypad's comma is a decimal point here: at a prompt that reads only numbers or
+/// points, or with no prompt running. A prompt that takes any text keeps the comma, since there it
+/// separates list entries (`-LAYER` names, `-ATTEDIT` colours as `255,128,0`).
+fn keypad_types_point(app: &CadApp) -> bool {
+    !app.session.current_prompt().is_some_and(|p| p.accept.text)
+}
+
+/// Format pasted clipboard text as editable single-line text: CR/LF/Tab become spaces (a CRLF
+/// pair becomes one space), and no character acts as Enter/Space/Tab input.
+fn paste_into_buffer(buffer: &mut String, text: &str) {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                buffer.push(' ');
+            }
+            '\n' | '\t' => buffer.push(' '),
+            _ => buffer.push(c),
+        }
+    }
+}
+
+/// The most bytes a paste may leave in the command buffer: bounds clipboard-driven growth, checked before a
+/// hostile text payload is cloned or normalised.
+pub(crate) const MAX_PASTED_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Handle keyboard input destined for the command line (with nothing or the drawing focused).
 /// While Tools ▸ Shortcuts records a key, every key is the recorder's, drawn later in the pass.
 pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
@@ -427,7 +479,26 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
         app.cmd.ime_on = false;
         return;
     }
-    let mut events = ctx.input(|i| i.events.clone());
+    // Only a payload that can never fit is dropped here; whether the rest fits depends on the
+    // buffer after the events before it in this batch, so the event loop checks that.
+    let mut rejected_paste = false;
+    let mut events = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter(|e| {
+                if matches!(e, egui::Event::Paste(t) if t.len() > MAX_PASTED_BUFFER_BYTES) {
+                    rejected_paste = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    if rejected_paste {
+        app.session.echo("Clipboard text is too long for the command line (64 KiB limit)");
+    }
     // With nothing focused, Escape is the window's cancel, which the runtime keeps out of egui's events.
     if crate::framework::window_cancel_pending(ctx) {
         events.push(egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
@@ -435,7 +506,7 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
     let selection = app.session.selection();
     app.cmd.watch_selection(&selection);
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-    let text_prompt = app.session.current_prompt().is_some_and(|p| p.accept.text && !p.accept.point && !p.accept.number);
+    let text_prompt = collects_text(app);
     if text_prompt {
         enable_ime(app, ctx);
     } else {
@@ -444,8 +515,13 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
         app.cmd.ime_on = false;
     }
     options_still_fit(app);
-    for ev in events {
+    // Numbers and points: the keypad's decimal key is a decimal point, a prompt taking text keeps its comma.
+    let mut keypad = crate::NumpadDecimal::default();
+    for mut ev in events {
         app.cmd.forget_stale_first(dyn_frame(app).is_some());
+        // Asked per event: an Enter earlier in the same batch can move on to a text prompt.
+        let numeric = keypad_types_point(app);
+        keypad.step(&mut ev, numeric);
         let space_is_text = app.session.space_is_text(&app.cmd.buffer);
         // The options menu takes the arrows, Enter and Escape; typing closes it.
         if app.cmd.options.is_some() {
@@ -474,11 +550,23 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                 egui::Event::Key { key: Key::ArrowDown | Key::ArrowUp, pressed: true, .. } => {}
                 // Space arrives as a key and as text; the text picks.
                 egui::Event::Key { key: Key::Space, .. } => {}
-                egui::Event::Text(_) | egui::Event::Key { pressed: true, .. } => app.cmd.options = None,
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Key { pressed: true, .. } => app.cmd.options = None,
                 _ => {}
             }
         }
         match ev {
+            egui::Event::Paste(t) => {
+                // Paste is editable text, never a sequence of Enter/Space/Tab key presses.
+                // Keep the single-line buffer readable without executing clipboard commands.
+                if t.len() > MAX_PASTED_BUFFER_BYTES.saturating_sub(app.cmd.buffer.len()) {
+                    app.session.echo("Clipboard text is too long for the command line (64 KiB limit)");
+                    continue;
+                }
+                let mut pasted = String::with_capacity(t.len());
+                paste_into_buffer(&mut pasted, &t);
+                let f = dyn_frame(app);
+                app.cmd.type_text(&pasted, f);
+            }
             egui::Event::Text(t) => {
                 if t == " " && !space_is_text {
                     submit(app);
@@ -719,18 +807,118 @@ fn visible_lines(app: &CadApp, canvas: Rect, bar: Rect) -> usize {
     app.ui.history_lines.min(MAX_LINES).min(available)
 }
 
-/// LAMB (fork, T750): how far into the typed text `buffer` its caret is, and how far the row scrolls
-/// left: `end_shift`, which shows the row's end, or less. On a phone the caret is the hidden field's,
-/// which the arrow keys move within the text, and the row scrolls back to it; `before` is the width
-/// left of the text. Elsewhere, and with composition text showing, the caret is at the end.
-fn caret_and_shift(app: &CadApp, buffer: &egui::Galley, before: f32, end_shift: f32) -> (f32, f32) {
+/// LAMB (fork, T750): how far into the typed text `buffer` its caret is, and how far the text scrolls
+/// left: `end_shift`, which shows its end, or less. On a phone the caret is the hidden field's,
+/// which the arrow keys move within the text, and the text scrolls back to it. Elsewhere, and with
+/// composition text showing, the caret is at the end.
+fn caret_and_shift(app: &CadApp, buffer: &egui::Galley, end_shift: f32) -> (f32, f32) {
     let phone = app.phone_layout() && app.cmd.preedit.is_empty();
     match app.phone.command_caret(&app.cmd.buffer).filter(|_| phone) {
         Some(n) => {
             let caret_in = buffer.pos_from_cursor(egui::text::CCursor::new(n)).left();
-            (caret_in, end_shift.min((before + caret_in - 16.0).max(0.0)))
+            (caret_in, end_shift.min((caret_in - 16.0).max(0.0)))
         }
         None => (buffer.size().x, end_shift),
+    }
+}
+
+/// Measure the same text we paint. A keyword and its hit target move together,
+/// including multi-word choices such as -PURGE's "Orphaned data".
+#[derive(Default)]
+struct PromptLayout {
+    parts: Vec<(Pos2, std::sync::Arc<egui::Galley>, Option<usize>)>,
+    cursor: Pos2,
+}
+
+impl PromptLayout {
+    fn new(app: &CadApp, painter: &egui::Painter, width: f32, input_width: f32) -> Self {
+        let mut layout = Self::default();
+        let Some(pr) = app.session.current_prompt() else { return layout };
+        let t = Tokens::get();
+        let font = crate::theme::body();
+        let mut add = |text: String, color, keyword: Option<usize>| {
+            if text.is_empty() {
+                return;
+            }
+            let g = painter.layout(text, font.clone(), color, width);
+            if layout.cursor.x > 0.0 && layout.cursor.x + g.size().x > width {
+                layout.cursor.x = 0.0;
+                layout.cursor.y += LINE_H;
+            }
+            let at = layout.cursor;
+            if let Some(last) = g.rows.last() {
+                layout.cursor.y += last.pos.y;
+                layout.cursor.x = if g.rows.len() > 1 { at.x + last.rect().right() } else { at.x + g.size().x };
+            }
+            // Do not put another option inside a wrapped keyword's hit rectangle.
+            if keyword.is_some() && g.rows.len() > 1 {
+                layout.cursor.x = 0.0;
+                layout.cursor.y += LINE_H;
+            }
+            layout.parts.push((at, g, keyword));
+        };
+        if let Some(r) = app.session.running.as_ref().filter(|r| r.id != "grip") {
+            add(r.id.to_ascii_uppercase() + " ", t.text_faint, None);
+        }
+        if pr.raw {
+            add(pr.display(), t.text, None);
+            if !pr.message.ends_with(' ') {
+                layout.cursor.x += 4.0;
+            }
+            layout.make_room(width, input_width);
+            return layout;
+        }
+        add(crate::i18n::t(&pr.message).to_string(), t.text, None);
+        if !pr.keywords.is_empty() {
+            let lead = match pr.keyword_lead() {
+                " or [" => crate::tl!(" or ["),
+                lead => lead,
+            };
+            add(lead.into(), t.text, None);
+        }
+        for (i, keyword) in pr.keywords.iter().enumerate() {
+            if i > 0 {
+                add("/".into(), t.text, None);
+            }
+            add(keyword.clone(), t.cmd_keyword, Some(i));
+        }
+        let mut tail = String::new();
+        if !pr.keywords.is_empty() {
+            tail.push(']');
+        }
+        if let Some(d) = pr.default {
+            tail.push_str(&format!(" <{d}>"));
+        }
+        tail.push_str(": ");
+        add(tail, t.text, None);
+        layout.make_room(width, input_width);
+        layout
+    }
+
+    fn make_room(&mut self, width: f32, input_width: f32) {
+        if self.cursor.x + input_width > width {
+            self.cursor.x = 0.0;
+            self.cursor.y += LINE_H;
+        }
+    }
+
+    fn paint(&self, ui: &mut egui::Ui, origin: Pos2, app: &mut CadApp) {
+        let t = Tokens::get();
+        for (offset, g, keyword) in &self.parts {
+            let at = origin + offset.to_vec2();
+            if let Some(i) = keyword {
+                let rect = Rect::from_min_size(at, g.size()).intersect(ui.clip_rect());
+                let resp = ui.interact(rect, ui.scope_id().with(("kw", i)), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), g.text()));
+                if resp.hovered() || resp.has_focus() {
+                    ui.painter().rect_filled(rect, 2.0, t.cmd_keyword_hover);
+                }
+                if resp.clicked() {
+                    pick_option(app, g.text().to_owned());
+                }
+            }
+            ui.painter().galley(at, g.clone(), t.text);
+        }
     }
 }
 
@@ -739,8 +927,19 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     let t = Tokens::get();
     let w = (canvas.width() * 0.48).clamp(360.0, 760.0).min((canvas.width() - 8.0).max(0.0));
     let h = 24.0;
-    let bar = Rect::from_min_size(pos2(canvas.center().x - w / 2.0, canvas.bottom() - h - 10.0), vec2(w, h));
+    let entry = Rect::from_min_size(pos2(canvas.center().x - w / 2.0, canvas.bottom() - h - 10.0), vec2(w, h));
     let p = ui.painter_at(canvas);
+    let font = crate::theme::body();
+    let input = p.layout_no_wrap(app.cmd.buffer.clone(), font.clone(), t.text);
+    let preedit = (!app.cmd.preedit.is_empty()).then(|| p.layout_no_wrap(app.cmd.preedit.clone(), font, t.text));
+    // Leave room for the prompt glyph on the left and the history chevron on the right.
+    let left = entry.left() + 30.0;
+    let width = (entry.right() - 28.0 - left).max(1.0);
+    let input_width = input.size().x + preedit.as_ref().map_or(0.0, |g| g.size().x);
+    let prompt = PromptLayout::new(app, &p, width, input_width);
+    let mut bar = entry;
+    let scrolling = prompt.cursor.y > (entry.top() - canvas.top()).max(0.0);
+    bar.min.y = (entry.top() - prompt.cursor.y).max(canvas.top()).min(entry.top());
     history(app, ui, canvas, bar);
     // History lines above the bar (the expanded window replaces them).
     let n = if app.cmd.expanded { 0 } else { visible_lines(app, canvas, bar) };
@@ -756,98 +955,45 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     p.rect_filled(bar, 3.0, t.cmd_bg);
     p.rect_stroke(bar, 3.0, Stroke::new(1.0, t.cmd_border), egui::StrokeKind::Inside);
     // Prompt glyph.
-    p.text(pos2(bar.left() + 8.0, bar.center().y), egui::Align2::LEFT_CENTER, ">_", crate::theme::mono(), t.text_dim);
-    // The row (prompt, typed text, pre-edit, caret) is laid out first, then painted scrolled left
-    // so the caret stays visible when it is wider than the space between the glyph and the chevron.
-    let left = bar.left() + 30.0;
-    let right = (bar.right() - 28.0).max(left);
-    let prompt = app.session.current_prompt();
-    let font = crate::theme::body();
-    // (galley, colour, clickable keyword).
-    let mut segs: Vec<(std::sync::Arc<egui::Galley>, egui::Color32, Option<String>)> = Vec::new();
-    let mut pad = 0.0;
-    let mut placeholder = false;
-    match &prompt {
-        Some(pr) => {
-            // The grip modes name themselves ("** STRETCH **…").
-            let name = app.session.running.as_ref().filter(|r| r.id != "grip").map(|r| r.id.to_ascii_uppercase() + " ").unwrap_or_default();
-            segs.push((p.layout_no_wrap(name, font.clone(), t.text_faint), t.text_faint, None));
-            // A LISP `get…` prompt shows as the routine wrote it (no keywords, default or colon added).
-            let message = if pr.raw { pr.display() } else { crate::i18n::t(&pr.message).to_string() };
-            segs.push((p.layout_no_wrap(message, font.clone(), t.text), t.text, None));
-            if !pr.raw && !pr.keywords.is_empty() {
-                // As the engine's prompt text says it; only " or [" has words to translate.
-                let lead = match pr.keyword_lead() {
-                    " or [" => crate::tl!(" or ["),
-                    lead => lead,
-                };
-                segs.push((p.layout_no_wrap(lead.into(), font.clone(), t.text), t.text, None));
-                for (i, k) in pr.keywords.iter().enumerate() {
-                    segs.push((p.layout_no_wrap(k.clone(), font.clone(), t.cmd_keyword), t.cmd_keyword, Some(k.clone())));
-                    if i + 1 < pr.keywords.len() {
-                        segs.push((p.layout_no_wrap("/".into(), font.clone(), t.text), t.text, None));
-                    }
-                }
-                segs.push((p.layout_no_wrap("]".into(), font.clone(), t.text), t.text, None));
-            }
-            if let Some(d) = pr.default.as_ref().filter(|_| !pr.raw) {
-                segs.push((p.layout_no_wrap(format!(" <{d}>"), font.clone(), t.text), t.text, None));
-            }
-            if !pr.raw {
-                segs.push((p.layout_no_wrap(": ".into(), font.clone(), t.text), t.text, None));
-            } else if !pr.message.ends_with(' ') {
-                pad = 4.0;
-            }
+    p.text(pos2(bar.left() + 8.0, bar.top() + h / 2.0), egui::Align2::LEFT_CENTER, ">_", crate::theme::mono(), t.text_dim);
+    let origin = pos2(left, bar.top() + (h - LINE_H) / 2.0);
+    if scrolling {
+        // On a very short canvas, keep the input on screen and scroll the prompt above it.
+        let viewport = Rect::from_min_max(origin, pos2(bar.right() - 26.0, entry.top()));
+        if viewport.is_positive() {
+            let prompt = PromptLayout::new(app, &p, (width - 18.0).max(1.0), 0.0);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(viewport).layout(egui::Layout::top_down(egui::Align::Min)));
+            egui::ScrollArea::vertical().id_salt("cmd_options").auto_shrink([false, false]).show(&mut child, |ui| {
+                ui.set_min_height(prompt.cursor.y + LINE_H);
+                prompt.paint(ui, ui.min_rect().min, app);
+            });
         }
-        None => placeholder = app.cmd.buffer.is_empty(),
+    } else {
+        prompt.paint(ui, origin, app);
     }
-    let buffer = p.layout_no_wrap(app.cmd.buffer.clone(), font.clone(), t.text);
-    let preedit = (!app.cmd.preedit.is_empty()).then(|| p.layout_no_wrap(app.cmd.preedit.clone(), font, t.text));
-    let row_w = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad + buffer.size().x + preedit.as_ref().map_or(0.0, |g| g.size().x) + 2.0;
-    let before = segs.iter().map(|s| s.0.size().x).sum::<f32>() + pad;
-    let (caret_in, shift) = caret_and_shift(app, &buffer, before, (row_w - (right - left)).max(0.0));
-    let row_clip = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
-    let rp = p.with_clip_rect(p.clip_rect().intersect(row_clip));
-    let mut x = left - shift;
-    if placeholder {
-        rp.text(pos2(x, bar.center().y), egui::Align2::LEFT_CENTER, crate::tl!("Type a command"), egui::FontId::proportional(12.5), t.text_faint);
+    let x = left + if scrolling { 0.0 } else { prompt.cursor.x };
+    if !app.session.prompting() && app.cmd.buffer.is_empty() {
+        p.text(pos2(x, entry.center().y), egui::Align2::LEFT_CENTER, crate::tl!("Type a command"), egui::FontId::proportional(12.5), t.text_faint);
     }
-    for (i, (g, color, keyword)) in segs.into_iter().enumerate() {
-        let gw = g.size().x;
-        if let Some(k) = keyword {
-            let r = Rect::from_min_size(pos2(x, bar.top() + 3.0), vec2(gw, h - 6.0));
-            // A keyword scrolled wholly out of the row can't be clicked.
-            let visible = r.intersect(row_clip);
-            if visible.is_positive() {
-                let resp = ui.interact(visible, ui.scope_id().with(("kw", i)), Sense::click());
-                if resp.hovered() {
-                    rp.rect_filled(r, 2.0, t.cmd_keyword_hover);
-                }
-                if resp.clicked() {
-                    let _ = app.session.input(Input::Keyword(k));
-                }
-            }
-        }
-        rp.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, color);
-        x += gw;
-    }
-    x += pad;
-    rp.galley(pos2(x, bar.center().y - buffer.size().y / 2.0), buffer, t.text);
+    let input_painter = p.with_clip_rect(Rect::from_min_max(pos2(left, entry.top()), pos2(left + width + 2.0, entry.bottom())));
+    let (caret_in, shift) = caret_and_shift(app, &input, (input_width - width).max(0.0));
+    let x = x - shift;
     let mut caret_x = x + caret_in;
+    input_painter.galley(pos2(x, entry.center().y - input.size().y / 2.0), input, t.text);
     // The IME's composition text sits after the buffer (underlined) until it is committed.
     if let Some(pg) = preedit {
         let pw = pg.size().x;
-        rp.galley(pos2(caret_x, bar.center().y - pg.size().y / 2.0), pg, t.text);
-        rp.line_segment([pos2(caret_x, bar.bottom() - 7.0), pos2(caret_x + pw, bar.bottom() - 7.0)], Stroke::new(1.0, t.accent));
+        input_painter.galley(pos2(caret_x, entry.center().y - pg.size().y / 2.0), pg, t.text);
+        input_painter.line_segment([pos2(caret_x, bar.bottom() - 7.0), pos2(caret_x + pw, bar.bottom() - 7.0)], Stroke::new(1.0, t.accent));
         caret_x += pw;
     }
     // Caret.
     let blink = (ui.input(|i| i.time) * 2.0).floor() as i64 % 2 == 0;
     if blink {
-        rp.line_segment([pos2(caret_x + 1.0, bar.top() + 5.0), pos2(caret_x + 1.0, bar.bottom() - 5.0)], Stroke::new(1.0, t.text));
+        p.line_segment([pos2(caret_x + 1.0, entry.top() + 5.0), pos2(caret_x + 1.0, bar.bottom() - 5.0)], Stroke::new(1.0, t.text));
     }
     // Where the IME's composition window follows: the whole command line and the caret in it.
-    let caret = Rect::from_min_size(pos2(caret_x + 1.0, bar.top() + 5.0), vec2(1.0, h - 10.0));
+    let caret = Rect::from_min_size(pos2(caret_x + 1.0, entry.top() + 5.0), vec2(1.0, h - 10.0));
     app.cmd.ime_rect = Some((bar, caret));
     // History chevron.
     crate::icons::paint(
@@ -1005,6 +1151,42 @@ mod tests {
     use egui::{Event, PointerButton};
 
     #[test]
+    fn purge_options_wrap_inside_the_bar_and_click_like_typed_keywords() {
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.session.cmdline("-PURGE").unwrap();
+        let options = app.session.current_prompt().unwrap().keywords;
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(700.0, 480.0))
+            .build_ui_state(|ui, app: &mut CadApp| show(app, ui, ui.max_rect()), app);
+        h.run_steps(3);
+        let (bar, caret) = h.state().cmd.ime_rect.unwrap();
+        assert!(bar.contains_rect(caret));
+        for keyword in &options {
+            let option = h.get_by_role_and_label(Role::Button, keyword).rect();
+            assert!(bar.contains_rect(option), "{keyword} outside the command bar");
+        }
+        h.set_size(vec2(1600.0, 480.0));
+        h.run_steps(3);
+        assert!(h.state().cmd.ime_rect.unwrap().0.height() < bar.height());
+        h.set_size(vec2(700.0, 480.0));
+        h.run_steps(3);
+        let first = h.get_by_role_and_label(Role::Button, "Blocks").rect();
+        let last = h.get_by_role_and_label(Role::Button, "All");
+        assert!(last.rect().top() > first.bottom());
+        last.click();
+        h.run_steps(3);
+        let mut typed = Session::new();
+        typed.cmdline("-PURGE").unwrap();
+        typed.cmdline("All").unwrap();
+        assert_eq!(h.state().session.prompt_text(), typed.prompt_text());
+        assert!(h.state().cmd.ime_rect.unwrap().0.height() < bar.height());
+    }
+
+    #[test]
     fn compact_canvas_contains_history_controls_without_changing_line_preference() {
         let mut app = CadApp::new(Session::empty(), crate::Services::default());
         app.ui.history_lines = 12;
@@ -1062,6 +1244,47 @@ mod tests {
         let first = suggestions("Ξ", &|_| false).into_iter().next().map(|s| s.id);
         session.execute("aliasedit", &serde_json::json!({ "remove": ["Ξ"] })).unwrap();
         assert_eq!(first.as_deref(), Some("QSAVE"));
+    }
+
+    /// An alias from the user's alias file is offered while its name is typed, as built-in aliases
+    /// are, not only once the whole name is there; a built-in alias the user moved to another
+    /// command is not offered for its old one.
+    #[test]
+    fn autocomplete_offers_user_aliases_by_prefix() {
+        // The alias store is process-wide and the alias dialog's tests clear it.
+        let _alone = crate::aliasdlg::lock_alias_store();
+        let mut session = Session::empty();
+        // X is EXPLODE's built-in alias; here the user made it XLINE's.
+        session.execute("aliasedit", &serde_json::json!({ "set": { "zzkreis": "circle", "zzlänge": "lengthen", "x": "xline" } })).unwrap();
+        let partial = suggestions("zzkr", &|_| false);
+        let umlaut = suggestions("zzlä", &|_| false);
+        let moved = suggestions("x", &|_| false);
+        session.execute("aliasedit", &serde_json::json!({ "remove": ["zzkreis", "zzlänge", "x"] })).unwrap();
+        assert_eq!(partial.first().map(|s| (s.id.as_str(), s.display.as_str())), Some(("CIRCLE", "ZZKREIS (CIRCLE)")), "{partial:?}");
+        assert_eq!(umlaut.first().map(|s| (s.id.as_str(), s.display.as_str())), Some(("LENGTHEN", "ZZLÄNGE (LENGTHEN)")), "{umlaut:?}");
+        assert_eq!(moved.first().map(|s| s.id.as_str()), Some("XLINE"), "{moved:?}");
+        // EXPLODE's other aliases (XP, XPLODE) still match the prefix; only the moved X is gone.
+        assert!(!moved.iter().any(|s| s.display == "X (EXPLODE)"), "{moved:?}");
+    }
+
+    /// A user alias named in Greek is offered while its beginning is typed, though the
+    /// Greek-layout fallback reads the prefix as Latin keys.
+    #[test]
+    fn autocomplete_offers_a_greek_user_alias_by_prefix() {
+        let _alone = crate::aliasdlg::lock_alias_store();
+        let mut session = Session::empty();
+        session.execute("aliasedit", &serde_json::json!({ "set": { "ΖΖΚΥΚ": "circle" } })).unwrap();
+        let greek = suggestions("ΖΖΚ", &|_| false);
+        // In another case or with an accent, as Enter would still run it.
+        let lower = suggestions("ζζκ", &|_| false);
+        let accented = suggestions("ζζκύ", &|_| false);
+        // A Latin prefix is not read as Greek: zzk does not offer the Greek alias.
+        let latin = suggestions("zzk", &|_| false);
+        session.execute("aliasedit", &serde_json::json!({ "remove": ["ΖΖΚΥΚ"] })).unwrap();
+        for found in [&greek, &lower, &accented] {
+            assert!(found.iter().any(|s| s.id == "CIRCLE" && s.display == "ΖΖΚΥΚ (CIRCLE)"), "{found:?}");
+        }
+        assert!(!latin.iter().any(|s| s.display.starts_with("ΖΖΚΥΚ")), "{latin:?}");
     }
 
     /// A Greek word the drawing's LISP defines as a command is not completed to the Latin name of
@@ -1148,6 +1371,90 @@ mod tests {
     }
 
     #[test]
+    fn the_keypad_comma_is_a_point_at_the_command_line_but_not_in_a_text_prompt() {
+        use cadcraft_engine::geom::Vec2;
+        // The keypad's decimal key under a German layout on the desktop: no physical key, a comma typed.
+        let keypad = || {
+            vec![
+                Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                Event::Text(",".into()),
+            ]
+        };
+        let main_comma = || {
+            vec![
+                Event::Key { key: Key::Comma, physical_key: Some(Key::Comma), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                Event::Text(",".into()),
+            ]
+        };
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let typed = [vec![Event::Text("2".into())], keypad(), vec![Event::Text("5".into())], main_comma(), vec![Event::Text("3".into())]];
+        frame(&mut app, &ctx, typed.concat());
+        assert_eq!(app.cmd.buffer, "2.5,3");
+
+        // A prompt collecting text keeps the comma the layout types. TEXT's "Enter text" asks at
+        // the command line (TEXTEDIT on a TEXT opens the in-place editor instead, #842).
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.start("text");
+        app.session.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+        app.session.input(Input::Enter).unwrap();
+        app.session.input(Input::Enter).unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter text"));
+        assert!(app.session.text_editor().is_none(), "no in-place editor at this prompt");
+        frame(&mut app, &ctx, [vec![Event::Text("2".into())], keypad(), vec![Event::Text("5".into())]].concat());
+        assert_eq!(app.cmd.buffer, "2,5");
+    }
+
+    #[test]
+    fn the_keypad_comma_follows_the_prompt_in_force_when_it_is_typed() {
+        use cadcraft_engine::geom::Vec2;
+        let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let keypad = Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.start("text");
+        app.session.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Specify height"));
+        // One batch: Enter takes the default height, Enter the default rotation, then the keypad's
+        // comma arrives at "Enter text" and stays a comma.
+        frame(&mut app, &ctx, vec![enter(true), enter(false), enter(true), enter(false), keypad, Event::Text(",".into())]);
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter text"));
+        assert_eq!(app.cmd.buffer, ",");
+    }
+
+    #[test]
+    fn the_keypad_comma_is_a_point_at_a_prompt_that_takes_no_text() {
+        use cadcraft_engine::geom::Vec2;
+        let keypad = Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.start("text");
+        app.session.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Specify height"));
+        assert!(app.session.current_prompt().is_some_and(|p| !p.accept.text), "this prompt takes no text");
+        frame(&mut app, &ctx, vec![Event::Text("2".into()), keypad, Event::Text(",".into()), Event::Text("5".into())]);
+        assert_eq!(app.cmd.buffer, "2.5");
+    }
+
+    #[test]
+    fn a_prompt_that_takes_names_keeps_the_keypad_comma() {
+        let keypad = Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.start("-layer");
+        app.session.input(Input::Keyword("New".into())).unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter name list for new layer(s)"));
+        frame(&mut app, &ctx, vec![Event::Text("A".into()), keypad, Event::Text(",".into()), Event::Text("B".into())]);
+        assert_eq!(app.cmd.buffer, "A,B");
+    }
+
+    #[test]
     fn history_expands_by_click_chevron_f2_and_resizes_by_drag_without_touching_the_drawing() {
         let mut app = CadApp::new(Session::empty(), crate::Services::default());
         app.start("ui.sample");
@@ -1198,6 +1505,22 @@ mod tests {
         assert!(!app.cmd.expanded, "a drag isn't a click");
         assert!(app.session.pending_window.is_none());
         assert_eq!(app.run("ui.cmdline.lines", serde_json::json!({"lines": 99})), Ok(serde_json::json!({"lines": MAX_LINES})));
+    }
+    #[test]
+    fn multiline_raw_prompt_keeps_the_input_after_the_text() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.session.cmdline(r#"(progn (command "LINE") (getstring "AA\nBB: "))"#).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = PromptLayout::new(&app, ui.painter(), 1000.0, 80.0);
+            let (at, g, _) = layout.parts.last().unwrap();
+
+            assert!(at.x > 4.0);
+            assert!(g.rows.len() > 1);
+            assert!(layout.cursor.x >= at.x + g.rows.last().unwrap().rect().right());
+        });
+        out.textures_delta.clear();
     }
 }
 

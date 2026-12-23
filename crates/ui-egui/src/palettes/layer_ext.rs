@@ -87,6 +87,12 @@ fn set_on_by(name: &str, on: bool, two_state: bool) -> Value {
     if on && two_state { json!({ "name": name, "on": true, "frozen": false }) } else { json!({ "name": name, "on": on }) }
 }
 
+/// What an On/Off click does: [`set_on`], or with Shift the same to every other layer
+/// ([`crate::layers::state_action`]).
+pub fn on_action(shift: bool, name: &str, on: bool) -> (&'static str, Value) {
+    if shift { crate::layers::state_action(true, name, "on", on) } else { ("layer.set", set_on(name, on)) }
+}
+
 /// What a layer's On/Off button adds to its hover text: under the two-state rule, which has no
 /// Plot column, that the layer does not plot.
 pub fn on_note(l: &Layer) -> Option<&'static str> {

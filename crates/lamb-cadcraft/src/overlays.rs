@@ -199,6 +199,8 @@ fn same_options(a: &Options, b: &Options) -> bool {
         fill,
         lineweights,
         view_height,
+        view_twist,
+        view_center,
         plot_style_table,
         view,
         skip_viewport,
@@ -209,6 +211,7 @@ fn same_options(a: &Options, b: &Options) -> bool {
     let plain = plot_style_table.is_none() && b.plot_style_table.is_none() && cancel.is_none() && b.cancel.is_none();
     plain
         && (*tolerance, *min_dash, *view_height) == (b.tolerance, b.min_dash, b.view_height)
+        && (*view_twist, *view_center) == (b.view_twist, b.view_center)
         && (*text, *linetypes, *fill, *lineweights) == (b.text, b.linetypes, b.fill, b.lineweights)
         && (*transparency, *on_screen) == (b.transparency, b.on_screen)
         && *view == b.view

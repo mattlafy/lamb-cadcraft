@@ -234,6 +234,8 @@ pub(super) fn prepare(app: &mut CadApp, tiles: &[(Rect, ModelTile)], rots: &[f64
             fill: true,
             lineweights: lwdisplay,
             view_height: tile.view.height,
+            view_twist: 0.0,
+            view_center: Vec2::ZERO,
             plot_style_table: None,
             view: build_window(&[(bounds, px)]),
             transparency,

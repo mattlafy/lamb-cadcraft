@@ -140,9 +140,11 @@ impl Documents {
         let dir_text = dir.to_string_lossy().into_owned();
         let message = match pick {
             Pick::Open => ToKotlin::PickOpen { id, kind: "drawing".into(), dir: dir_text },
+            Pick::Pdf => ToKotlin::PickOpen { id, kind: "pdf".into(), dir: dir_text },
+            Pick::PlotStyleOpen => ToKotlin::PickOpen { id, kind: "plotstyle".into(), dir: dir_text },
             Pick::Lisp(_) => ToKotlin::PickOpen { id, kind: "lisp".into(), dir: dir_text },
             Pick::Pgp(_) => ToKotlin::PickOpen { id, kind: "pgp".into(), dir: dir_text },
-            Pick::Save(name) => ToKotlin::PickSave { id, name: safe_name(name), dir: dir_text },
+            Pick::Save(name) | Pick::PlotStyleSave(name) => ToKotlin::PickSave { id, name: safe_name(name), dir: dir_text },
         };
         self.requests.insert(id, Request { dir, done });
         message

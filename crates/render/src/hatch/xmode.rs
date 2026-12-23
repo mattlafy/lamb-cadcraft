@@ -15,6 +15,16 @@ use cadcraft_geom::{Bounds2, Vec2, point_in_polygon};
 /// against every other); past it every loop is treated as a region of its own.
 const MAX_NEST_WORK: usize = 20_000_000;
 
+/// A point of a loop to test its nesting with: the middle of its first non-degenerate edge
+/// (vertices may touch an enclosing loop; edge midpoints rarely do).
+fn probe(l: &[Vec2]) -> Option<Vec2> {
+    let n = l.len();
+    (0..n).find_map(|i| {
+        let (a, b) = (*l.get(i)?, *l.get((i + 1) % n)?);
+        (a.dist(b) > 1e-12).then(|| (a + b) * 0.5).filter(|m| m.is_finite())
+    })
+}
+
 /// The X runs (two-point runs, world coordinates) for the fill loops `loops`, at most `max_runs`.
 pub(super) fn x_lines(loops: &[Vec<Vec2>], mode: XMode, max_runs: usize) -> Vec<Vec<Vec2>> {
     let bb = Bounds2::from_points(loops.iter().flatten().copied().filter(|p| p.is_finite()));
@@ -27,9 +37,9 @@ pub(super) fn x_lines(loops: &[Vec<Vec2>], mode: XMode, max_runs: usize) -> Vec<
         loops.iter().flat_map(|l| simple_loops(&open(l, tol), tol)).map(|l| open(&l, tol)).filter(|l| l.len() >= 3).collect();
     let verts: usize = simple.iter().map(Vec::len).sum();
     let nest = simple.len().saturating_mul(verts) <= MAX_NEST_WORK;
-    // Nesting is tested with a point on each loop (an edge's middle, as `fill_loops` does): a
+    // Nesting is tested with a point on each loop (an edge's middle): a
     // point inside a loop could lie inside its own island.
-    let probes: Vec<Option<Vec2>> = simple.iter().map(|l| super::probe(l)).collect();
+    let probes: Vec<Option<Vec2>> = simple.iter().map(|l| probe(l)).collect();
     let inside = |j: usize, i: usize| -> bool {
         match (simple.get(j), probes.get(i).copied().flatten()) {
             (Some(o), Some(p)) => point_in_polygon(o, p),

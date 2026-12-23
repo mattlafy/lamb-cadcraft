@@ -34,7 +34,10 @@ use crate::Session;
 /// A selection box that closed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelBox {
+    /// The box between its two picked corners.
     pub bounds: Bounds2,
+    /// Its corners in order, when it is turned in the drawing (dragged in a twisted view).
+    pub corners: Option<[Vec2; 4]>,
     /// It takes what it touches, not only what it encloses.
     pub crossing: bool,
     /// It takes objects out of the selection.
@@ -69,7 +72,7 @@ impl Session {
     pub(crate) fn settle_travel(&mut self) {
         self.drop_travel_if_unselected();
         if self.state().is_ok_and(|st| !st.travel.is_empty()) {
-            self.tell_box(&[], SelBox { bounds: Bounds2::EMPTY, crossing: false, removing: true });
+            self.tell_box(&[], SelBox { bounds: Bounds2::EMPTY, corners: None, crossing: false, removing: true });
         }
     }
 }
@@ -230,7 +233,7 @@ mod tests {
         BOXES.with(|b| std::mem::take(&mut *b.borrow_mut()))
     }
     fn sel_box(a: (f64, f64), b: (f64, f64), crossing: bool, removing: bool) -> Option<SelBox> {
-        Some(SelBox { bounds: Bounds2::new(Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)), crossing, removing })
+        Some(SelBox { bounds: Bounds2::new(Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)), corners: None, crossing, removing })
     }
 
     /// A session editing block `TRAVELTEST` (a line from 0,0 to 10,0), with the test observer.
@@ -312,7 +315,7 @@ mod tests {
         assert_eq!(boxes(), vec![], "no set, no call");
         s.set_travel(vec![h.0]);
         s.idle_click(Vec2::new(5.0, 0.0), false).unwrap();
-        let prune = Some(SelBox { bounds: Bounds2::EMPTY, crossing: false, removing: true });
+        let prune = Some(SelBox { bounds: Bounds2::EMPTY, corners: None, crossing: false, removing: true });
         assert_eq!(boxes(), vec![(vec![], prune)]);
         assert_eq!(s.travel(), vec![h.0]);
         // PICKADD off: the click replaces the selection, and the set with it.

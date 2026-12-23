@@ -32,7 +32,8 @@ pub struct Options {
     /// The area being looked at (world units of the space being built): hatch patterns are only
     /// generated inside it. A model-space [`build_plot`] also leaves out the top-level objects
     /// and block contents whose bounds are wholly outside it (with a small margin for
-    /// lineweights); objects without measurable bounds are always built. `None` = everywhere.
+    /// lineweights); objects without measurable bounds are always built. `None` = everywhere (most
+    /// picks; a pick near a point of a huge block reference sets it, [`build_entities_near`]).
     pub view: Option<Bounds2>,
     /// Draw objects with their transparency ([`DPrim::transparency`]). Off by default: the screen
     /// follows TRANSPARENCYDISPLAY, plots the page setup's "Plot transparency".
@@ -47,6 +48,12 @@ pub struct Options {
     /// rebuild the view no longer needs). A cancelled build returns a partial list, which the
     /// caller must discard; see [`Options::cancelled`].
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Model-space plot only: rotate the built points by this view twist (radians,
+    /// counterclockwise) about `view_center`, as a model plot shows the saved view
+    /// (DXF VPORT group 51). Zero (every other build) leaves the list in plan.
+    pub view_twist: f64,
+    /// Centre of the view-twist rotation, in the space being built.
+    pub view_center: Vec2,
 }
 
 impl Options {
@@ -72,6 +79,8 @@ impl Default for Options {
             transparency: false,
             on_screen: false,
             cancel: None,
+            view_twist: 0.0,
+            view_center: Vec2::ZERO,
         }
     }
 }
@@ -210,6 +219,7 @@ pub(crate) fn build_space_within(
         max_dashes,
         loops: &loops,
         fade: fade.as_ref(),
+        ole_keys: Default::default(),
     };
     if let Space::Paper(name) = space {
         b.list.sheet = paper::sheet(d, name);
@@ -252,7 +262,70 @@ pub(crate) fn build_space_within(
     if let Some(sheet) = b.list.sheet {
         pen::apply_within(&mut b.list, sheet.unit_mm, b.max_points);
     }
+    twist_view(&mut b.list, opts);
     b.list
+}
+
+/// Rotate a model-space plot by the saved view twist, as AutoCAD plots the model
+/// tab in its current view: display point = centre + R(twist)(point - centre)
+/// (the DXF display-coordinate convention, `dcs_center_to_model`'s inverse).
+fn twist_view(list: &mut DisplayList, opts: &Options) {
+    let t = opts.view_twist;
+    if t == 0.0 || !t.is_finite() || !opts.view_center.is_finite() {
+        return;
+    }
+    let c = opts.view_center;
+    // An infinite line keeps two entries: its base point and its unit direction. The direction
+    // turns as a vector, and neither entry is in the bounds (the builder never adds them).
+    let mut role = vec![VertRole::Point; list.verts.len()];
+    for prim in &list.prims {
+        if matches!(prim.kind, Kind::Infinite { .. }) {
+            let start = prim.start as usize;
+            if let Some(r) = role.get_mut(start) {
+                *r = VertRole::InfiniteBase;
+            }
+            if let Some(r) = role.get_mut(start + 1) {
+                *r = VertRole::InfiniteDir;
+            }
+        }
+    }
+    for (p, role) in list.verts.iter_mut().zip(&role) {
+        *p = match role {
+            VertRole::InfiniteDir => p.rotate(t),
+            _ => c + (*p - c).rotate(t),
+        };
+    }
+    for p in list.tris.iter_mut() {
+        *p = c + (*p - c).rotate(t);
+    }
+    for img in &mut list.images {
+        img.origin = c + (img.origin - c).rotate(t);
+        img.right = img.right.rotate(t);
+        img.down = img.down.rotate(t);
+        for clip in &mut img.clips {
+            for p in clip.iter_mut() {
+                *p = c + (*p - c).rotate(t);
+            }
+        }
+    }
+    for text in &mut list.texts {
+        text.glyph.origin = c + (text.glyph.origin - c).rotate(t);
+        text.glyph.x = text.glyph.x.rotate(t);
+        text.glyph.y = text.glyph.y.rotate(t);
+        text.bounds = Bounds2::from_points(text.bounds.corners().map(|p| c + (p - c).rotate(t)));
+    }
+    let counted = list.verts.iter().zip(&role).filter(|(_, r)| matches!(r, VertRole::Point)).map(|(p, _)| *p);
+    list.bounds = Bounds2::from_points(counted.chain(list.tris.iter().copied()));
+}
+
+/// What a display-list vertex is, for turning a plot.
+#[derive(Clone, Copy)]
+enum VertRole {
+    Point,
+    /// The base point of an infinite line (not part of the bounds).
+    InfiniteBase,
+    /// The unit direction of an infinite line (a vector, not part of the bounds).
+    InfiniteDir,
 }
 
 /// Top-level entities per task when a display list is built on all cores.
@@ -293,6 +366,7 @@ fn build_parallel(b: &mut Builder, d: &Drawing, store: &cadcraft_doc::EntityStor
                 max_dashes,
                 loops,
                 fade,
+                ole_keys: Default::default(),
             };
             for e in chunk {
                 if d.is_model_hidden(e) {
@@ -353,7 +427,25 @@ pub fn build_entities<'a, I: IntoIterator<Item = &'a Entity>>(d: &Drawing, ents:
 /// viewport tests objects against this, so a part the viewport does not draw is not hit, and the
 /// highlight of an object seen through the viewport is built from it.
 pub fn build_entities_in_viewport<'a, I: IntoIterator<Item = &'a Entity>>(d: &Drawing, ents: I, opts: &Options, frozen: &[String]) -> DisplayList {
-    build_entities_with(d, ents, opts, frozen, false)
+    build_entities_with(d, ents, opts, frozen, false, None)
+}
+
+/// [`build_entities_in_viewport`] of what can come inside `win` (drawing coordinates): the
+/// objects in a block whose box can't reach `win` are left out, as for model space seen through
+/// a layout viewport (#1719), while each object that is drawn is drawn whole. Inside `win` it is
+/// the whole build: a test of what lies there (a pick near a point) reads only the part of a
+/// huge block around it. The objects passed in are drawn whatever their box. `kept` holds the
+/// boxes measured of block objects for the next call ([`crate::BlockBoxes`], which says how
+/// long it may be kept).
+pub fn build_entities_near<'a, I: IntoIterator<Item = &'a Entity>>(
+    d: &Drawing,
+    ents: I,
+    opts: &Options,
+    frozen: &[String],
+    win: Bounds2,
+    kept: &mut crate::BlockBoxes,
+) -> DisplayList {
+    build_entities_with(d, ents, opts, frozen, false, Some((win, kept)))
 }
 
 /// [`build_entities_in_viewport`] for a selection that asks which objects draw straight pieces
@@ -369,7 +461,7 @@ pub fn build_straight_entities_in_viewport<'a, I: IntoIterator<Item = &'a Entity
     frozen: &[String],
 ) -> DisplayList {
     let opts = Options { text: false, linetypes: false, ..opts.clone() };
-    build_entities_with(d, ents, &opts, frozen, true)
+    build_entities_with(d, ents, &opts, frozen, true, None)
 }
 
 fn build_entities_with<'a, I: IntoIterator<Item = &'a Entity>>(
@@ -378,6 +470,7 @@ fn build_entities_with<'a, I: IntoIterator<Item = &'a Entity>>(
     opts: &Options,
     frozen: &[String],
     straight: bool,
+    near: Option<(Bounds2, &mut crate::BlockBoxes)>,
 ) -> DisplayList {
     let ents: Vec<&Entity> = ents.into_iter().collect();
     // Only previews holding points need the model extents for relative point sizes.
@@ -411,9 +504,14 @@ fn build_entities_with<'a, I: IntoIterator<Item = &'a Entity>>(
         max_dashes: MAX_DASH_ELEMENTS,
         loops: &loops,
         fade: fade.as_ref(),
+        ole_keys: Default::default(),
     };
+    let cull = near.map(|(win, kept)| crate::Cull {
+        kept: Some(std::cell::RefCell::new(kept)),
+        ..crate::Cull::with(d, win, &Mat3::IDENTITY, d.linetypes.iter().any(crate::decorated))
+    });
     for e in ents {
-        entity(&mut b, &Ctx { selecting: true, ..top_ctx(d, Mat3::IDENTITY, e.handle, frozen, &[]) }, e);
+        entity(&mut b, &Ctx { selecting: true, cull: cull.as_ref(), ..top_ctx(d, Mat3::IDENTITY, e.handle, frozen, &[]) }, e);
     }
     b.list
 }

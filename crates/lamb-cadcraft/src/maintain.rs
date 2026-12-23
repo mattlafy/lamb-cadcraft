@@ -1130,6 +1130,9 @@ pub fn travel_box_observer(s: &mut Session, handles: &[Handle], bx: Option<SelBo
 /// its fill), a window box that encloses it.
 fn box_takes(bx: &SelBox, m: &Marker, r: f64) -> bool {
     let (a, b) = semi_axes(m.shape, r);
+    if let Some(corners) = &bx.corners {
+        return turned_box_takes(corners, bx.crossing, m, (a, b));
+    }
     let (lo, hi) = (bx.bounds.min, bx.bounds.max);
     let c = m.position;
     if !bx.crossing {
@@ -1138,6 +1141,39 @@ fn box_takes(bx: &SelBox, m: &Marker, r: f64) -> bool {
     // The box's point nearest the centre; the axes scale apart, so it is nearest in the ellipse's
     // (or the diamond's) own measure too.
     marker_measure(m, r, Vec2::new(c.x.max(lo.x).min(hi.x), c.y.max(lo.y).min(hi.y))) <= 1.0
+}
+
+/// [`box_takes`] for a box dragged in a turned view, `corners` going round it; `(a, b)` the marker's
+/// half axes, which stay along the drawing's.
+fn turned_box_takes(corners: &[Vec2; 4], crossing: bool, m: &Marker, (a, b): (f64, f64)) -> bool {
+    let diamond = matches!(m.shape, MarkerShape::Diamond);
+    // In the marker's own measure: its centre the origin, its outline at 1.
+    let own = corners.map(|p| Vec2::new((p.x - m.position.x) / a, (p.y - m.position.y) / b));
+    let sides = [(own[0], own[1]), (own[1], own[2]), (own[2], own[3]), (own[3], own[0])];
+    let area: f64 = sides.iter().map(|(p, q)| p.x * q.y - q.x * p.y).sum();
+    // How far inside the side the centre is, and the marker's own reach towards it.
+    let depth = |(p, q): &(Vec2, Vec2)| {
+        let n = Vec2::new(p.y - q.y, q.x - p.x) * area.signum();
+        let reach = if diamond { n.x.abs().max(n.y.abs()) } else { n.x.hypot(n.y) };
+        (-(p.x * n.x + p.y * n.y), reach)
+    };
+    if !crossing {
+        return sides.iter().map(depth).all(|(d, reach)| d >= reach);
+    }
+    if sides.iter().map(depth).all(|(d, _)| d >= 0.0) {
+        return true;
+    }
+    sides.iter().any(|(p, q)| {
+        let e = *q - *p;
+        let at = |t: f64| *p + e * if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        if diamond {
+            // |x| + |y| along a side is least at an end or where the side crosses an axis.
+            [0.0, 1.0, -p.x / e.x, -p.y / e.y].into_iter().map(at).any(|v| v.x.abs() + v.y.abs() <= 1.0)
+        } else {
+            let v = at(-(p.x * e.x + p.y * e.y) / (e.x * e.x + e.y * e.y));
+            v.x.hypot(v.y) <= 1.0
+        }
+    })
 }
 
 /// How far out `p` is from the centre of marker `m` drawn at radius `r`: 0 there, 1 on its outline.
@@ -1336,8 +1372,22 @@ mod tests {
                 for (x, y) in [lo, hi] {
                     bounds.add(cadcraft_geom::Vec2::new(m.position.x + 100.0 * x, m.position.y + 100.0 * y));
                 }
-                box_takes(&SelBox { bounds, crossing, removing: false }, &m, 100.0)
+                box_takes(&SelBox { bounds, corners: None, crossing, removing: false }, &m, 100.0)
             };
+            // The same, a box turned a quarter of a right angle and more in the drawing.
+            let turned = |crossing: bool, (x, y): (f64, f64), half: (f64, f64), deg: f64| {
+                let c = cadcraft_geom::Vec2::new(m.position.x + 100.0 * x, m.position.y + 100.0 * y);
+                let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .map(|(i, j)| c + cadcraft_geom::Vec2::new(i * half.0, j * half.1).rotate(f64::to_radians(deg)) * 100.0);
+                let bounds = cadcraft_geom::Bounds2::from_points(corners);
+                box_takes(&SelBox { bounds, corners: Some(corners), crossing, removing: false }, &m, 100.0)
+            };
+            assert!(turned(false, (0.0, 0.0), (0.75, 0.75), 45.0), "a box along the diamond's sides encloses it");
+            assert!(!turned(false, (0.0, 0.0), (0.75, 0.75), 30.0), "its tips outside");
+            assert!(turned(true, (0.0, 0.0), (0.1, 0.1), 30.0), "a small box inside it");
+            assert!(turned(true, (1.0, 1.0), (0.8, 0.1), 45.0), "its end over a side");
+            assert!(!turned(true, (1.0, 1.0), (0.5, 0.1), 45.0), "short of the side, though its bounds reach the diamond's");
+            assert!(!turned(true, (1.0, 1.0), (0.1, 0.8), 45.0), "beside it");
             assert!(takes(true, (0.9, -0.05), (2.0, 0.05)), "over a tip");
             assert!(takes(true, (0.45, 0.45), (2.0, 2.0)), "over a side");
             assert!(!takes(true, (0.6, 0.6), (2.0, 2.0)), "inside a circle's outline, clear of the diamond's side");
