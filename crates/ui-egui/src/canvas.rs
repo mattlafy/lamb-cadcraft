@@ -441,11 +441,13 @@ pub(crate) fn enter_hovered_tile(app: &mut CadApp) {
         return;
     }
     take_tile(app, xf);
-    let at = xf.to_world(at);
+    // Where the cursor was tracking there (T766): a typed distance follows the path it is on.
+    let tracked = app.canvas.panes.take_track(i);
+    let at = tracked.as_ref().map_or(xf.to_world(at), |t| t.point);
     app.canvas.cursor = Some(at);
     app.session.cursor = at;
     app.canvas.snap = None;
-    app.canvas.track = None;
+    app.canvas.track = tracked;
     app.session.cursor_deferred = None;
 }
 
@@ -834,8 +836,11 @@ fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, 
     let hover_pos = frame.hover_pos;
     let view = frame.view;
     // Acquired tracking points and the polar / tracking paths under the cursor.
-    if app.canvas.cursor.is_some() {
-        draw_tracking(painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0, app.session.input_ucs().rotation());
+    // LAMB (fork, T766): the points stay marked while the pointer is over another tile.
+    if app.canvas.cursor.is_some() || app.canvas.panes.tracks_elsewhere() {
+        let track = app.canvas.track.as_ref().filter(|_| app.canvas.cursor.is_some());
+        let views = panes::view_names(app, track);
+        draw_tracking(painter, &xf, &app.session.tracking.acquired, track, view.height * 4.0, app.session.input_ucs().rotation(), &views);
     }
     if let (Some(hit), Some(_)) = (app.canvas.snap, app.canvas.cursor) {
         draw_snap_marker(painter, xf.to_screen(hit.point), &hit);
@@ -1461,6 +1466,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     };
 
     let (raw_world, dyn_frame) = update_canvas_cursor(app, ui, &xf, inside, hover_pos);
+    panes::track(app, &tiles, &rots, hover_pos.filter(|_| hovered), ui.ctx()); // LAMB (fork): T766
 
     // A click on the Dynamic Input options menu picks the keyword; elsewhere it closes the menu.
     let mut picked = false;

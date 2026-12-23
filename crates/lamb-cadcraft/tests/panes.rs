@@ -488,3 +488,110 @@ fn direct_distance_runs_along_the_rotated_cut() -> R {
     assert!(g.iter().any(|p| (*p - end).len() < 1e-6), "{g:?} vs {end:?}");
     Ok(())
 }
+
+/// A cursor query for tracking (T766): a 1 mm aperture, `now` seconds.
+fn cursor(now: f64) -> cadcraft_engine::snap::tracking::CursorQuery {
+    cadcraft_engine::snap::tracking::CursorQuery { base: None, deferred: false, corner: false, aperture: 1.0, tol: 0.5, now, shift: false }
+}
+
+fn tracking_only(s: &mut Session) {
+    use cadcraft_engine::snap::mode;
+    s.settings.osmode = mode::END | mode::INT | mode::EXT;
+    (s.settings.otrack, s.settings.orthomode, s.settings.polarmode, s.settings.snapmode) = (true, false, false, false);
+}
+
+/// The lines points of other views send into the view the cursor was last in.
+fn crossing_count(s: &Session) -> usize {
+    let cfg = cadcraft_engine::snap::tracking::TrackConfig::new(&s.settings, 0.0);
+    s.tracking.paths(&cfg, None).iter().filter(|p| p.cross.is_some()).count()
+}
+
+#[test]
+fn a_plan_corner_lines_up_a_point_in_the_section() -> R {
+    let mut f = open("u-wall-two-sections", 3)?;
+    let (plan, sec) = (f.plan, f.secs[0].0);
+    // Well clear of the building: a line in the plan, and a level line in the section over its end.
+    show(&mut f.s, 1, plan)?;
+    let corner = Vec2::new(5300.0, -30000.0);
+    f.s.execute("line", &json!({ "points": [[corner.x, corner.y], [corner.x + 700.0, corner.y - 300.0]] }))?;
+    let Some(PaneMap::Line { through, .. }) = panes::map(f.s.doc()?, &f.s.space(), &Space::Block(view_block_name(sec)), corner) else {
+        return Err("a plan point is a line in the section".into());
+    };
+    let u = uz_of(&f.s, sec, through)?.u;
+    show(&mut f.s, 0, sec)?;
+    let (l, r) = (uz_local(&f.s, sec, u - 400.0, 17000.0)?, uz_local(&f.s, sec, u + 600.0, 17000.0)?);
+    f.s.execute("line", &json!({ "points": [[l.x, l.y], [r.x, r.y]] }))?;
+    tracking_only(&mut f.s);
+
+    // LINE has no point yet: rest on the plan's corner with the section current.
+    f.s.start("line")?;
+    for now in [0.0, 1.0] {
+        let c = f.s.snap_cursor_in_tile(1, corner + Vec2::new(0.2, 0.2), &cursor(now));
+        assert!(c.snap.is_some() && close(c.point, corner));
+    }
+    assert_eq!((f.s.tracking.acquired.len(), f.s.tracking.other.len()), (0, 1));
+
+    let c = f.s.snap_cursor(uz_local(&f.s, sec, u + 0.3, 15000.0)?, &cursor(2.0));
+    let got = uz_of(&f.s, sec, c.point)?;
+    assert!((got.u - u).abs() < 1e-6 && (got.z - 15000.0).abs() < 1e-6, "{got:?} for u {u}");
+    assert_eq!(crossing_count(&f.s), 1);
+    let c = f.s.snap_cursor(uz_local(&f.s, sec, u + 0.3, 17000.4)?, &cursor(3.0));
+    let got = uz_of(&f.s, sec, c.point)?;
+    assert!((got.u - u).abs() < 1e-6 && (got.z - 17000.0).abs() < 1e-6, "on both: {got:?}");
+    assert_eq!(c.track.and_then(|t| t.object), Some("Intersection"));
+
+    // Where the line passes z = 0 is no special place on it.
+    let c = f.s.snap_cursor(uz_local(&f.s, sec, u + 0.3, 0.1)?, &cursor(4.0));
+    assert!(c.snap.is_some() || (uz_of(&f.s, sec, c.point)?.u - u).abs() < 1e-6, "{c:?}");
+
+    // OTRACK off: none.
+    f.s.settings.otrack = false;
+    f.s.snap_cursor(uz_local(&f.s, sec, u + 0.3, 15000.0)?, &cursor(5.0));
+    assert_eq!(crossing_count(&f.s), 0);
+    f.s.tracking.clear();
+    assert!(f.s.tracking.acquired.is_empty() && f.s.tracking.other.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_section_corner_lines_up_a_point_in_the_plan() -> R {
+    let mut f = open("t76-rotated-section", 3)?;
+    let (plan, (sec, a, b)) = (f.plan, f.secs[0]);
+    show(&mut f.s, 1, plan)?;
+    show(&mut f.s, 0, sec)?;
+    // A sloped line, so its end has a heading of its own (EXT).
+    let (p, q) = (uz_local(&f.s, sec, 1234.5, 17000.0)?, uz_local(&f.s, sec, 2000.0, 18000.0)?);
+    f.s.execute("line", &json!({ "points": [[p.x, p.y], [q.x, q.y]] }))?;
+    tracking_only(&mut f.s);
+    f.s.start("line")?;
+    for now in [0.0, 1.0] {
+        f.s.snap_cursor(p + Vec2::new(0.2, 0.2), &cursor(now));
+    }
+    assert_eq!(f.s.tracking.acquired.len(), 1);
+
+    let len = (b.x - a.x).hypot(b.y - a.y);
+    let along = Vec2::new((b.x - a.x) / len, (b.y - a.y) / len);
+    let square = Vec2::new(-along.y, along.x);
+    let on_cut = Vec2::new(a.x, a.y) + along * 1234.5;
+    let want = on_cut + square * 40000.0;
+    // Before the click that takes LINE to the plan, and after it.
+    let before = f.s.snap_cursor_in_tile(1, want + along * 0.3, &cursor(2.0));
+    assert!(before.point.dist(want) < 1e-6, "{:?} vs {want:?}", before.point);
+    assert_eq!(f.s.tracking.acquired.len(), 1, "still the section's");
+    f.s.move_to_tile(1)?;
+    assert_eq!((f.s.tracking.acquired.len(), f.s.tracking.other.len()), (0, 1));
+    let after = f.s.snap_cursor(want + along * 0.3, &cursor(3.0));
+    assert_eq!(after.point, before.point);
+    // Along the cut and square to it; the sloped end adds no third line.
+    assert_eq!(crossing_count(&f.s), 2);
+    f.s.input(Input::Point(after.point))?;
+    assert!(f.s.last_point.dist(want) < 1e-6);
+
+    // Model space relates to nothing.
+    f.s.cancel();
+    f.s.start("line")?;
+    f.s.move_to_tile(2)?;
+    f.s.snap_cursor(Vec2::new(10.0, 10.0), &cursor(4.0));
+    assert_eq!((f.s.tracking.other.len(), crossing_count(&f.s)), (1, 0));
+    Ok(())
+}
