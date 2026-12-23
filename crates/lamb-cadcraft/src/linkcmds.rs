@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use crate::commands::{edited_view, other};
 use crate::maintain::{is_proposal, lines_at_marker, unlink_covers_ends};
 use crate::project::DrawingProject;
+use crate::viewlife::needs_view;
 
 /// One end of a link as picked: the entity, its nearest segment and the parameter along it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,11 +65,20 @@ pub(crate) fn pick_line(s: &Session, p: Vec2) -> Option<Picked> {
         .map(|(segment_index, c)| Picked { entity: e.id, segment_index, param: c.t })
 }
 
-const NO_LINE: &str = "No line found near click";
-const NO_MARKER: &str = "No marker near click";
-const STACKED: &str = "Several crossings meet here — fix the drawing first";
-const FILLED: &str = "That marker is already linked";
-const MISSES: &str = "That line does not pass through the marker";
+const LINK_INTRO: &str = "LINK: ties a line here to the line it meets in another view, so they describe one surface.";
+const UNLINK_INTRO: &str = "UNLINK: separates two linked lines; neither line moves.";
+const NO_LINE: &str = "No line there: click the marker again, then the line that passes through it.";
+const NO_MARKER: &str = "No marker there: click one of the hollow circles or diamonds.";
+const STACKED: &str = "Several lines from other views meet at this marker: move all but one of them, then link it.";
+const FILLED: &str = "That marker is already linked: click a hollow one, or separate its lines with UNLINK.";
+const MISSES: &str = "That line misses the marker: click the marker again, then the line that passes through it.";
+const NO_FILLED_MARKER: &str = "No marker there: click one of the filled circles or diamonds.";
+const HOLLOW: &str = "That marker is not linked: click a filled one.";
+
+/// A prompt whose click picks what is drawn: the pick box, and no object snap.
+fn click(message: &str) -> Prompt {
+    Prompt { picks_one: true, ..Prompt::new(message, Accept::POINT) }
+}
 
 /// The one marker of `view` under `p`, or the refusal to echo.
 fn marker_under(s: &Session, view: Id, p: Vec2) -> Result<std::result::Result<Marker, &'static str>> {
@@ -114,12 +124,12 @@ impl Interactive for Link {
         "link"
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        let msg = if self.marker.is_some() { "Select the line through it" } else { "Select a marker to link (Esc/Enter to end)" };
-        Prompt::new(msg, Accept::POINT)
+        click(if self.marker.is_some() { "Click the line that passes through it" } else { "Click a hollow marker (Enter to finish)" })
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo(LINK_INTRO);
         if edited_view(s).is_none() {
-            s.echo("Edit a view first");
+            s.echo(needs_view("LINK", "a placed view"));
             return Ok(Step::Done);
         }
         Ok(Step::Continue)
@@ -131,7 +141,7 @@ impl Interactive for Link {
             _ => return Ok(Step::Continue),
         };
         let Some(view) = edited_view(s) else {
-            s.echo("Edit a view first");
+            s.echo(needs_view("LINK", "a placed view"));
             return Ok(Step::Done);
         };
         let Some(m) = self.marker.take() else {
@@ -168,11 +178,12 @@ impl Interactive for Unlink {
         "unlink"
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        Prompt::new("Select a filled marker to unlink (Esc/Enter to end)", Accept::POINT)
+        click("Click a filled marker (Enter to finish)")
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo(UNLINK_INTRO);
         if edited_view(s).is_none() {
-            s.echo("Edit a view first");
+            s.echo(needs_view("UNLINK", "a placed view"));
             return Ok(Step::Done);
         }
         Ok(Step::Continue)
@@ -184,7 +195,7 @@ impl Interactive for Unlink {
             _ => return Ok(Step::Continue),
         };
         let Some(view) = edited_view(s) else {
-            s.echo("Edit a view first");
+            s.echo(needs_view("UNLINK", "a placed view"));
             return Ok(Step::Done);
         };
         let link_id = {
@@ -192,8 +203,8 @@ impl Interactive for Unlink {
             let markers = compute_link_markers_for_view(&dp, view).map_err(other)?;
             let q = Point2 { x: p.x, y: p.y };
             match markers.iter().find(|m| is_near_marker(m, q, pick_aperture(s))) {
-                None => Err("No marker near click"),
-                Some(m) if !m.filled => Err("That marker has no link yet"),
+                None => Err(NO_FILLED_MARKER),
+                Some(m) if !m.filled => Err(HOLLOW),
                 Some(m) => find_link_for_marker(&dp, m, view).map(|l| l.id).ok_or("Could not find the underlying link"),
             }
         };
@@ -330,8 +341,8 @@ mod tests {
         Ok(Vec2::new(m.position.x, m.position.y))
     }
 
-    const FIRST: &str = "Select a marker to link (Esc/Enter to end)";
-    const SECOND: &str = "Select the line through it";
+    const FIRST: &str = "Click a hollow marker (Enter to finish)";
+    const SECOND: &str = "Click the line that passes through it";
 
     fn filled(s: &Session, view: Id, source: Id) -> E<bool> {
         let markers = compute_link_markers_for_view(&DrawingProject::new(s.doc()?)?, view)?;
@@ -416,13 +427,30 @@ mod tests {
     }
 
     #[test]
+    fn link_and_unlink_say_what_they_do() -> R {
+        use crate::viewlife::said;
+        let mut f = fixture()?;
+        let s = &mut f.s;
+        said::starts_with(s, "link", LINK_INTRO, "Click a hollow marker (Enter to finish):")?;
+        said::starts_with(s, "unlink", UNLINK_INTRO, "Click a filled marker (Enter to finish):")?;
+        for cmd in ["link", "unlink"] {
+            s.start(cmd)?;
+            assert!(s.current_prompt().is_some_and(|p| p.picks_objects()), "{cmd}: the pick box, not a snapped point");
+            s.input(Input::Cancel)?;
+        }
+        let refusal = |name: &str| format!("{name} needs a placed view: open one from the Views palette or with EDITVIEW.");
+        said::refuses_with_no_view(s, "link", LINK_INTRO, &refusal("LINK"))?;
+        said::refuses_with_no_view(s, "unlink", UNLINK_INTRO, &refusal("UNLINK"))
+    }
+
+    #[test]
     fn link_outside_a_view_refuses() -> R {
         let mut f = fixture()?;
         let s = &mut f.s;
         enter_space(s, Space::Model)?;
         s.start("link")?;
         assert!(s.running.is_none());
-        assert!(s.log.iter().any(|l| l == "Edit a view first"), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l == &needs_view("LINK", "a placed view")), "{:?}", s.log);
         Ok(())
     }
 
@@ -444,11 +472,11 @@ mod tests {
         let (filled, empty) = (at(f.plan_line)?, at(f.other_line)?);
 
         s.start("ulk")?;
-        assert_eq!(prompt(s).as_deref(), Some("Select a filled marker to unlink (Esc/Enter to end)"));
+        assert_eq!(prompt(s).as_deref(), Some("Click a filled marker (Enter to finish)"));
         let n = s.log.len();
         s.input(Input::Point(Vec2::new(-90000.0, -90000.0)))?;
         s.input(Input::Point(empty))?;
-        assert_eq!(&s.log[n..], ["No marker near click".to_owned(), "That marker has no link yet".to_owned()]);
+        assert_eq!(&s.log[n..], [NO_FILLED_MARKER, HOLLOW]);
         s.input(Input::Point(filled))?;
         assert_eq!(s.log.last().map(String::as_str), Some("Unlinked"));
         assert!(!links(s)?.iter().any(|l| l.id == link.id), "the link is gone");
@@ -466,7 +494,7 @@ mod tests {
         enter_space(s, Space::Model)?;
         s.start("unlink")?;
         assert!(s.running.is_none());
-        assert!(s.log.iter().any(|l| l == "Edit a view first"), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l == &needs_view("UNLINK", "a placed view")), "{:?}", s.log);
         Ok(())
     }
 

@@ -7,7 +7,7 @@
 //!   level moves with it.
 //! - Interactive, only while editing a placed vertical view: `Select level line:` (the level whose
 //!   line's local Y is nearest the point's Y, within the pick aperture; X is ignored), then
-//!   `Specify new floor elevation:` — a point (its Y through the view) or a typed absolute
+//!   `Click the new height or type it:` — a point (its Y through the view) or a typed absolute
 //!   elevation in mm. A horizontal preview line follows the cursor at step 2.
 
 use cadcraft_doc::{EntityKind, Line};
@@ -67,13 +67,14 @@ impl Interactive for LevelLine {
     fn prompt(&self, _s: &Session) -> Prompt {
         match self.picked {
             None => Prompt::new("Select level line", Accept::POINT),
-            Some(_) => Prompt::new("Specify new floor elevation", Accept::POINT_OR_NUMBER),
+            Some(_) => Prompt::new("Click the new height or type it", Accept::POINT_OR_NUMBER),
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo("LEVELLINE: moves a level's floor up or down; the plans on it move with it.");
         self.view = edited_view(s).filter(|&id| is_placed_vertical(s, id));
         if self.view.is_none() {
-            s.echo("Edit a placed section or elevation first (EDITVIEW).");
+            s.echo(crate::viewlife::needs_view("LEVELLINE", "a placed section or elevation"));
             return Ok(Step::Done);
         }
         Ok(Step::Continue)
@@ -87,7 +88,7 @@ impl Interactive for LevelLine {
             let Input::Point(p) = i else { return Ok(Step::Continue) };
             match hit_level_line(s, view, p, pick_aperture(s)) {
                 Some(hit) => self.picked = Some(hit),
-                None => s.echo("No level line there."),
+                None => s.echo("No level line there: click one of the horizontal level lines."),
             }
             return Ok(Step::Continue);
         };
@@ -191,12 +192,12 @@ mod tests {
         s.start("lvl")?;
         assert_eq!(prompt(&s).as_deref(), Some("Select level line"));
         s.input(Input::Point(Vec2::new(123.0, y2 + 1000.0)))?;
-        assert!(s.log.iter().any(|l| l == "No level line there."), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l == "No level line there: click one of the horizontal level lines."), "{:?}", s.log);
         assert_eq!(prompt(&s).as_deref(), Some("Select level line"), "still on step 1");
         assert_eq!(floor_of(&s, l2)?, 3000.0, "nothing changed");
 
         s.input(Input::Point(Vec2::new(-9999.0, y2 + 0.4 * ap)))?;
-        assert_eq!(prompt(&s).as_deref(), Some("Specify new floor elevation"));
+        assert_eq!(prompt(&s).as_deref(), Some("Click the new height or type it"));
         let pv = s.running.as_ref().ok_or("not running")?.machine.preview(&s, Vec2::new(100.0, 777.0));
         let h = CUT_LINE_LENGTH_MM / 2.0;
         assert_eq!(pv, vec![EntityKind::Line(Line { a: Vec2::new(100.0 - h, 777.0).to3(0.0), b: Vec2::new(100.0 + h, 777.0).to3(0.0) })]);
@@ -243,13 +244,22 @@ mod tests {
     }
 
     #[test]
+    fn levelline_says_what_it_does() -> E<()> {
+        let Fx { mut s, .. } = fixture()?;
+        let intro = "LEVELLINE: moves a level's floor up or down; the plans on it move with it.";
+        crate::viewlife::said::starts_with(&mut s, CMD, intro, "Select level line:")?;
+        let refusal = "LEVELLINE needs a placed section or elevation: open one from the Views palette or with EDITVIEW.";
+        crate::viewlife::said::refuses_with_no_view(&mut s, CMD, intro, refusal)
+    }
+
+    #[test]
     fn refused_while_editing_a_plan() -> E<()> {
         let Fx { mut s, plan, l2, .. } = fixture()?;
         s.execute("editview", &json!({ "viewId": plan.0 }))?;
         let undo = s.state()?.undo.len();
         s.start("levelline")?;
         assert!(s.running.is_none());
-        assert!(s.log.iter().any(|l| l == "Edit a placed section or elevation first (EDITVIEW)."), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l == &crate::viewlife::needs_view("LEVELLINE", "a placed section or elevation")), "{:?}", s.log);
         assert_eq!((floor_of(&s, l2)?, s.state()?.undo.len()), (3000.0, undo), "nothing changed");
         Ok(())
     }

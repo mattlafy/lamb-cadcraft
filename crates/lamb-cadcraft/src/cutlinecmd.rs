@@ -4,13 +4,13 @@
 //!   line, then placing it — the TS app's drag of a plan cut line
 //!   (`apps/desktop/src/viewport2d/planCutLineDrag.ts`, T67) as CADCraft's click-click idiom.
 //!   `Select plan cut line:` (nearest overlay line by local Y within the pick aperture, TS
-//!   `hitPlanCutLine`), then `Specify new cut height:` — a point (its Y through the view, TS
+//!   `hitPlanCutLine`), then `Click the new height or type it:` — a point (its Y through the view, TS
 //!   `elevationForDrag`) or a typed absolute elevation in mm. A horizontal preview line follows the
 //!   cursor at step 2.
 //! - In a placed plan (T499, `link-maintenance.md` "Move a vertical view's cut line"): `Select
 //!   section or elevation cut line:` (nearest cut-line overlay within the aperture by
-//!   point-to-segment distance; every placed plan draws every cut line, T604), then `Specify new
-//!   position:` — a point (its signed perpendicular distance from the picked line, positive = left
+//!   point-to-segment distance; every placed plan draws every cut line, T604), then `Click the
+//!   new position or type a distance:` — a point (its signed perpendicular distance from the picked line, positive = left
 //!   of the cut's own direction) or a typed signed offset in mm. The cut line moves parallel to
 //!   itself; the view's linework stays put, and `maintain.rs` step 2 flags any link whose crossing
 //!   broke (and clears it when restored). The preview is the picked line translated through the
@@ -116,7 +116,7 @@ impl CutLine {
             let Input::Point(p) = i else { return Ok(Step::Continue) };
             match hit_cut_line(s, plan, p, pick_aperture(s)) {
                 Some(o) => self.picked_cut = Some(o),
-                None => s.echo("No section or elevation cut line there."),
+                None => s.echo("No section or elevation cut line there: click one of the cut lines drawn across this plan."),
             }
             return Ok(Step::Continue);
         };
@@ -144,15 +144,16 @@ impl Interactive for CutLine {
         if self.in_plan {
             return match self.picked_cut {
                 None => Prompt::new("Select section or elevation cut line", Accept::POINT),
-                Some(_) => Prompt::new("Specify new position", Accept::POINT_OR_NUMBER),
+                Some(_) => Prompt::new("Click the new position or type a distance", Accept::POINT_OR_NUMBER),
             };
         }
         match self.picked {
             None => Prompt::new("Select plan cut line", Accept::POINT),
-            Some(_) => Prompt::new("Specify new cut height", Accept::POINT_OR_NUMBER),
+            Some(_) => Prompt::new("Click the new height or type it", Accept::POINT_OR_NUMBER),
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo("CUTLINE: moves where a section, elevation or plan cuts the building.");
         let edited = edited_view(s);
         self.view = edited.filter(|&id| is_placed_vertical(s, id));
         if self.view.is_none() {
@@ -160,7 +161,7 @@ impl Interactive for CutLine {
             self.in_plan = self.view.is_some();
         }
         if self.view.is_none() {
-            s.echo("Edit a placed plan, section or elevation first (EDITVIEW).");
+            s.echo(crate::viewlife::needs_view("CUTLINE", "a placed view"));
             return Ok(Step::Done);
         }
         Ok(Step::Continue)
@@ -177,7 +178,7 @@ impl Interactive for CutLine {
             let Input::Point(p) = i else { return Ok(Step::Continue) };
             match hit_plan_cut_line(s, view, p, pick_aperture(s)) {
                 Some(o) => self.picked = Some(o),
-                None => s.echo("No plan cut line there."),
+                None => s.echo("No plan cut line there: click one of the horizontal plan cut lines."),
             }
             return Ok(Step::Continue);
         };
@@ -313,11 +314,11 @@ mod tests {
         s.start("cutline")?;
         assert_eq!(prompt(&s).as_deref(), Some("Select plan cut line"));
         s.input(Input::Point(Vec2::new(123.0, line.local_y + 10.0 * ap)))?;
-        assert!(s.log.iter().any(|l| l == "No plan cut line there."), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l == "No plan cut line there: click one of the horizontal plan cut lines."), "{:?}", s.log);
         assert_eq!(prompt(&s).as_deref(), Some("Select plan cut line"), "still on step 1");
 
         s.input(Input::Point(Vec2::new(500.0, line.local_y + 0.4 * ap)))?;
-        assert_eq!(prompt(&s).as_deref(), Some("Specify new cut height"));
+        assert_eq!(prompt(&s).as_deref(), Some("Click the new height or type it"));
         let pv = s.running.as_ref().ok_or("not running")?.machine.preview(&s, Vec2::new(100.0, 777.0));
         let h = CUT_LINE_LENGTH_MM / 2.0;
         assert_eq!(pv, vec![EntityKind::Line(Line { a: Vec2::new(100.0 - h, 777.0).to3(0.0), b: Vec2::new(100.0 + h, 777.0).to3(0.0) })]);
@@ -355,6 +356,17 @@ mod tests {
     }
 
     #[test]
+    fn cutline_says_what_it_does() -> E<()> {
+        let intro = "CUTLINE: moves where a section, elevation or plan cuts the building.";
+        let (mut s, ..) = editing_section()?;
+        crate::viewlife::said::starts_with(&mut s, CMD, intro, "Select plan cut line:")?;
+        let (mut s, ..) = editing_plan()?;
+        crate::viewlife::said::starts_with(&mut s, CMD, intro, "Select section or elevation cut line:")?;
+        let refusal = "CUTLINE needs a placed view: open one from the Views palette or with EDITVIEW.";
+        crate::viewlife::said::refuses_with_no_view(&mut s, CMD, intro, refusal)
+    }
+
+    #[test]
     fn refused_outside_a_placed_view() -> E<()> {
         let (mut s, _, line) = editing_section()?;
         let plan = line.source_view_id;
@@ -365,7 +377,7 @@ mod tests {
         let undo = s.state()?.undo.len();
         s.start("cutline")?;
         assert!(s.running.is_none());
-        assert!(s.log.iter().any(|l| l == "Edit a placed plan, section or elevation first (EDITVIEW)."), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l == &crate::viewlife::needs_view("CUTLINE", "a placed view")), "{:?}", s.log);
         assert_eq!((cut_of(&s, plan)?, s.state()?.undo.len()), (before, undo), "nothing changed");
         Ok(())
     }
@@ -416,11 +428,15 @@ mod tests {
         s.start("cutline")?;
         assert_eq!(prompt(&s).as_deref(), Some("Select section or elevation cut line"));
         s.input(Input::Point(Vec2::new(20000.0, 20000.0)))?;
-        assert!(s.log.iter().any(|l| l == "No section or elevation cut line there."), "{:?}", s.log);
+        assert!(
+            s.log.iter().any(|l| l == "No section or elevation cut line there: click one of the cut lines drawn across this plan."),
+            "{:?}",
+            s.log
+        );
         assert_eq!(prompt(&s).as_deref(), Some("Select section or elevation cut line"), "still on step 1");
 
         s.input(Input::Point(Vec2::new(5000.0 + 0.4 * ap, -500.0)))?;
-        assert_eq!(prompt(&s).as_deref(), Some("Specify new position"));
+        assert_eq!(prompt(&s).as_deref(), Some("Click the new position or type a distance"));
         let pv = s.running.as_ref().ok_or("not running")?.machine.preview(&s, Vec2::new(4200.0, 100.0));
         assert_eq!(pv, vec![EntityKind::Line(Line { a: Vec2::new(4200.0, -1000.0).to3(0.0), b: Vec2::new(4200.0, 3000.0).to3(0.0) })]);
         s.input(Input::Text("750".into()))?;
@@ -485,7 +501,7 @@ mod tests {
             let undo = s.state()?.undo.len();
             s.start("cutline")?;
             s.input(Input::Point(Vec2::new(-6000.0, 15000.0 + 0.4 * ap)))?;
-            assert_eq!(prompt(&s).as_deref(), Some("Specify new position"), "picked from Upper: {:?}", s.log);
+            assert_eq!(prompt(&s).as_deref(), Some("Click the new position or type a distance"), "picked from Upper: {:?}", s.log);
             let pv = s.running.as_ref().ok_or("not running")?.machine.preview(&s, Vec2::new(-5000.0, click_y));
             assert_eq!(pv.len(), 1);
             let EntityKind::Line(l) = &pv[0] else { return Err("not a line".into()) };

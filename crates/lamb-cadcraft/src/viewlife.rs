@@ -9,7 +9,7 @@
 //!   `{viewId, entities}`.
 //! - `placeview {viewId, kind:"plan", levelId, cutElevation, transform}` |
 //!   `{viewId, kind:"vertical", cutLine, hostViewId, transform, intent?}`: placing a floating view
-//!   as the other kind converts it. Interactively (LAMB T506, alias `pv`): name, `Place as
+//!   as the other kind converts it. Interactively (LAMB T506, alias `pv`): name, `Place it as
 //!   [Plan/Section/Elevation]`, then a level, cut height and base/target point pairs (translation
 //!   and rotation, no scale), or a cut line clicked in a placed plan plus a base point's elevation.
 //! - `unplaceview {viewId?}`: back to floating, dropping every link with an end on one of the
@@ -40,6 +40,12 @@ use crate::commands::{bad, echo_created, edited_view, id_value, kind_word, name_
 use crate::maintain::now;
 use crate::schema::{LambDocument, read_document, view_block_name, write_document};
 use crate::views::create_view;
+
+/// What an interactive command echoes when it starts without the view it works in: `name` is the
+/// command, `what` the view it needs ("a placed view").
+pub(crate) fn needs_view(name: &str, what: &str) -> String {
+    format!("{name} needs {what}: open one from the Views palette or with EDITVIEW.")
+}
 
 fn user() -> Actor {
     Actor::User { user_id: "local".into() }
@@ -285,14 +291,15 @@ impl Interactive for DuplicateView {
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo("DUPLICATEVIEW: copies this view and its lines into a new floating view, without links.");
         let view = edited_view(s).and_then(|id| doc_of(s).ok()?.views.into_iter().find(|v| v.id() == id));
         match view {
             None => {
-                s.echo("Edit a view first (EDITVIEW).");
+                s.echo(needs_view("DUPLICATEVIEW", "a view"));
                 Ok(Step::Done)
             }
             Some(AnyView::Detail(_)) => {
-                s.echo("DUPLICATEVIEW does not support detail views");
+                s.echo("DUPLICATEVIEW does not copy detail views: open a plan, section or elevation from the Views palette or with EDITVIEW.");
                 Ok(Step::Done)
             }
             Some(v) => {
@@ -332,11 +339,13 @@ impl Interactive for UnplaceView {
         Prompt::new("Unplace view", Accept::TEXT)
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
-        let Some(id) = edited_view(s) else {
-            s.echo("Edit a view first (EDITVIEW).");
+        s.echo("UNPLACEVIEW: takes this view off its level or cut line so it floats; its links are dropped.");
+        let doc = doc_of(s)?;
+        let placed = edited_view(s).and_then(|id| doc.views.iter().find(|v| v.id() == id && v.placement().is_some()));
+        let Some((id, name)) = placed.map(|v| (v.id(), v.name().to_owned())) else {
+            s.echo(needs_view("UNPLACEVIEW", "a placed view"));
             return Ok(Step::Done);
         };
-        let name = doc_of(s)?.views.iter().find(|v| v.id() == id).map(|v| v.name().to_owned()).unwrap_or_default();
         match unplaceview(s, &json!({ "viewId": id.0 })) {
             Ok(r) => {
                 let n = r["droppedLinks"].as_u64().unwrap_or(0);
@@ -364,8 +373,8 @@ enum LevelStep {
     NewElevation,
 }
 
-/// LEVEL on the edited plan's level (a floating plan placed first): `Level option
-/// [Name/Elevation/New] <Elevation>:`.
+/// LEVEL on the edited plan's level (a floating plan placed first): `Change this level or add a new
+/// one [Name/Elevation/New] <Elevation>:`.
 struct LevelMachine {
     level: Option<Level>,
     step: LevelStep,
@@ -391,9 +400,13 @@ impl Interactive for LevelMachine {
     fn prompt(&self, s: &Session) -> Prompt {
         let (name, floor) = self.level.as_ref().map_or((String::new(), 0.0), |l| (l.name.clone(), l.floor_elevation.value));
         match self.step {
-            LevelStep::Option => Prompt::new("Level option", Accept::TEXT).kw(&["Name", "Elevation", "New"]).default("Elevation"),
+            LevelStep::Option => {
+                Prompt::new("Change this level or add a new one", Accept::TEXT).kw(&["Name", "Elevation", "New"]).options_only().default("Elevation")
+            }
             LevelStep::Name => Prompt::new("Enter level name", Accept::TEXT).default(name),
-            LevelStep::Elevation | LevelStep::NewElevation => Prompt::new("Floor elevation", Accept::NUMBER).default(floor.to_string()),
+            LevelStep::Elevation | LevelStep::NewElevation => {
+                Prompt::new("Specify floor elevation above project zero", Accept::NUMBER).default(floor.to_string())
+            }
             LevelStep::NewName => {
                 let n = doc_of(s).map_or(0, |d| d.levels.len());
                 Prompt::new("Enter level name", Accept::TEXT).default(format!("Level {}", n + 1))
@@ -401,6 +414,7 @@ impl Interactive for LevelMachine {
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo("LEVEL: names this plan's level, moves its floor, or adds a level.");
         // A floating plan is placed first, in this command's undo step (LAMB T507).
         if let Some(id) = edited_view(s)
             && doc_of(s)?.views.iter().any(|v| v.id() == id && matches!(v, AnyView::Plan(PlanView { placement: None, .. })))
@@ -414,7 +428,7 @@ impl Interactive for LevelMachine {
         });
         self.level = level_id.and_then(|l| doc.levels.into_iter().find(|x| x.id == l));
         if self.level.is_none() {
-            s.echo("Switch to a placed plan first");
+            s.echo(needs_view("LEVEL", "a plan"));
             return Ok(Step::Done);
         }
         Ok(Step::Continue)
@@ -504,7 +518,7 @@ enum PvStep {
 }
 
 /// PLACEVIEW interactively (LAMB T506, `view-creation-and-placement.md` §4): a floating view's
-/// name, `Place as [Plan/Section/Elevation]`, then for a plan a level, a cut height and one or two
+/// name, `Place it as [Plan/Section/Elevation]`, then for a plan a level, a cut height and one or two
 /// base/target point pairs (targets clicked in a placed plan's tile, or typed global XY after
 /// `Global`), for a section/elevation a cut line clicked in a placed plan plus a base point and its
 /// elevation. The machine computes only [`placeview`]'s parameters.
@@ -599,31 +613,35 @@ impl Interactive for PlaceViewMachine {
             Some(d) => p.default(d),
             None => p,
         };
+        let floating = self.view.as_ref().map_or("the floating view", |v| v.1.as_str());
         match self.step {
-            PvStep::Name => with(Prompt::new("Enter floating view name", Accept::TEXT), self.default_name.clone()),
-            PvStep::Kind => Prompt::new("Place as", Accept::TEXT).kw(&["Plan", "Section", "Elevation"]).options_only().default(self.kind),
-            PvStep::Level => with(Prompt::new("Enter level name", Accept::TEXT).kw(&["?"]), Self::first_level(s).map(|l| l.name)),
+            // A question with neither a default nor options would end in "?:".
+            PvStep::Name if self.default_name.is_none() => Prompt::new("Enter the name of the floating view", Accept::TEXT),
+            PvStep::Name => with(Prompt::new("Which floating view?", Accept::TEXT), self.default_name.clone()),
+            PvStep::Kind => Prompt::new("Place it as", Accept::TEXT).kw(&["Plan", "Section", "Elevation"]).options_only().default(self.kind),
+            PvStep::Level => with(Prompt::new("On which level?", Accept::TEXT).kw(&["?"]), Self::first_level(s).map(|l| l.name)),
             PvStep::Height => {
                 let h = doc_of(s).map_or(0.0, |d| d.defaults.default_cut_height_mm);
                 Prompt::new("Specify cut height above the level", Accept::NUMBER).default(h.to_string())
             }
-            PvStep::Base1 => Prompt::new("Specify base point", Accept::POINT),
-            PvStep::Base2 => Prompt::new("Specify second base point", Accept::POINT).default("none"),
+            PvStep::Base1 => Prompt::new(format!("Specify base point in {floating}"), Accept::POINT),
+            PvStep::Base2 => Prompt::new(format!("Specify second base point in {floating}"), Accept::POINT).default("none"),
             PvStep::Target1 | PvStep::Target2 => {
                 let second = if self.step == PvStep::Target2 { "second " } else { "" };
                 if self.global {
                     Prompt::new(format!("Specify {second}global target point"), Accept::POINT)
                 } else {
-                    Prompt::new(format!("Specify {second}target point"), Accept::POINT).kw(&["Global"])
+                    Prompt::new(format!("Specify {second}target point in a placed plan"), Accept::POINT).kw(&["Global"])
                 }
             }
             PvStep::Cut1 => Prompt::new("Specify first point of cut line", Accept::POINT),
             PvStep::Cut2 => Prompt::new("Specify second point of cut line", Accept::POINT),
-            PvStep::VBase => Prompt::new("Specify base point in the view", Accept::POINT).default("0,0"),
+            PvStep::VBase => Prompt::new(format!("Specify base point in {floating}"), Accept::POINT).default("0,0"),
             PvStep::VElev => Prompt::new("Specify its elevation", Accept::NUMBER).default("0"),
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        s.echo("PLACEVIEW: gives a floating view its place in the building: a plan on a level, a section or elevation on a cut line.");
         let id = edited_view(s);
         self.default_name = id.and_then(|id| {
             doc_of(s)
@@ -647,7 +665,7 @@ impl Interactive for PlaceViewMachine {
                     _ => name_input(i, self.default_name.as_deref().unwrap_or_default()),
                 };
                 let Some(name) = name else {
-                    s.echo("Name a floating view");
+                    s.echo("No name given: type the name of a view that has no level or cut line yet.");
                     return Ok(Step::Continue);
                 };
                 let doc = doc_of(s)?;
@@ -677,7 +695,7 @@ impl Interactive for PlaceViewMachine {
                     Some("Plan") => {
                         self.kind = "Plan";
                         if Self::first_level(s).is_none() {
-                            s.echo("Create a level first (LEVEL)");
+                            s.echo("PLACEVIEW needs a level: open a plan and add one with LEVEL.");
                             return Ok(Step::Done);
                         }
                         self.step = PvStep::Level;
@@ -812,6 +830,34 @@ pub(crate) fn placeview_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
         cut_pts: Vec::new(),
         vbase: Point2 { x: 0.0, y: 0.0 },
     }))
+}
+
+/// What each command says as it starts, for the tests of every file whose commands say it.
+#[cfg(test)]
+pub(crate) mod said {
+    use super::*;
+
+    type R = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// Starting `cmd` echoes `intro` first and then asks `prompt`; the command is then cancelled.
+    pub(crate) fn starts_with(s: &mut Session, cmd: &str, intro: &str, prompt: &str) -> R {
+        let n = s.log.len();
+        s.start(cmd)?;
+        assert_eq!(s.log.get(n + 1).map(String::as_str), Some(intro), "{cmd}: {:?}", &s.log[n..]);
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some(prompt), "{cmd}");
+        s.input(Input::Cancel)?;
+        Ok(())
+    }
+
+    /// Started with no view open, `cmd` echoes `intro`, then `refusal`, and ends.
+    pub(crate) fn refuses_with_no_view(s: &mut Session, cmd: &str, intro: &str, refusal: &str) -> R {
+        s.execute("editview", &json!({}))?;
+        let n = s.log.len();
+        s.start(cmd)?;
+        assert!(s.running.is_none(), "{cmd} ends");
+        assert_eq!(&s.log[n + 1..], [intro, refusal], "{cmd}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1065,9 +1111,9 @@ mod tests {
     fn machines_duplicate_unplace_and_level_on_the_edited_view() -> E<()> {
         let (mut s, level, gf, rcp) = two_plans()?;
         s.start("level")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Level option or [Name/Elevation/New] <Elevation>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Change this level or add a new one [Name/Elevation/New] <Elevation>:"));
         s.input(Input::Enter)?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Floor elevation <0>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Specify floor elevation above project zero <0>:"));
         s.input(Input::Text("300".into()))?;
         assert!(s.running.is_none());
         assert_eq!(level_of(&s, level)?.floor_elevation.value, 300.0);
@@ -1106,7 +1152,7 @@ mod tests {
             Some(&Placement::Plan { level_id: level, cut_elevation: 300.0 + cut, transform: lamb_core::geometry::IDENTITY_TRANSFORM })
         );
         assert!(s.log.iter().any(|l| l == "Ground Floor placed on Ground"), "{:?}", s.log);
-        assert_eq!(s.current_prompt().map(|p| p.message).as_deref(), Some("Level option"));
+        assert_eq!(s.current_prompt().map(|p| p.message).as_deref(), Some("Change this level or add a new one"));
         s.input(Input::Text("n".into()))?;
         s.input(Input::Text("Ground".into()))?;
         assert_eq!(undo_len(&s)?, steps + 1, "placing and the command are one step");
@@ -1115,7 +1161,62 @@ mod tests {
 
         s.execute("editview", &json!({}))?;
         s.start("duplicateview")?;
-        assert!(s.running.is_none() && s.log.iter().any(|l| l == "Edit a view first (EDITVIEW)."));
+        assert!(s.running.is_none() && s.log.iter().any(|l| l == &needs_view("DUPLICATEVIEW", "a view")));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicateview_says_what_it_does() -> E<()> {
+        let (mut s, ..) = two_plans()?;
+        let intro = "DUPLICATEVIEW: copies this view and its lines into a new floating view, without links.";
+        said::starts_with(&mut s, "duplicateview", intro, "Enter name for the copy <Ground Floor copy>:")?;
+        let refusal = "DUPLICATEVIEW needs a view: open one from the Views palette or with EDITVIEW.";
+        said::refuses_with_no_view(&mut s, "duplicateview", intro, refusal)
+    }
+
+    #[test]
+    fn level_says_what_it_does() -> E<()> {
+        let (mut s, ..) = two_plans()?;
+        let intro = "LEVEL: names this plan's level, moves its floor, or adds a level.";
+        said::starts_with(&mut s, "level", intro, "Change this level or add a new one [Name/Elevation/New] <Elevation>:")?;
+        said::refuses_with_no_view(&mut s, "level", intro, "LEVEL needs a plan: open one from the Views palette or with EDITVIEW.")
+    }
+
+    #[test]
+    fn unplaceview_says_what_it_does() -> E<()> {
+        let (mut s, ..) = two_plans()?;
+        let intro = "UNPLACEVIEW: takes this view off its level or cut line so it floats; its links are dropped.";
+        let refusal = "UNPLACEVIEW needs a placed view: open one from the Views palette or with EDITVIEW.";
+        let n = s.log.len();
+        s.start("unplaceview")?;
+        assert_eq!(&s.log[n + 1..], [intro, "Ground Floor is now floating; 0 links dropped."]);
+        // Floating now: refused, with no undo step.
+        let (n, steps) = (s.log.len(), undo_len(&s)?);
+        s.start("unplaceview")?;
+        assert_eq!(&s.log[n + 1..], [intro, refusal]);
+        assert_eq!(undo_len(&s)?, steps);
+        said::refuses_with_no_view(&mut s, "unplaceview", intro, refusal)
+    }
+
+    /// PLACEVIEW runs with no view open (it asks for the view by name); what it cannot do without
+    /// is a level to place a plan on.
+    #[test]
+    fn placeview_says_what_it_does() -> E<()> {
+        let intro = "PLACEVIEW: gives a floating view its place in the building: a plan on a level, a section or elevation on a cut line.";
+        let (mut s, ..) = floating_and_placed()?;
+        said::starts_with(&mut s, "placeview", intro, "Which floating view? <F>:")?;
+        s.execute("editview", &json!({}))?;
+        said::starts_with(&mut s, "placeview", intro, "Enter the name of the floating view:")?;
+
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d)?;
+        doc.levels.clear();
+        write_document(d, &doc)?;
+        s.start("placeview")?;
+        s.input(Input::Text("F".into()))?;
+        s.input(Input::Enter)?;
+        assert!(s.running.is_none());
+        assert_eq!(s.log.last().map(String::as_str), Some("PLACEVIEW needs a level: open a plan and add one with LEVEL."));
         Ok(())
     }
 
@@ -1167,7 +1268,7 @@ mod tests {
         let n = s.log.len();
         s.input(Input::Keyword("?".into()))?;
         assert_eq!(&s.log[n..], ["1  Level 1", "2  Roof"], "one numbered line per level");
-        assert_eq!(shown(&s).as_deref(), Some("Enter level name or [?] <Level 1>:"), "the prompt stays");
+        assert_eq!(shown(&s).as_deref(), Some("On which level? [?] <Level 1>:"), "the prompt stays");
         s.input(Input::Text("Nowhere".into()))?;
         assert_eq!(s.log.last().map(String::as_str), Some("No such level: Nowhere"));
         s.input(Input::Text("2".into()))?;
@@ -1197,11 +1298,11 @@ mod tests {
         let (mut s, p, f) = floating_and_placed()?;
         let steps = undo_len(&s)?;
         s.start("pv")?;
-        assert_eq!(shown(&s).as_deref(), Some("Enter floating view name <F>:"));
+        assert_eq!(shown(&s).as_deref(), Some("Which floating view? <F>:"));
         s.input(Input::Enter)?;
-        assert_eq!(shown(&s).as_deref(), Some("Place as [Plan/Section/Elevation] <Plan>:"));
+        assert_eq!(shown(&s).as_deref(), Some("Place it as [Plan/Section/Elevation] <Plan>:"));
         s.input(Input::Enter)?;
-        assert_eq!(shown(&s).as_deref(), Some("Enter level name or [?] <Level 1>:"));
+        assert_eq!(shown(&s).as_deref(), Some("On which level? [?] <Level 1>:"));
         s.input(Input::Text("?".into()))?;
         assert!(s.log.iter().any(|l| l == "1  Level 1"), "{:?}", s.log);
         s.input(Input::Enter)?;
@@ -1209,12 +1310,12 @@ mod tests {
         assert_eq!(shown(&s), Some(format!("Specify cut height above the level <{height}>:")));
         s.input(Input::Enter)?;
         s.input(pt(0.0, 0.0))?;
-        assert_eq!(shown(&s).as_deref(), Some("Specify second base point <none>:"));
+        assert_eq!(shown(&s).as_deref(), Some("Specify second base point in F <none>:"));
         s.input(pt(1000.0, 0.0))?;
-        assert_eq!(shown(&s).as_deref(), Some("Specify target point or [Global]:"));
+        assert_eq!(shown(&s).as_deref(), Some("Specify target point in a placed plan or [Global]:"));
         enter_space(&mut s, Space::Block(view_block_name(p)))?;
         s.input(pt(100.0, 200.0))?;
-        assert_eq!(shown(&s).as_deref(), Some("Specify second target point or [Global]:"));
+        assert_eq!(shown(&s).as_deref(), Some("Specify second target point in a placed plan or [Global]:"));
         s.input(pt(100.0, 1200.0))?;
         assert!(s.running.is_none());
         assert!(s.log.iter().any(|l| l == "F placed"), "{:?}", s.log);
@@ -1269,7 +1370,7 @@ mod tests {
         enter_space(&mut s, Space::Block(view_block_name(p)))?;
         s.input(pt(0.0, 0.0))?;
         s.input(pt(4000.0, 0.0))?;
-        assert_eq!(shown(&s).as_deref(), Some("Specify base point in the view <0,0>:"));
+        assert_eq!(shown(&s).as_deref(), Some("Specify base point in F <0,0>:"));
         s.input(Input::Text("0,0".into()))?;
         assert_eq!(shown(&s).as_deref(), Some("Specify its elevation <0>:"));
         s.input(Input::Text("3000".into()))?;
@@ -1290,9 +1391,9 @@ mod tests {
         let steps = undo_len(&s)?;
         s.execute("editview", &json!({}))?;
         s.start("placeview")?;
-        assert_eq!(shown(&s).as_deref(), Some("Enter floating view name:"));
+        assert_eq!(shown(&s).as_deref(), Some("Enter the name of the floating view:"));
         s.input(Input::Enter)?;
-        assert!(s.log.iter().any(|l| l == "Name a floating view"));
+        assert!(s.log.iter().any(|l| l.starts_with("No name given: ")));
         s.input(Input::Text("P".into()))?;
         assert!(s.log.iter().any(|l| l == "View is already placed; use UNPLACEVIEW first"), "{:?}", s.log);
         s.input(Input::Text("F".into()))?;
@@ -1304,7 +1405,7 @@ mod tests {
         s.input(Input::Enter)?;
         s.input(pt(10.0, 10.0))?;
         assert!(s.log.iter().any(|l| l == "Pick the target in a placed plan"), "{:?}", s.log);
-        assert_eq!(shown(&s).as_deref(), Some("Specify target point or [Global]:"));
+        assert_eq!(shown(&s).as_deref(), Some("Specify target point in a placed plan or [Global]:"));
         s.input(Input::Cancel)?;
         assert!(s.running.is_none());
         assert!(view_by_id(&s, f)?.placement().is_none());
