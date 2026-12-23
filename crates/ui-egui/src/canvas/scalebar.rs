@@ -1,4 +1,4 @@
-//! A scale bar HUD in the bottom-left corner of each model/block-space tile (fork-only, LAMB T363):
+//! A scale bar HUD in the bottom-left model/block-space tile (fork-only, LAMB T363, T759):
 //! a bar spanning a round real length, ticked at both ends and the midpoint, labelled in mm, m or km.
 //! Ported 1:1 from the TypeScript app's `screenMarks.ts` (`chooseScaleBarLengthMm`,
 //! `scaleBarLabel`, `drawScaleBar`). Drawn only when a registered predicate says the drawing wants

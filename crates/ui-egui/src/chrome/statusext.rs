@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use egui::{Rect, Sense, pos2, vec2};
 use serde_json::Value;
 
+use cadcraft_doc::{Drawing, Space};
 use cadcraft_engine::Session;
 
 use crate::CadApp;
@@ -70,6 +71,31 @@ pub fn register_space_label(f: SpaceLabelSource) -> Result<(), &'static str> {
 /// The label of the app's current block space; None when nothing is registered.
 pub fn space_label(app: &CadApp) -> Option<String> {
     SPACE_LABEL.get().and_then(|f| f(&app.session))
+}
+
+/// The name of any one space of a drawing (fork-only, LAMB T759): `Some(name)` labels a canvas tile
+/// showing that space with `name` alone, whichever tile is current.
+pub type SpaceNameSource = fn(&Drawing, &Space) -> Option<String>;
+
+static SPACE_NAME: OnceLock<SpaceNameSource> = OnceLock::new();
+
+/// Register the space-name source. Once per process; a second call is an error.
+pub fn register_space_name(f: SpaceNameSource) -> Result<(), &'static str> {
+    SPACE_NAME.set(f).map_err(|_| "space name source already registered")
+}
+
+/// The name of `space` in the app's drawing; None when nothing is registered.
+pub fn space_name(app: &CadApp, space: &Space) -> Option<String> {
+    name_from(SPACE_NAME.get().copied(), app, space)
+}
+
+fn name_from(source: Option<SpaceNameSource>, app: &CadApp, space: &Space) -> Option<String> {
+    source.and_then(|f| f(app.session.doc().ok()?, space))
+}
+
+/// `name` on one line in the canvas's label style, cut with "…" at `max_width`.
+pub(crate) fn name_galley(p: &egui::Painter, name: &str, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    super::elided(p, name, crate::theme::small(), Tokens::get().canvas_ink, max_width).0
 }
 
 /// Run a toggle's command as a click does: transparently (the active command keeps running), its
@@ -143,6 +169,21 @@ mod tests {
         assert!(activate(&mut app, &rows[0]).is_ok());
         assert_ne!(app.session.settings.orthomode, before, "ortho flipped");
         assert_eq!(toggles(&app)[0].on, !before, "the pill follows the setting");
+    }
+
+    fn names(_: &Drawing, space: &Space) -> Option<String> {
+        matches!(space, Space::Block(b) if b == "V").then(|| "Ground Floor".to_owned())
+    }
+
+    #[test]
+    fn only_a_named_space_has_a_name_and_none_does_unregistered() {
+        let mut session = Session::empty();
+        session.open_drawing(Drawing::new_imperial(), "Names", None);
+        let app = CadApp::new(session, crate::Services::default());
+        let view = Space::Block("V".into());
+        assert_eq!(name_from(Some(names), &app, &view).as_deref(), Some("Ground Floor"));
+        assert_eq!(name_from(Some(names), &app, &Space::Model), None);
+        assert_eq!(name_from(None, &app, &view), None);
     }
 
     fn extras(s: &Session) -> Vec<StatusToggle> {
