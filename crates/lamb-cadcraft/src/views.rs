@@ -229,6 +229,15 @@ fn level_field(doc: &LambDocument, v: &AnyView) -> String {
     }
 }
 
+/// The name of the LAMB view whose block `space` is, read from the drawing; None for model space, a
+/// layout or any other block (registered as the fork's canvas-tile name source).
+pub fn space_view_name(d: &Drawing, space: &Space) -> Option<String> {
+    let Space::Block(block) = space else { return None };
+    let id = Id(block.strip_prefix("LAMB_VIEW_")?.parse().ok()?);
+    let doc = read_document(d).ok()?;
+    doc.views.iter().find(|v| v.id() == id && view_block_name(id) == *block).map(|v| v.name().to_owned())
+}
+
 /// Whether `name` is a layer LAMB keeps for itself: `LAMB_VIEW_<id>` or `LAMB_ASSEMBLY_<id>`
 /// (any case) with a block of that name in the drawing. Such layers exist for outside software to
 /// display sheets; layer lists leave them out (registered as the fork's hidden-layer predicate).
@@ -301,6 +310,24 @@ mod tests {
         assert!(!internal_layer(d, "0"));
         assert!(!internal_layer(d, "LAMB_VIEW_999999"), "no such block");
         assert!(!internal_layer(d, "LAMB_VIEW_"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_views_block_space_is_named_after_it_and_follows_a_rename() -> R {
+        let mut s = session()?;
+        s.execute("lambproject", &json!({}))?;
+        let plan = read_document(s.doc()?)?.views[0].id();
+        let space = Space::Block(view_block_name(plan));
+        assert_eq!(space_view_name(s.doc()?, &space).as_deref(), Some("Ground Floor"));
+        // Whichever space is being edited.
+        s.execute("editview", &json!({}))?;
+        assert_eq!(space_view_name(s.doc()?, &space).as_deref(), Some("Ground Floor"));
+        s.execute("viewprops", &json!({ "mode": "rename", "viewId": plan.0, "name": "Main Floor" }))?;
+        assert_eq!(space_view_name(s.doc()?, &space).as_deref(), Some("Main Floor"));
+        for other in [Space::Model, Space::Block("DOOR".into()), Space::Block("LAMB_VIEW_999999".into())] {
+            assert_eq!(space_view_name(s.doc()?, &other), None);
+        }
         Ok(())
     }
 

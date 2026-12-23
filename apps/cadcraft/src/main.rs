@@ -462,8 +462,12 @@ fn install_lamb() {
     install_canvas_observers();
 }
 
-/// LAMB's canvas hover and selection observers (fork patch 30; LAMB T550, T616).
+/// LAMB's view names on the canvas tiles (fork patch 9; LAMB T759), and its canvas hover and
+/// selection observers (fork patch 30; LAMB T550, T616).
 fn install_canvas_observers() {
+    if let Err(e) = cadcraft_ui_egui::chrome::statusext::register_space_name(lamb_cadcraft::views::space_view_name) {
+        log::warn!("LAMB view names on the canvas not installed: {e}");
+    }
     if let Err(e) = cadcraft_ui_egui::canvas::hoverext::register_hover_observer(lamb_cadcraft::hover_links) {
         log::warn!("LAMB hover halo not installed: {e}");
     }

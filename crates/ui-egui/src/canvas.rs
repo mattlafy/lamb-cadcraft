@@ -49,7 +49,7 @@ use viewport::viewport_highlight_tolerance;
 #[cfg(test)]
 use viewport::vp_motion;
 use viewport::{HoverPart, VpContent, VpHighlight, draw_vp_content, ensure_vp_content};
-use widgets::{draw_tiles, draw_ucs_icon, draw_viewcube, tile_rects, tile_xf, viewport_label};
+use widgets::{draw_tiles, draw_ucs_icon, draw_viewcube, scale_bar_on_current, tile_rects, tile_xf, viewport_label};
 
 /// World ↔ screen transform for the canvas rect.
 #[derive(Clone, Copy, Debug)]
@@ -789,8 +789,8 @@ fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, 
     let scale_bar = sheet.is_none() && frame.active_vp.is_none() && scalebar::wanted(app);
     draw_tiles(app, ui, tiles, rots, scale_bar);
     panes::draw_hover(app, ui, tiles, rots, hover_pos.filter(|_| frame.hovered)); // LAMB (fork): T321
-    if scale_bar {
-        scalebar::draw(painter, rect, xf.scale, Tokens::get().crosshair); // LAMB (fork): T363
+    if scale_bar && scale_bar_on_current(tiles) {
+        scalebar::draw(painter, rect, xf.scale, Tokens::get().crosshair); // LAMB (fork): T363, T759
     }
     // UCS icon, ViewCube and viewport label.
     if app.session.ucsicon_bits() & 1 != 0 {
@@ -807,7 +807,7 @@ fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, 
     if *crate::viewcube_flag(&mut app.ui, lamb) && sheet.is_none() {
         draw_viewcube(app, ui, rect);
     }
-    viewport_label(painter, rect);
+    viewport_label(app, painter, rect, app.session.state().ok().map(|st| &st.space));
     // Typing and Escape reach the command line even when its overlay is hidden, unless the
     // inline constraint editor already handled this frame's keys (Enter would otherwise repeat
     // `last_command`, e.g. immediately undoing the edit after Cmd+Z).
