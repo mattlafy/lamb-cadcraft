@@ -190,7 +190,7 @@ fn a_selected_layout_viewport_shows_a_view_row_running_vpview() -> R {
     let g = property_group(s.doc()?, &[h], 0).ok_or("no group for a viewport")?;
     assert_eq!((g.title.as_str(), g.rows.len()), ("LAMB", 1));
     let row = &g.rows[0];
-    assert_eq!((row.label.as_str(), row.value.as_str()), ("View", "(none)"));
+    assert_eq!((row.label.as_str(), row.value.as_str()), ("View", "Choose a view"));
     let labels: Vec<&str> = row.choices.iter().map(|c| c.0.as_str()).collect();
     let want: Vec<&str> = std::iter::once("(none)").chain(views.iter().map(|v| v.1.as_str())).collect();
     assert_eq!(labels, want);
@@ -198,11 +198,13 @@ fn a_selected_layout_viewport_shows_a_view_row_running_vpview() -> R {
     assert_eq!(row.choices[0].2, serde_json::json!({ "handle": h.hex(), "viewId": null }));
 
     let (_, cmd, params) = row.choices.iter().find(|c| c.2["viewId"] == serde_json::json!(plan.0)).ok_or("no plan choice")?;
+    s.set_selection(vec![h]);
     s.execute(cmd, params)?;
+    assert_eq!(s.selection(), vec![h], "the viewport stays selected");
     let g = property_group(s.doc()?, &[h], 0).ok_or("no group")?;
     assert_eq!(g.rows[0].value, view_name(s.doc()?, plan)?);
     s.undo()?;
-    assert_eq!(property_group(s.doc()?, &[h], 0).ok_or("no group")?.rows[0].value, "(none)");
+    assert_eq!(property_group(s.doc()?, &[h], 0).ok_or("no group")?.rows[0].value, "Choose a view");
     Ok(())
 }
 
