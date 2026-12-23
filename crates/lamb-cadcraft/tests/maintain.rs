@@ -2403,6 +2403,118 @@ fn a_circle_picked_by_a_box_is_still_picked_after_a_grip_edit() -> R {
     Ok(())
 }
 
+// ----------------------------------- LAMB T772: a line in one section, a line in a crossing one --
+
+/// S0 (along X at y = 3000) and S1 (along Y at x = 3000) cross at u = 3000 in both; the plan is empty.
+fn crossing(s0: &[Pts<'_>], s1: &[Pts<'_>], links: &[(LinkEnd, LinkEnd)]) -> Result<Session, Box<dyn std::error::Error>> {
+    Ok(opened(building(&[(1000.0, &[])], &[([0.0, 3000.0], [9000.0, 3000.0], s0), ([3000.0, 0.0], [3000.0, 9000.0], s1)], links)?))
+}
+
+/// 1 in 4, at z = 2700 on the crossing.
+const SLOPE: Pts<'_> = &[[1000.0, 2200.0], [5000.0, 3200.0]];
+const LEVEL: Pts<'_> = &[[500.0, 2700.0], [7000.0, 2700.0]];
+const LEVEL_OFF: Pts<'_> = &[[500.0, 2900.0], [7000.0, 2900.0]];
+
+fn all_issues(s: &mut Session) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    Ok(s.execute("resolve", &json!({}))?["issues"].as_array().ok_or("no issues")?.clone())
+}
+
+#[test]
+fn a_level_line_off_the_slope_it_crosses_is_one_issue() -> R {
+    let mut s = crossing(&[SLOPE], &[LEVEL_OFF], &[])?;
+    let ((v0, slope), (_, level)) = (named(&s, "S0", 0)?, named(&s, "S1", 0)?);
+    let found = all_issues(&mut s)?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let i = &found[0];
+    assert_eq!((&i["kind"], &i["note"]), (&json!("conflicted_extent"), &json!("0: 2700 in S0, 2900 in S1.")));
+    assert_eq!((&i["viewId"], &i["entityIds"]), (&json!(v0.0), &json!([slope.0, level.0])));
+    assert_eq!(i["location"], json!({"x": 3000.0, "y": 2900.0}));
+    Ok(())
+}
+
+#[test]
+fn a_line_alone_or_with_two_to_choose_from_is_no_issue() -> R {
+    let slab: Pts<'_> = &[[500.0, 3300.0], [7000.0, 3300.0]];
+    let short: Pts<'_> = &[[500.0, 2900.0], [2900.0, 2900.0]];
+    let near: Pts<'_> = &[[500.0, 2701.5], [7000.0, 2701.5]];
+    for (what, s0, s1) in [
+        ("slope alone", vec![SLOPE], vec![]),
+        ("level alone", vec![], vec![LEVEL]),
+        ("two in the crossing section", vec![SLOPE], vec![LEVEL_OFF, slab]),
+        ("two beside the slope", vec![SLOPE, slab], vec![LEVEL_OFF]),
+        ("stops short of the crossing", vec![SLOPE], vec![short]),
+        ("within the height tolerance", vec![SLOPE], vec![near]),
+    ] {
+        let found = all_issues(&mut crossing(&s0, &s1, &[])?)?;
+        assert!(found.is_empty(), "{what}: {found:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_level_line_drawn_at_the_slopes_height_links_to_it() -> R {
+    let mut s = crossing(&[SLOPE], &[], &[])?;
+    let (v0, slope) = named(&s, "S0", 0)?;
+    let v1 = {
+        let p = DrawingProject::new(s.doc()?)?;
+        p.views().find(|v| v.name == "S1").ok_or("no S1")?.id
+    };
+    let level = draw_edge(&mut s, v1, LEVEL[0], LEVEL[1])?;
+    let made = links(&s)?;
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert!(joins(&made[0], slope, Id(level.0)));
+    {
+        let p = DrawingProject::new(s.doc()?)?;
+        for (view, source) in [(v0, Id(level.0)), (v1, slope)] {
+            let m = lamb_core::derivation::markers::compute_link_markers_for_view(&p, view)?;
+            assert_eq!(m.iter().map(|m| (m.source_entity_id, m.filled)).collect::<Vec<_>>(), [(source, true)]);
+        }
+    }
+    assert!(all_issues(&mut s)?.is_empty());
+    // Uncarried, it leaves the slope: the link goes and the pair is a conflict.
+    move_lines(&mut s, "S1", &[0], [0.0, 200.0], false)?;
+    assert!(links(&s)?.is_empty());
+    assert_eq!(all_issues(&mut s)?.len(), 1);
+    // Back through the marker, it links again.
+    move_lines(&mut s, "S1", &[0], [0.0, -200.0], false)?;
+    every_link_holds(&s, 1)
+}
+
+#[test]
+fn a_slope_and_its_level_line_move_together() -> R {
+    let link = [(("S0", 0, 0, 0.5), ("S1", 0, 0, 2500.0 / 6500.0))];
+    let mut s = crossing(&[SLOPE], &[LEVEL], &link)?;
+    let both = |s: &Session| -> Result<_, Box<dyn std::error::Error>> { Ok((vertices(s, "S0", 0)?, vertices(s, "S1", 0)?)) };
+    let level = |z: f64| vec![[500.0, z], [7000.0, z]];
+    let start = both(&s)?;
+
+    // The level line up 100.
+    move_lines(&mut s, "S1", &[0], [0.0, 100.0], true)?;
+    assert_eq!(both(&s)?, (vec![[1000.0, 2300.0], [5000.0, 3300.0]], level(2800.0)));
+    every_link_holds(&s, 1)?;
+    s.undo()?;
+    assert_eq!(both(&s)?, start);
+
+    // The slope 400 across: its height at the crossing falls 100.
+    move_lines(&mut s, "S0", &[0], [400.0, 0.0], true)?;
+    assert_eq!(vertices(&s, "S1", 0)?, level(2600.0));
+    every_link_holds(&s, 1)?;
+    s.undo()?;
+    assert_eq!(both(&s)?, start);
+
+    // The slope turned to 0.35: 2900 at the crossing.
+    drag_vertex(&mut s, "S0", [5000.0, 3200.0], [0.0, 400.0], true)?;
+    assert_eq!(both(&s)?, (vec![[1000.0, 2200.0], [5000.0, 3600.0]], level(2900.0)));
+    every_link_holds(&s, 1)?;
+    s.undo()?;
+    assert_eq!(both(&s)?, start);
+
+    // The level line moved along itself moves nothing.
+    move_lines(&mut s, "S1", &[0], [50.0, 0.0], true)?;
+    assert_eq!(vertices(&s, "S0", 0)?, SLOPE);
+    every_link_holds(&s, 1)
+}
+
 // ------------------------- LAMB T756: every view previews the lines that follow the one placed --
 
 /// The preview is process-global: one test at a time.

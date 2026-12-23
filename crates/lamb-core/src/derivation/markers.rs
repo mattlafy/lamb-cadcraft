@@ -4,6 +4,9 @@
 //! Seen markers (LAMB T720, `docs/01-core-concept/line-model-and-linking.md` §5b): an elevation
 //! also marks the `u` of every straight plan segment it sees end-on, at its near end, so a line
 //! drawn through one links to that segment. Only elevations carry them; sections are deferred.
+//!
+//! Crossing markers (LAMB T772): two vertical views whose cuts cross mark each other's lines on the
+//! upright where they cross, so a sloped ceiling in one links to the level line it meets in the other.
 
 use std::collections::HashSet;
 
@@ -316,13 +319,65 @@ pub fn compute_seen_markers_for_vertical_view(doc: &impl ProjectRead, view: &Vie
     Ok(markers)
 }
 
+/// Where a segment of a vertical view (its local space) crosses the upright at `u` in that view: per
+/// crossing, the param along the segment, its z, and its angle to the upright in degrees. A line that
+/// runs along the upright has none.
+pub(super) fn upright_hits(view: &ViewRef<'_>, u: f64, seg: &ResolvedSegment) -> Vec<(f64, f64, f64)> {
+    let uz = |p: Point2| {
+        let Uz { u, z } = vertical_local_to_uz(view, p);
+        Point2 { x: u, y: z }
+    };
+    let seg = ResolvedSegment { from: uz(seg.from), to: uz(seg.to), ..*seg };
+    let up = Point2 { x: 0.0, y: 1.0 };
+    intersect_segment_with_infinite_line(&seg, Point2 { x: u, y: 0.0 }, Point2 { x: u, y: 1.0 }, INTERSECT_EPS)
+        .into_iter()
+        .map(|hit| (hit.t_a, hit.point.y, crossing_angle_deg(tangent_at_hit(&seg, hit.t_a), up)))
+        .filter(|(_, _, theta_deg)| *theta_deg > TOLERANCE.angle_deg)
+        .collect()
+}
+
+/// Crossing markers in a placed vertical view (LAMB T772): one at the height of every `cut`/`seen`
+/// line of each vertical view whose cut crosses this one's, where that line passes the crossing
+/// ([`cut_crossing`]). Empty for any other view.
+pub fn compute_crossing_markers_for_vertical_view(doc: &impl ProjectRead, view: &ViewRef<'_>) -> Result<Vec<Marker>, String> {
+    let mut markers = Vec::new();
+    for (other_view, _, at) in crossing_views(doc, view) {
+        for entity in doc.entities(other_view.id) {
+            if crossing_role(doc, &entity).is_none() {
+                continue;
+            }
+            let Some(poly) = entity.polyline.as_deref() else { continue };
+            let segments = resolved_segments(poly);
+            for seg in &segments {
+                for (t, z, theta_deg) in upright_hits(&other_view, at.t_b, seg) {
+                    markers.push(Marker {
+                        id: marker_id(view.id, entity.id, seg.index, t),
+                        view_id: view.id,
+                        source_entity_id: entity.id,
+                        source_view_id: other_view.id,
+                        source_segment_index: seg.index,
+                        source_segment_param: t,
+                        position: vertical_uz_to_local(view, Uz { u: at.t_a, z }),
+                        theta_deg,
+                        shape: shape_for_theta(theta_deg),
+                        filled: marker_filled(doc, entity.id, &segments, view.id, point_at_param(seg, t)),
+                        assumed_z: false,
+                    });
+                }
+            }
+        }
+    }
+    Ok(markers)
+}
+
 /// The markers a line in `view_id` links through: [`compute_markers_for_view`] plus an
-/// elevation's seen markers (LAMB T720, §5b; sections are deferred): what a view
-/// draws, snaps to, links and reviews.
+/// elevation's seen markers (LAMB T720, §5b; sections are deferred) and the crossing markers of a
+/// vertical view (LAMB T772): what a view draws, snaps to, links and reviews.
 pub fn compute_link_markers_for_view(doc: &impl ProjectRead, view_id: Id) -> Result<Vec<Marker>, String> {
     let mut markers = compute_markers_for_view(doc, view_id)?;
     if let Some(view) = doc.view(view_id).filter(|v| v.kind == ViewKind::Vertical) {
         markers.extend(compute_seen_markers_for_vertical_view(doc, &view)?);
+        markers.extend(compute_crossing_markers_for_vertical_view(doc, &view)?);
     }
     Ok(markers)
 }
@@ -433,6 +488,33 @@ fn placed_cut(doc: &impl ProjectRead, view: &ViewRef<'_>) -> Option<VerticalBasi
     vertical_basis(view, &host).ok()
 }
 
+/// Where two vertical views' cut segments cross in project-global XY: `t_a` is the crossing's `u` in
+/// `mine`, `t_b` in `theirs`. `None` for parallel cuts and for segments that stop short of each other
+/// by more than `coincidence_mm`.
+pub(super) fn cut_crossing(mine: &VerticalBasis, theirs: &VerticalBasis) -> Option<IntersectionHit> {
+    if cross2(mine.c_hat, theirs.c_hat).abs() <= TOLERANCE.angle_deg.to_radians().sin() {
+        return None;
+    }
+    let within = |t: f64, len: f64| (-TOLERANCE.coincidence_mm..=len + TOLERANCE.coincidence_mm).contains(&t);
+    // Both directions are unit vectors, so the parameters are millimetres along each cut.
+    infinite_line_intersect(mine.origin_xy, add2(mine.origin_xy, mine.c_hat), theirs.origin_xy, add2(theirs.origin_xy, theirs.c_hat))
+        .filter(|hit| within(hit.t_a, mine.length_mm) && within(hit.t_b, theirs.length_mm))
+}
+
+/// Every other placed vertical view whose cut crosses `view`'s, whichever plans host them, with its
+/// basis and the crossing (`t_a` in `view`).
+fn crossing_views<'d>(doc: &'d impl ProjectRead, view: &ViewRef<'_>) -> Vec<(ViewRef<'d>, VerticalBasis, IntersectionHit)> {
+    let Some(mine) = placed_cut(doc, view) else { return Vec::new() };
+    doc.views()
+        .filter(|v| v.id != view.id)
+        .filter_map(|other| {
+            let theirs = placed_cut(doc, &other)?;
+            let hit = cut_crossing(&mine, &theirs)?;
+            Some((other, theirs, hit))
+        })
+        .collect()
+}
+
 /// Every other placed vertical view whose cut segment crosses this placed vertical view's, both in
 /// project-global XY and whichever plans host them, as the vertical line at the crossing's `u`
 /// (LAMB T765). Segments that stop short of each other by more than `coincidence_mm` and parallel
@@ -440,27 +522,14 @@ fn placed_cut(doc: &impl ProjectRead, view: &ViewRef<'_>) -> Option<VerticalBasi
 pub fn compute_vertical_cut_lines_for_view(doc: &impl ProjectRead, view_id: Id) -> Vec<VerticalCutLineOverlay> {
     let Some(view) = doc.view(view_id) else { return Vec::new() };
     let Some(mine) = placed_cut(doc, &view) else { return Vec::new() };
-    let within = |t: f64, len: f64| (-TOLERANCE.coincidence_mm..=len + TOLERANCE.coincidence_mm).contains(&t);
-    doc.views()
-        .filter(|v| v.id != view.id)
-        .filter_map(|other| {
-            let theirs = placed_cut(doc, &other)?;
-            if cross2(mine.c_hat, theirs.c_hat).abs() <= TOLERANCE.angle_deg.to_radians().sin() {
-                return None;
-            }
-            // Both directions are unit vectors, so the parameters are millimetres along each cut.
-            let hit =
-                infinite_line_intersect(mine.origin_xy, add2(mine.origin_xy, mine.c_hat), theirs.origin_xy, add2(theirs.origin_xy, theirs.c_hat))?;
-            if !within(hit.t_a, mine.length_mm) || !within(hit.t_b, theirs.length_mm) {
-                return None;
-            }
-            Some(VerticalCutLineOverlay {
-                view_id: view.id,
-                source_view_id: other.id,
-                name: other.name.to_owned(),
-                local_x: vertical_uz_to_local(&view, Uz { u: hit.t_a, z: 0.0 }).x,
-                gaze_x: dot2(vertical_gaze_dir(theirs.c_hat, theirs.flipped), mine.c_hat).signum(),
-            })
+    crossing_views(doc, &view)
+        .into_iter()
+        .map(|(other, theirs, hit)| VerticalCutLineOverlay {
+            view_id: view.id,
+            source_view_id: other.id,
+            name: other.name.to_owned(),
+            local_x: vertical_uz_to_local(&view, Uz { u: hit.t_a, z: 0.0 }).x,
+            gaze_x: dot2(vertical_gaze_dir(theirs.c_hat, theirs.flipped), mine.c_hat).signum(),
         })
         .collect()
 }
@@ -978,9 +1047,10 @@ mod seen_marker_tests {
 mod vertical_cut_line_tests {
     //! LAMB T765: vertical views whose cuts cross show each other's line, by global XY.
     use super::*;
+    use crate::geometry::Polyline2;
     use crate::geometry::polyline::line2;
     use crate::geometry::transform2d::{IDENTITY_TRANSFORM, Transform2D};
-    use crate::model::{AnyView, PlanView, Project, VerticalIntent, VerticalView, empty_project};
+    use crate::model::{AnyView, DrawingEntity, EntityGeometry, PlanView, Project, VerticalIntent, VerticalView, empty_project};
 
     /// The upper plan's placement: turned and shifted against the lower one's.
     const TURNED: Transform2D = Transform2D { origin_x: 1700.0, origin_y: -4300.0, rotation: 0.4 };
@@ -1055,5 +1125,82 @@ mod vertical_cut_line_tests {
         }
         let touching = with(sec(21, 10, (2000.0, 0.4), (2000.0, 3000.0)));
         assert_eq!((lines(&touching, 20).len(), lines(&touching, 21).len()), (1, 1), "within coincidence");
+    }
+
+    // ------------------------------------------------------ LAMB T772: crossing markers --
+
+    fn with_lines(view: AnyView, lines: &[(u64, Polyline2)]) -> AnyView {
+        let AnyView::Vertical(mut v) = view else { return view };
+        v.entities = lines
+            .iter()
+            .map(|(id, line)| DrawingEntity {
+                id: Id(*id),
+                view_id: v.id,
+                role: LineRole::Cut,
+                layer_id: "layer-0".into(),
+                geometry: EntityGeometry::Polyline { geometry: line.clone() },
+                color_override: None,
+                lineweight_override: None,
+                ai_origin: None,
+            })
+            .collect();
+        AnyView::Vertical(v)
+    }
+
+    fn at(x: f64, y: f64) -> Point2 {
+        Point2 { x, y }
+    }
+
+    /// (source line, local x, local y, shape) of each crossing marker of `view`.
+    fn marks(p: &Project, view: u64) -> Result<Vec<(u64, f64, f64, MarkerShape)>, String> {
+        let v = p.view(Id(view)).ok_or("no view")?;
+        let r = |v: f64| (v * 1e3).round() / 1e3;
+        let found = compute_crossing_markers_for_vertical_view(p, &v)?;
+        Ok(found.iter().map(|m| (m.source_entity_id.0, r(m.position.x), r(m.position.y), m.shape)).collect())
+    }
+
+    /// The crossing is at u = 2500 in S20 (its space shifted 250 along u, 40 up) and u = 1400 in S21,
+    /// on differently placed plans.
+    #[test]
+    fn crossing_sections_mark_each_others_lines_at_their_heights() -> Result<(), String> {
+        let shifted = Transform2D { origin_x: 250.0, origin_y: 40.0, rotation: 0.0 };
+        let p = project(vec![
+            plan(10, IDENTITY_TRANSFORM),
+            plan(11, TURNED),
+            with_lines(
+                section(20, 10, IDENTITY_TRANSFORM, (500.0, 1000.0), (6500.0, 1000.0), shifted, false),
+                // 45° through z = 2700 at the crossing; one short of it; one upright on it.
+                &[
+                    (100, line2(at(1250.0, 1660.0), at(3250.0, 3660.0))),
+                    (101, line2(at(0.0, 900.0), at(2000.0, 900.0))),
+                    (102, line2(at(2250.0, 0.0), at(2250.0, 3000.0))),
+                ],
+            ),
+            with_lines(
+                section(21, 11, TURNED, (3000.0, -400.0), (3000.0, 5000.0), IDENTITY_TRANSFORM, true),
+                &[(110, line2(at(0.0, 2500.0), at(4000.0, 2500.0)))],
+            ),
+        ]);
+        assert_eq!(marks(&p, 21)?, [(100, 1400.0, 2700.0, MarkerShape::Ellipse2)]);
+        assert_eq!(marks(&p, 20)?, [(110, 2250.0, 2460.0, MarkerShape::Circle)]);
+        assert!(marks(&p, 10)?.is_empty() && marks(&p, 11)?.is_empty(), "plans carry none");
+        for id in [10, 11, 20, 21] {
+            let own = compute_markers_for_view(&p, Id(id))?.len();
+            let all = compute_link_markers_for_view(&p, Id(id))?.len();
+            assert_eq!(all, own + usize::from(id >= 20), "view {id}: only the crossing marker is added");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_and_missing_cuts_mark_nothing() -> Result<(), String> {
+        let sec = |id, line, a, b| {
+            with_lines(section(id, 10, IDENTITY_TRANSFORM, a, b, IDENTITY_TRANSFORM, false), &[(line, line2(at(0.0, 2500.0), at(9000.0, 2500.0)))])
+        };
+        for (a, b) in [((0.0, 2000.0), (5000.0, 2000.0)), ((2000.0, 1.0), (2000.0, 3000.0)), ((5001.0, -1000.0), (5001.0, 1000.0))] {
+            let p = project(vec![plan(10, IDENTITY_TRANSFORM), sec(20, 100, (0.0, 0.0), (5000.0, 0.0)), sec(21, 110, a, b)]);
+            assert!(marks(&p, 20)?.is_empty() && marks(&p, 21)?.is_empty(), "{a:?} {b:?}");
+        }
+        Ok(())
     }
 }
