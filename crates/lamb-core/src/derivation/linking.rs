@@ -3,14 +3,47 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use super::markers::{Marker, compute_link_markers_for_view};
-use super::read::{EntityRef, ProjectRead};
+use super::markers::{Marker, MarkerShape, SightBelow, compute_link_markers_for_view};
+use super::projection::vertical_basis;
+use super::read::{EntityRef, ProjectRead, ViewKind};
 use crate::geometry::polyline::{closest_point_on_segment, point_at_param, resolved_segments};
 use crate::geometry::tolerance::TOLERANCE;
-use crate::model::{Actor, Id, LinkAnchor, LinkOrigin, LinkRecord};
+use crate::model::{Actor, Id, LineRole, LinkAnchor, LinkOrigin, LinkRecord};
+
+/// How far a line may miss a marker and still meet it: a small drafting slack beyond coincidence.
+const REACH_MM: f64 = TOLERANCE.coincidence_mm + 2.0;
+
+/// A plan's marker for a face below its cut plane (LAMB T771).
+pub fn is_below_marker(doc: &impl ProjectRead, marker: &Marker) -> bool {
+    marker.shape == MarkerShape::Diamond && doc.view(marker.source_view_id).is_some_and(|v| v.kind == ViewKind::Vertical)
+}
+
+/// Whether `line` can link through `marker`: a `cut` line is at its plan's cut plane, so only a `seen`
+/// one meets a marker below it (LAMB T771). Every other marker takes any line.
+pub fn marker_takes(doc: &impl ProjectRead, marker: &Marker, line: &EntityRef<'_>) -> bool {
+    !is_below_marker(doc, marker) || doc.role_of(line) == LineRole::Seen
+}
+
+/// The anchor `line`, of a vertical view, takes for a link through `marker`, a plan line's: the upper
+/// end of the upright by which that plan sees `line` there (LAMB T771), so the plan line gets the same
+/// height whichever of the two was drawn last. `None` when the plan does not see `line` there; the
+/// anchor is then the point at the marker.
+pub fn upper_end_at(doc: &impl ProjectRead, line: &EntityRef<'_>, marker: &Marker) -> Result<Option<(usize, f64)>, String> {
+    let Some(source) = doc.entity(marker.source_entity_id).filter(|e| doc.role_of(e) == LineRole::Seen) else { return Ok(None) };
+    let Some(view) = doc.view(line.view_id).filter(|v| v.kind == ViewKind::Vertical && v.placement.is_some()) else { return Ok(None) };
+    let Some(host_view) = view.host_view_id().and_then(|h| doc.view(h)) else { return Ok(None) };
+    let Some(sight) = doc.view(marker.source_view_id).and_then(|plan| SightBelow::of(doc, &plan)) else { return Ok(None) };
+    let Some(seg) = source.polyline.as_deref().and_then(|p| resolved_segments(p).into_iter().nth(marker.source_segment_index)) else {
+        return Ok(None);
+    };
+    let below = sight.markers_of(doc, &view, &vertical_basis(&view, &host_view)?, line)?;
+    let at = below.iter().find(|m| closest_point_on_segment(&seg, m.position).distance <= REACH_MM);
+    Ok(at.map(|m| (m.source_segment_index, m.source_segment_param)))
+}
 
 /// The links that drawing `entity` through its view's hollow markers should create (same layer
-/// only). Pure: the caller appends them to the project's links.
+/// only, and only a marker that takes it, [`marker_takes`]). A plan line takes one height from a
+/// vertical view, so its segment links to nothing below the plan once linked there. Pure: the caller appends them to the project's links.
 pub fn find_auto_links(
     doc: &impl ProjectRead,
     entity: &EntityRef<'_>,
@@ -22,8 +55,8 @@ pub fn find_auto_links(
     let Some(poly) = entity.polyline.as_deref() else { return Ok(Vec::new()) };
 
     let markers = compute_link_markers_for_view(doc, view.id)?;
-    let tolerance_mm = TOLERANCE.coincidence_mm + 2.0; // small drafting slack beyond pure coincidence
-    let mut created = Vec::new();
+    let mut created: Vec<LinkRecord> = Vec::new();
+    let mut heights: HashSet<(usize, Id)> = HashSet::new();
     let mut already_linked: HashSet<(Id, usize)> = HashSet::new();
 
     for seg in resolved_segments(poly) {
@@ -37,13 +70,19 @@ pub fn find_auto_links(
                 continue;
             }
             let closest = closest_point_on_segment(&seg, marker.position);
-            if closest.distance > tolerance_mm {
+            if closest.distance > REACH_MM || !marker_takes(doc, marker, entity) {
                 continue;
             }
+            let height = (seg.index, marker.source_view_id);
+            if is_below_marker(doc, marker) && (heights.contains(&height) || doc.has_link_to_view(entity.id, seg.index, marker.source_view_id)) {
+                continue;
+            }
+            heights.insert(height);
             already_linked.insert(key);
+            let (segment_index, segment_param) = upper_end_at(doc, entity, marker)?.unwrap_or((seg.index, closest.t));
             created.push(LinkRecord {
                 id: mint(),
-                a: LinkAnchor { entity_id: entity.id, segment_index: seg.index, segment_param: closest.t },
+                a: LinkAnchor { entity_id: entity.id, segment_index, segment_param },
                 b: LinkAnchor {
                     entity_id: marker.source_entity_id,
                     segment_index: marker.source_segment_index,
@@ -90,8 +129,7 @@ fn coincides_one_way(doc: &impl ProjectRead, drawn: &LinkAnchor, source: &LinkAn
     let Some(marker) = markers.iter().find(|m| m.source_entity_id == source.entity_id && m.source_segment_index == source.segment_index) else {
         return Ok(false);
     };
-    let tolerance_mm = TOLERANCE.coincidence_mm + 2.0;
-    Ok((marker.position.x - point.x).hypot(marker.position.y - point.y) <= tolerance_mm)
+    Ok(marker_takes(doc, marker, &entity) && (marker.position.x - point.x).hypot(marker.position.y - point.y) <= REACH_MM)
 }
 
 /// Every entity an edit to `entity` propagates to (TS `lookup.ts` `linkedEntityComponent`): a

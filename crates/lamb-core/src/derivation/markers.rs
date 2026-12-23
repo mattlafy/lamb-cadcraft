@@ -7,6 +7,9 @@
 //!
 //! Crossing markers (LAMB T772): two vertical views whose cuts cross mark each other's lines on the
 //! upright where they cross, so a sloped ceiling in one links to the level line it meets in the other.
+//!
+//! Below markers (LAMB T771, §5b "Plans see down"): a plan marks each upright line of a vertical view
+//! that ends below its cut plane, a face it sees edge-on from above, on that view's cut line.
 
 use std::collections::HashSet;
 
@@ -26,10 +29,10 @@ use crate::geometry::intersect::{
     IntersectionHit, crossing_angle_deg, infinite_line_intersect, intersect_segment_with_infinite_line, intersect_segments, tangent_at_hit,
 };
 use crate::geometry::point::{add2, cross2, dot2, normalize2, sub2};
-use crate::geometry::polyline::{point_at_param, resolved_segments};
+use crate::geometry::polyline::{arc_from_bulge, closest_point_on_segment, point_at_param, resolved_segments};
 use crate::geometry::tolerance::TOLERANCE;
 use crate::geometry::transform2d::{world_to_local_dir2, world_to_local2};
-use crate::geometry::triangulate::polygon_area_signed;
+use crate::geometry::triangulate::{point_in_loop, polygon_area_signed};
 use crate::geometry::{Point2, Point3, ResolvedSegment};
 use crate::model::{DrawingLayer, Id, LineRole, Placement, resolve_entity_role};
 
@@ -42,7 +45,8 @@ pub enum MarkerShape {
     Circle,
     Ellipse2,
     Ellipse5,
-    /// A seen marker ([`compute_seen_markers_for_vertical_view`]); every other shape is a cut marker.
+    /// A seen marker ([`compute_seen_markers_for_vertical_view`], [`compute_below_markers_for_plan_view`]);
+    /// every other shape is a cut marker.
     Diamond,
 }
 
@@ -186,26 +190,8 @@ pub fn compute_markers_for_plan_view(doc: &impl ProjectRead, plan_view: &ViewRef
             let Some(poly) = entity.polyline.as_deref() else { continue };
             let segments = resolved_segments(poly);
             for seg in &segments {
-                let from_uz = vertical_local_to_uz(&other_view, seg.from);
-                let to_uz = vertical_local_to_uz(&other_view, seg.to);
-                let seg_uz = ResolvedSegment {
-                    index: seg.index,
-                    from: Point2 { x: from_uz.u, y: from_uz.z },
-                    to: Point2 { x: to_uz.u, y: to_uz.z },
-                    bulge: seg.bulge,
-                };
-                // A horizontal test segment at the cut elevation, padded well past this segment's
-                // own u-range so any crossing lands inside it.
-                let u_min = from_uz.u.min(to_uz.u);
-                let u_max = from_uz.u.max(to_uz.u);
-                let pad = 1f64.max(u_max - u_min);
-                let cut_test_seg = ResolvedSegment {
-                    index: 0,
-                    from: Point2 { x: u_min - pad, y: cut_elevation },
-                    to: Point2 { x: u_max + pad, y: cut_elevation },
-                    bulge: 0.0,
-                };
-                for hit in intersect_segments(&seg_uz, &cut_test_seg, INTERSECT_EPS) {
+                let seg_uz = segment_uz(&other_view, seg);
+                for hit in level_hits(&seg_uz, cut_elevation) {
                     let theta_deg = crossing_angle_deg(tangent_at_hit(&seg_uz, hit.t_a), Point2 { x: 1.0, y: 0.0 });
                     let u = hit.point.x;
                     let global_xy = Point2 { x: basis.origin_xy.x + u * basis.c_hat.x, y: basis.origin_xy.y + u * basis.c_hat.y };
@@ -224,6 +210,157 @@ pub fn compute_markers_for_plan_view(doc: &impl ProjectRead, plan_view: &ViewRef
                     });
                 }
             }
+        }
+    }
+    Ok(markers)
+}
+
+/// A segment of a vertical view with (u, z) as its x and y.
+fn segment_uz(view: &ViewRef<'_>, seg: &ResolvedSegment) -> ResolvedSegment {
+    let uz = |p: Point2| {
+        let Uz { u, z } = vertical_local_to_uz(view, p);
+        Point2 { x: u, y: z }
+    };
+    ResolvedSegment { from: uz(seg.from), to: uz(seg.to), ..*seg }
+}
+
+/// Where a segment in (u, z) crosses the height `z`.
+fn level_hits(seg: &ResolvedSegment, z: f64) -> Vec<IntersectionHit> {
+    // A horizontal test segment padded well past this segment's own u-range, so any crossing lands
+    // inside it.
+    let (u_min, u_max) = (seg.from.x.min(seg.to.x), seg.from.x.max(seg.to.x));
+    let pad = 1f64.max(u_max - u_min);
+    let level = ResolvedSegment { index: 0, from: Point2 { x: u_min - pad, y: z }, to: Point2 { x: u_max + pad, y: z }, bulge: 0.0 };
+    intersect_segments(seg, &level, INTERSECT_EPS)
+}
+
+/// How far a placed plan sees below its cut plane (LAMB T771, §5b "How far down").
+pub(super) struct SightBelow<'p> {
+    plan: ViewRef<'p>,
+    cut: f64,
+    floor: f64,
+    /// The floor of the next placed plan below; `None` when this is the lowest.
+    lower_floor: Option<f64>,
+    /// The plan's closed `seen` outlines, in its local space.
+    openings: Vec<Vec<ResolvedSegment>>,
+}
+
+impl<'p> SightBelow<'p> {
+    /// `None` for a view that is not a placed plan, or whose level is missing: with no floor drawn
+    /// there is nothing to measure the sight by.
+    pub(super) fn of(doc: &'p impl ProjectRead, plan: &ViewRef<'p>) -> Option<Self> {
+        let floor_of = |v: &ViewRef<'_>| match v.placement? {
+            Placement::Plan { level_id, .. } => doc.level(*level_id).map(|l| l.floor_elevation.value),
+            Placement::Vertical { .. } => None,
+        };
+        let (cut, floor) = (plan_cut_elevation(plan)?, floor_of(plan)?);
+        let below = |z: &f64| *z < floor - TOLERANCE.coincidence_mm;
+        let openings = doc
+            .entities(plan.id)
+            .filter(|e| doc.role_of(e) == LineRole::Seen)
+            .filter_map(|e| e.polyline.as_deref().filter(|p| p.closed).map(resolved_segments))
+            .collect();
+        Some(SightBelow {
+            plan: *plan,
+            cut,
+            floor,
+            lower_floor: doc.views().filter_map(|v| floor_of(&v)).filter(below).max_by(f64::total_cmp),
+            openings,
+        })
+    }
+
+    /// Whether the plan sees down to height `z` at `at` (its local space). A face that only reaches a
+    /// floor from below is hidden by it.
+    fn reaches(&self, z: f64, at: Point2) -> bool {
+        let above = |floor: f64| z > floor + TOLERANCE.coincidence_mm;
+        above(self.floor) || (self.lower_floor.is_none_or(above) && self.openings.iter().any(|o| outline_contains(o, at)))
+    }
+
+    /// The below markers `entity` of the vertical view `view` makes in the plan, the highest first, so
+    /// that where two faces of one line stand over each other the one on top is met first.
+    pub(super) fn markers_of(
+        &self,
+        doc: &impl ProjectRead,
+        view: &ViewRef<'_>,
+        basis: &VerticalBasis,
+        entity: &EntityRef<'_>,
+    ) -> Result<Vec<Marker>, String> {
+        if crossing_role(doc, entity).is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(poly) = entity.polyline.as_deref() else { return Ok(Vec::new()) };
+        let segments = resolved_segments(poly);
+        let mut found: Vec<(f64, Marker)> = Vec::new();
+        for seg in segments.iter().filter(|s| s.bulge == 0.0) {
+            let seg_uz = segment_uz(view, seg);
+            let theta_deg = crossing_angle_deg(sub2(seg_uz.to, seg_uz.from), Point2 { x: 1.0, y: 0.0 });
+            let (t, top) = if seg_uz.from.y > seg_uz.to.y { (0.0, seg_uz.from) } else { (1.0, seg_uz.to) };
+            if theta_deg < TOLERANCE.marker_circle_min_deg || top.y > self.cut || !level_hits(&seg_uz, self.cut).is_empty() {
+                continue;
+            }
+            let global_xy = Point2 { x: basis.origin_xy.x + top.x * basis.c_hat.x, y: basis.origin_xy.y + top.x * basis.c_hat.y };
+            let position = plan_global_to_local_xy(&self.plan, global_xy)?;
+            if !self.reaches(top.y, position) {
+                continue;
+            }
+            found.push((
+                top.y,
+                Marker {
+                    id: marker_id(self.plan.id, entity.id, seg.index, t),
+                    view_id: self.plan.id,
+                    source_entity_id: entity.id,
+                    source_view_id: view.id,
+                    source_segment_index: seg.index,
+                    source_segment_param: t,
+                    position,
+                    theta_deg,
+                    shape: MarkerShape::Diamond,
+                    filled: marker_filled(doc, entity.id, &segments, self.plan.id, point_at_param(seg, t)),
+                    assumed_z: false,
+                },
+            ));
+        }
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(found.into_iter().map(|(_, m)| m).collect())
+    }
+}
+
+/// Whether the closed outline `segments` holds `p`, on its boundary (within `coincidence_mm`) or inside.
+fn outline_contains(segments: &[ResolvedSegment], p: Point2) -> bool {
+    if segments.iter().any(|s| closest_point_on_segment(s, p).distance <= TOLERANCE.coincidence_mm) {
+        return true;
+    }
+    // `p` is further than the tolerance from every arc here, so chords that stay within half of it
+    // answer exactly.
+    let corners: Vec<Point2> = segments
+        .iter()
+        .flat_map(|s| {
+            let chords = arc_from_bulge(s.from, s.to, s.bulge).map_or(1, |arc| {
+                let half_step = (1.0 - TOLERANCE.coincidence_mm / (2.0 * arc.radius)).clamp(0.0, 1.0).acos();
+                (2.0 * s.bulge.abs().atan() / half_step).ceil().max(1.0) as usize
+            });
+            (0..chords).map(move |i| point_at_param(s, i as f64 / chords as f64))
+        })
+        .collect();
+    point_in_loop(&corners, p)
+}
+
+/// Below markers in a placed plan (LAMB T771, §5b "Plans see down"): one on a vertical view's cut line
+/// at every upright, straight `cut`/`seen` line of it whose upper end is under the plan's cut plane
+/// and in its sight ([`SightBelow`]). Its source param is that upper end, whose height a `seen` line
+/// linked there takes. Empty for any other view.
+pub fn compute_below_markers_for_plan_view(doc: &impl ProjectRead, plan_view: &ViewRef<'_>) -> Result<Vec<Marker>, String> {
+    let Some(plan) = doc.view(plan_view.id) else { return Ok(Vec::new()) };
+    let Some(sight) = SightBelow::of(doc, &plan) else { return Ok(Vec::new()) };
+    let mut markers = Vec::new();
+    for view in doc.views() {
+        if view.kind != ViewKind::Vertical || view.placement.is_none() {
+            continue;
+        }
+        let Some(host_view) = view.host_view_id().and_then(|h| doc.view(h)) else { continue };
+        let basis = vertical_basis(&view, &host_view)?;
+        for entity in doc.entities(view.id) {
+            markers.extend(sight.markers_of(doc, &view, &basis, &entity)?);
         }
     }
     Ok(markers)
@@ -323,11 +460,7 @@ pub fn compute_seen_markers_for_vertical_view(doc: &impl ProjectRead, view: &Vie
 /// crossing, the param along the segment, its z, and its angle to the upright in degrees. A line that
 /// runs along the upright has none.
 pub(super) fn upright_hits(view: &ViewRef<'_>, u: f64, seg: &ResolvedSegment) -> Vec<(f64, f64, f64)> {
-    let uz = |p: Point2| {
-        let Uz { u, z } = vertical_local_to_uz(view, p);
-        Point2 { x: u, y: z }
-    };
-    let seg = ResolvedSegment { from: uz(seg.from), to: uz(seg.to), ..*seg };
+    let seg = segment_uz(view, seg);
     let up = Point2 { x: 0.0, y: 1.0 };
     intersect_segment_with_infinite_line(&seg, Point2 { x: u, y: 0.0 }, Point2 { x: u, y: 1.0 }, INTERSECT_EPS)
         .into_iter()
@@ -371,13 +504,19 @@ pub fn compute_crossing_markers_for_vertical_view(doc: &impl ProjectRead, view: 
 }
 
 /// The markers a line in `view_id` links through: [`compute_markers_for_view`] plus an
-/// elevation's seen markers (LAMB T720, §5b; sections are deferred) and the crossing markers of a
-/// vertical view (LAMB T772): what a view draws, snaps to, links and reviews.
+/// elevation's seen markers (LAMB T720, §5b; sections are deferred), the crossing markers of a
+/// vertical view (LAMB T772) and a plan's below markers (LAMB T771): what a view draws, snaps to,
+/// links and reviews.
 pub fn compute_link_markers_for_view(doc: &impl ProjectRead, view_id: Id) -> Result<Vec<Marker>, String> {
     let mut markers = compute_markers_for_view(doc, view_id)?;
-    if let Some(view) = doc.view(view_id).filter(|v| v.kind == ViewKind::Vertical) {
-        markers.extend(compute_seen_markers_for_vertical_view(doc, &view)?);
-        markers.extend(compute_crossing_markers_for_vertical_view(doc, &view)?);
+    let Some(view) = doc.view(view_id) else { return Ok(markers) };
+    match view.kind {
+        ViewKind::Vertical => {
+            markers.extend(compute_seen_markers_for_vertical_view(doc, &view)?);
+            markers.extend(compute_crossing_markers_for_vertical_view(doc, &view)?);
+        }
+        ViewKind::Plan => markers.extend(compute_below_markers_for_plan_view(doc, &view)?),
+        ViewKind::Detail => {}
     }
     Ok(markers)
 }
@@ -1201,6 +1340,197 @@ mod vertical_cut_line_tests {
             let p = project(vec![plan(10, IDENTITY_TRANSFORM), sec(20, 100, (0.0, 0.0), (5000.0, 0.0)), sec(21, 110, a, b)]);
             assert!(marks(&p, 20)?.is_empty() && marks(&p, 21)?.is_empty(), "{a:?} {b:?}");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod below_marker_tests {
+    //! LAMB T771 (§5b "Plans see down"): a plan marks the upright faces under its cut plane.
+    use std::f64::consts::FRAC_PI_2;
+
+    use super::*;
+    use crate::geometry::polyline::line2;
+    use crate::geometry::transform2d::{IDENTITY_TRANSFORM, Transform2D};
+    use crate::geometry::{PolySegment, Polyline2};
+    use crate::model::{
+        AnyView, DrawingEntity, EntityGeometry, Field, Level, PlanView, Project, Provenance, VerticalIntent, VerticalView, empty_project,
+    };
+
+    const LOWER: Id = Id(10);
+    const UPPER: Id = Id(11);
+    const SEC: Id = Id(20);
+
+    fn at(x: f64, y: f64) -> Point2 {
+        Point2 { x, y }
+    }
+
+    fn ring(pts: &[(f64, f64)], bulge: f64) -> Polyline2 {
+        let to = |&(x, y): &(f64, f64)| PolySegment { to: at(x, y), bulge, corner_at_to: None };
+        Polyline2 { start: at(pts[0].0, pts[0].1), segments: pts[1..].iter().chain(&pts[..1]).map(to).collect(), closed: true }
+    }
+
+    fn ent(id: u64, view_id: Id, role: LineRole, geometry: Polyline2) -> DrawingEntity {
+        DrawingEntity {
+            id: Id(id),
+            view_id,
+            role,
+            layer_id: "layer-stair".into(),
+            geometry: EntityGeometry::Polyline { geometry },
+            color_override: None,
+            lineweight_override: None,
+            ai_origin: None,
+        }
+    }
+
+    /// Plans with floors at 0 and 3000, each cut 1000 up, and a section on y = 0 from x = 1000 to 4000
+    /// (local = (u, z), x = u + 1000) holding `lines`, numbered from 1; `outlines` are `seen` in the
+    /// upper plan.
+    fn project(lines: &[((f64, f64), (f64, f64))], outlines: Vec<Polyline2>) -> Project {
+        let mut p = empty_project(None);
+        for (id, level, floor, outlines) in [(LOWER, Id(5), 0.0, vec![]), (UPPER, Id(6), 3000.0, outlines)] {
+            let floor_elevation = Field { value: floor, provenance: Provenance::Defaulted { source_default_id: "test".into() } };
+            p.levels.push(Level { id: level, name: "L".into(), order: floor, floor_elevation });
+            p.views.push(AnyView::Plan(PlanView {
+                id,
+                name: "plan".into(),
+                entities: (100..).zip(outlines).map(|(i, o)| ent(i, id, LineRole::Seen, o)).collect(),
+                placement: Some(Placement::Plan { level_id: level, cut_elevation: floor + 1000.0, transform: IDENTITY_TRANSFORM }),
+            }));
+        }
+        let lines = (1..).zip(lines).map(|(i, &(a, b))| ent(i, SEC, LineRole::Seen, line2(at(a.0, a.1), at(b.0, b.1))));
+        p.views.push(AnyView::Vertical(VerticalView {
+            id: SEC,
+            name: "A-A".into(),
+            intent: VerticalIntent::Section,
+            entities: lines.collect(),
+            placement: Some(Placement::Vertical {
+                cut_line: line2(at(1000.0, 0.0), at(4000.0, 0.0)),
+                host_view_id: LOWER,
+                transform: IDENTITY_TRANSFORM,
+                flipped: None,
+            }),
+        }));
+        p
+    }
+
+    /// Source, position (rounded to a thousandth) and source param of each marker the upper plan links through.
+    fn marks(p: &Project) -> Result<Vec<(u64, f64, f64, f64)>, String> {
+        let round = |v: f64| (v * 1e3).round() / 1e3 + 0.0;
+        let all = compute_link_markers_for_view(p, UPPER)?;
+        assert!(all.iter().all(|m| m.shape == MarkerShape::Diamond && !m.assumed_z), "{all:?}");
+        Ok(all.iter().map(|m| (m.source_entity_id.0, round(m.position.x), round(m.position.y), m.source_segment_param)).collect())
+    }
+
+    /// Going down away from u = 500; the first is drawn downwards.
+    const RISERS: [((f64, f64), (f64, f64)); 3] =
+        [((500.0, 2850.0), (500.0, 2700.0)), ((800.0, 2550.0), (800.0, 2700.0)), ((1100.0, 2400.0), (1100.0, 2550.0))];
+
+    fn opening() -> Polyline2 {
+        ring(&[(1500.0, -500.0), (1900.0, -500.0), (1900.0, 500.0), (1500.0, 500.0)], 0.0)
+    }
+
+    #[test]
+    fn risers_show_through_a_closed_seen_outline_only() -> Result<(), String> {
+        // The first stands on the outline's edge, the third outside it.
+        let mut p = project(&RISERS, vec![opening()]);
+        assert_eq!(marks(&p)?, [(1, 1500.0, 0.0, 0.0), (2, 1800.0, 0.0, 1.0)]);
+        assert!(marks(&project(&RISERS, vec![]))?.is_empty(), "no outline");
+        let open = Polyline2 { closed: false, ..opening() };
+        assert!(marks(&project(&RISERS, vec![open]))?.is_empty(), "an open outline");
+        if let Some(AnyView::Plan(v)) = p.views.get_mut(1) {
+            v.entities[0].role = LineRole::Cut;
+        }
+        assert!(marks(&p)?.is_empty(), "a cut outline");
+        Ok(())
+    }
+
+    #[test]
+    fn a_counter_on_the_plans_floor_shows_without_an_outline() -> Result<(), String> {
+        let sides = [((200.0, 3000.0), (200.0, 3900.0)), ((800.0, 3900.0), (800.0, 3000.0)), ((200.0, 3900.0), (800.0, 3900.0))];
+        for outlines in [vec![], vec![opening()]] {
+            assert_eq!(marks(&project(&sides, outlines))?, [(1, 1200.0, 0.0, 1.0), (2, 1800.0, 0.0, 0.0)]);
+        }
+        // Beyond the drawn cut: the cut is an infinite line.
+        assert_eq!(marks(&project(&[((9000.0, 3000.0), (9000.0, 3900.0))], vec![]))?, [(1, 10_000.0, 0.0, 1.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn crossing_leaning_and_out_of_sight_uprights_give_no_diamond() -> Result<(), String> {
+        let round_all = ring(&[(-9000.0, -9000.0), (9000.0, -9000.0), (9000.0, 9000.0), (-9000.0, 9000.0)], 0.0);
+        for (what, a, b) in [
+            ("above the cut", (500.0, 4100.0), (500.0, 5000.0)),
+            ("leaning 10 in 100", (500.0, 3000.0), (590.0, 3900.0)),
+            ("under the lower plan's floor", (500.0, -900.0), (500.0, -100.0)),
+            ("up to the lower plan's floor", (500.0, -900.0), (500.0, 0.0)),
+        ] {
+            assert!(marks(&project(&[(a, b)], vec![round_all.clone()]))?.is_empty(), "{what}");
+        }
+        let hidden = project(&[((500.0, 2000.0), (500.0, 3000.0))], vec![]);
+        assert!(marks(&hidden)?.is_empty(), "a wall up to the floor from below");
+        for top in [4000.0, 5000.0] {
+            let p = project(&[((500.0, 3000.0), (500.0, top))], vec![]);
+            let shapes: Vec<_> = compute_link_markers_for_view(&p, UPPER)?.iter().map(|m| m.shape).collect();
+            assert_eq!(shapes, [MarkerShape::Circle], "up to {top}: only its cut marker");
+        }
+        // The lowest plan sees all the way down.
+        let pit = project(&[((500.0, -900.0), (500.0, -100.0))], vec![]);
+        assert!(compute_link_markers_for_view(&pit, LOWER)?.is_empty());
+        let mut pit = pit;
+        if let Some(AnyView::Plan(v)) = pit.views.first_mut() {
+            v.entities.push(ent(100, LOWER, LineRole::Seen, round_all));
+        }
+        assert_eq!(compute_link_markers_for_view(&pit, LOWER)?.len(), 1);
+        // No level, no floor to measure by.
+        let mut p = project(&[((500.0, 3000.0), (500.0, 3900.0))], vec![]);
+        p.levels.clear();
+        assert!(marks(&p)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_outlines_arcs_count_as_arcs() -> Result<(), String> {
+        // A circle of two half turns, centre (2000, 0), radius 500: as chords it would have no inside.
+        let circle = |bulge| ring(&[(1500.0, 0.0), (2500.0, 0.0)], bulge);
+        let riser = |x: f64| ((x - 1000.0, 2000.0), (x - 1000.0, 2500.0));
+        for bulge in [1.0, -1.0] {
+            let p = project(&[riser(1499.0), riser(1500.0), riser(2000.0), riser(2499.0), riser(2501.0)], vec![circle(bulge)]);
+            assert_eq!(marks(&p)?.iter().map(|m| m.0).collect::<Vec<_>>(), [2, 3, 4], "{bulge}");
+        }
+        for (x, y, inside) in [(2000.0, 499.0, true), (2000.0, -499.0, true), (2352.0, 352.0, true), (2355.0, 355.0, false), (2000.0, 501.0, false)] {
+            assert_eq!(outline_contains(&resolved_segments(&circle(1.0)), at(x, y)), inside, "({x}, {y})");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_turned_plan_and_a_flipped_section() -> Result<(), String> {
+        let t = Transform2D { origin_x: 1000.0, origin_y: 2000.0, rotation: FRAC_PI_2 };
+        let mut p = project(&RISERS, vec![]);
+        for v in &mut p.views {
+            match v {
+                AnyView::Plan(v) if v.id == UPPER => {
+                    if let Some(Placement::Plan { transform, .. }) = &mut v.placement {
+                        *transform = t;
+                    }
+                    let local: Vec<(f64, f64)> = [(1500.0, -500.0), (1900.0, -500.0), (1900.0, 500.0), (1500.0, 500.0)]
+                        .iter()
+                        .map(|&(x, y)| world_to_local2(&t, at(x, y)))
+                        .map(|q| (q.x, q.y))
+                        .collect();
+                    v.entities.push(ent(100, UPPER, LineRole::Seen, ring(&local, 0.0)));
+                }
+                AnyView::Vertical(v) => {
+                    if let Some(Placement::Vertical { flipped, .. }) = &mut v.placement {
+                        *flipped = Some(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // (1500, 0) and (1800, 0), turned a quarter about (1000, 2000).
+        assert_eq!(marks(&p)?, [(1, -2000.0, -500.0, 0.0), (2, -2000.0, -800.0, 1.0)]);
         Ok(())
     }
 }

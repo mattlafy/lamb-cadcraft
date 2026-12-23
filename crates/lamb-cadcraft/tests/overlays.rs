@@ -18,7 +18,8 @@ use lamb_core::derivation::read::ProjectRead;
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::polyline::line2;
 use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::model::{AnyView, EntityGeometry, Id, Project};
+use lamb_core::geometry::transform2d::{IDENTITY_TRANSFORM, world_to_local2};
+use lamb_core::model::{AnyView, EntityGeometry, Field, Id, Level, Placement, Project, Provenance};
 use lamb_core::persistence::files_to_project;
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -45,6 +46,41 @@ fn leveled_u_wall() -> Result<Drawing, Box<dyn std::error::Error>> {
             v.entities.push(level);
         }
     }
+    Ok(project_to_drawing(&project)?.0)
+}
+
+/// u-wall-two-sections with, in one section, a face standing on the plan's floor and ending 300 under
+/// its cut plane, for the plan to see from above (LAMB T771).
+fn plinth() -> Result<Drawing, Box<dyn std::error::Error>> {
+    let mut project = load("u-wall-two-sections")?;
+    let (level_id, cut) = project
+        .views
+        .iter()
+        .find_map(|v| match v {
+            AnyView::Plan(p) => match p.placement.as_ref()? {
+                Placement::Plan { cut_elevation, level_id, .. } => Some((*level_id, *cut_elevation)),
+                Placement::Vertical { .. } => None,
+            },
+            _ => None,
+        })
+        .ok_or("no placed plan")?;
+    // The fixture stores no levels, and a plan without a floor sees nothing below its cut.
+    let floor_elevation = Field { value: cut - 1000.0, provenance: Provenance::Defaulted { source_default_id: "test".into() } };
+    project.levels.push(Level { id: level_id, name: "L1".into(), order: 1.0, floor_elevation });
+    let v = project.views.iter_mut().find_map(|v| if let AnyView::Vertical(v) = v { Some(v) } else { None }).ok_or("no section")?;
+    let mut line = v.entities.first().ok_or("an empty section")?.clone();
+    line.id = Id(900_001);
+    let at = |z: f64| {
+        world_to_local2(
+            match &v.placement {
+                Some(Placement::Vertical { transform, .. }) => transform,
+                _ => &IDENTITY_TRANSFORM,
+            },
+            Point2 { x: 777.0, y: z },
+        )
+    };
+    line.geometry = EntityGeometry::Polyline { geometry: line2(at(cut - 900.0), at(cut - 300.0)) };
+    v.entities.push(line);
     Ok(project_to_drawing(&project)?.0)
 }
 
@@ -94,6 +130,23 @@ fn check_markers(name: &str, l: &DisplayList, markers: &[Marker], crossings: &[I
     for p in &l.prims {
         assert!(!(p.kind == Kind::Tris && p.len % 3 != 0), "{name}: whole triangles");
     }
+}
+
+/// A face below the plan's cut plane: a four-cornered outline as wide as it is high.
+fn check_plinth(opts: &Options) -> R {
+    let d = plinth()?;
+    let dp = DrawingProject::new(&d)?;
+    // Ids are the drawing's own handles, not the project's.
+    let plan = dp.document().views.iter().find(|v| matches!(v, AnyView::Plan(_))).map(AnyView::id).ok_or("no plan")?;
+    let markers = compute_link_markers_for_view(&dp, plan)?;
+    let m = markers.iter().find(|m| m.shape == MarkerShape::Diamond).ok_or("the plan does not see the face")?;
+    assert!(!m.filled);
+    let l = lamb_overlay(&d, &block(plan), opts);
+    check_markers("plinth", &l, &markers, &[]);
+    let ring = outlines(&l).into_iter().find(|(h, _)| *h == Handle(m.source_entity_id.0)).ok_or("no outline")?.1;
+    let (w, h) = extent(&ring);
+    assert!(ring.len() == 4 && (w - h).abs() < 1e-6, "{ring:?}");
+    Ok(())
 }
 
 #[test]
@@ -161,7 +214,7 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
             let crossings: Vec<Id> = compute_vertical_cut_lines_for_view(&dp, v.id()).iter().map(|c| c.source_view_id).collect();
             check_markers(name, &l, &markers, &crossings);
             let rings = outlines(&l);
-            for m in markers.iter().filter(|m| m.shape != MarkerShape::Circle) {
+            for m in markers.iter().filter(|m| matches!(m.shape, MarkerShape::Ellipse2 | MarkerShape::Ellipse5)) {
                 let want = if m.shape == MarkerShape::Ellipse2 { 2.0 } else { 5.0 };
                 let at = Vec2::new(m.position.x, m.position.y);
                 let (_, ring) = rings
@@ -175,6 +228,8 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
         }
     }
     assert!(ellipses > 0, "no fixture has an ellipse marker");
+
+    check_plinth(&opts)?;
 
     // Registered providers: render::overlays and osnap see them; registering twice is a no-op.
     register_providers()?;

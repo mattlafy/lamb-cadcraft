@@ -73,11 +73,8 @@ use cadcraft_doc::{Drawing, Entity, EntityKind, Handle};
 use cadcraft_engine::Session;
 use cadcraft_engine::travel::SelBox;
 use cadcraft_geom::Vec2;
-use lamb_core::derivation::linking::{find_auto_links, find_link_for_marker, link_still_coincides};
-use lamb_core::derivation::markers::{
-    Marker, MarkerShape, compute_crossing_markers_for_vertical_view, compute_link_markers_for_view, compute_markers_for_view,
-    compute_seen_markers_for_vertical_view,
-};
+use lamb_core::derivation::linking::{find_auto_links, find_link_for_marker, is_below_marker, link_still_coincides, marker_takes};
+use lamb_core::derivation::markers::{Marker, MarkerShape, compute_link_markers_for_view};
 use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewKind, ViewRef, view_ref};
 use lamb_core::derivation::travel::{FaceTravel, SegmentMove, index_past_connectors, travel_segment_move, travel_turned_faces};
 use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, point_at_param, resolved_segments, virtual_corner_entries};
@@ -192,6 +189,17 @@ pub(crate) fn entity_map(p: &DrawingProject<'_>) -> EntityMap {
 /// Entity id → layer over every view block.
 fn entity_layers(p: &DrawingProject<'_>) -> BTreeMap<Id, String> {
     p.views().flat_map(|v| p.entities(v.id).map(|e| (e.id, e.layer_id.to_owned())).collect::<Vec<_>>()).collect()
+}
+
+/// The entities that are `seen` (true) or `cut` (false); no other role crosses another view's plane.
+fn entity_seen(p: &DrawingProject<'_>) -> BTreeMap<Id, bool> {
+    let all = p.views().flat_map(|v| p.entities(v.id));
+    all.filter_map(|e| match p.role_of(&e) {
+        LineRole::Seen => Some((e.id, true)),
+        LineRole::Cut => Some((e.id, false)),
+        _ => None,
+    })
+    .collect()
 }
 
 fn host_of(v: &AnyView) -> Option<Id> {
@@ -595,7 +603,7 @@ impl ViewMarkers {
         let at = point_at_param(&seg, drawn.segment_param);
         let markers = self.of(p, entity.view_id)?;
         let marker = markers.iter().find(|m| m.source_entity_id == source.entity_id && m.source_segment_index == source.segment_index);
-        Ok(marker.is_some_and(|m| (m.position.x - at.x).hypot(m.position.y - at.y) <= marker_reach()))
+        Ok(marker.is_some_and(|m| marker_takes(p, m, &entity) && (m.position.x - at.x).hypot(m.position.y - at.y) <= marker_reach()))
     }
 }
 
@@ -825,11 +833,13 @@ fn marker_reach() -> f64 {
 /// The same-layer lines of `view` passing through marker `m`, the candidates for its link: one
 /// `(entity, nearest segment)` per line (a corner on the marker is one line). A `Reference` line is
 /// no candidate, and neither is an unaccepted AI line: it is a proposal, which drawing over erases.
+/// Nor is a line the marker does not take ([`marker_takes`]).
 pub(crate) fn lines_at_marker(p: &DrawingProject<'_>, view: Id, m: &Marker) -> Vec<(Id, usize)> {
     let Some(layer) = p.entity(m.source_entity_id).map(|e| e.layer_id.to_owned()) else { return Vec::new() };
     let reach = marker_reach();
     p.entities(view)
         .filter(|e| e.layer_id == layer && !is_proposal(e) && resolve_entity_role(p.layers(), e.role, e.layer_id) != LineRole::Reference)
+        .filter(|e| marker_takes(p, m, e))
         .filter_map(|e| {
             let nearest = resolved_segments(e.polyline.as_deref()?)
                 .iter()
@@ -852,17 +862,18 @@ fn marker_of<'m>(markers: &'m [Marker], b: &LinkAnchor) -> Option<&'m Marker> {
     })
 }
 
-/// More than one candidate for `m`: several lines through it, or (seen from the other side) a
-/// same-layer line of its source view crossing at the same point. A line of a different source view
+/// More than one candidate for a link of `line` through `m`: several lines through it, or (seen from
+/// the other side) a same-layer line of its source view that `line` could link to at the same point. A line of a different source view
 /// is not a rival: one plan line can meet two sections where their cut lines cross.
-fn ambiguous(p: &DrawingProject<'_>, view: Id, markers: &[Marker], m: &Marker) -> bool {
+fn ambiguous(p: &DrawingProject<'_>, line: &EntityRef<'_>, markers: &[Marker], m: &Marker) -> bool {
     let reach = marker_reach();
     let layer = p.entity(m.source_entity_id).map(|e| e.layer_id.to_owned());
-    lines_at_marker(p, view, m).len() > 1
+    lines_at_marker(p, line.view_id, m).len() > 1
         || markers.iter().any(|o| {
             o.source_entity_id != m.source_entity_id
                 && o.source_view_id == m.source_view_id
                 && (o.position.x - m.position.x).hypot(o.position.y - m.position.y) <= reach
+                && marker_takes(p, o, line)
                 && p.entity(o.source_entity_id).is_some_and(|e| Some(e.layer_id.to_owned()) == layer && !is_proposal(&e))
         })
 }
@@ -942,7 +953,7 @@ fn links_formed(p: &DrawingProject<'_>, id: Id, now: &str, widened: bool) -> Res
         found.retain(|r| {
             let Some(m) = marker_of(&markers, &r.b) else { return false };
             let settled = widened && (m.filled || p.entity(m.source_entity_id).is_some_and(|e| is_proposal(&e)));
-            !settled && !ambiguous(p, entity.view_id, &markers, m)
+            !settled && !ambiguous(p, &entity, &markers, m)
         });
     }
     Ok(found)
@@ -953,7 +964,9 @@ fn links_formed(p: &DrawingProject<'_>, id: Id, now: &str, widened: bool) -> Res
 /// reach of where a touched or removed entity of its view was; a crossing section's marker (LAMB
 /// T772) qualifies the same way. A seen marker (LAMB T720) also
 /// qualifies when its source is `new`: a new plan line makes no marker in its own view, so a line
-/// already in the elevation links when the plan segment it sees end-on is drawn after it. Nothing to
+/// already in the elevation links when the plan segment it sees end-on is drawn after it, and a `seen`
+/// plan line when the face below it is (LAMB T771). A plan's markers below its floor all qualify when a
+/// closed `seen` outline of it is new or touched, since that is what lets the plan see them. Nothing to
 /// do when the command created, touched and removed nothing.
 fn sweep_markers(
     before_entities: &EntityMap,
@@ -974,15 +987,16 @@ fn sweep_markers(
         if changed.is_empty() && new.is_empty() {
             return Ok(());
         }
+        let opened: BTreeSet<Id> = touched
+            .iter()
+            .chain(new)
+            .filter_map(|id| p.entity(*id))
+            .filter(|e| e.polyline.as_deref().is_some_and(|poly| poly.closed) && p.role_of(e) == LineRole::Seen)
+            .map(|e| e.view_id)
+            .collect();
         let mut lines = BTreeSet::new();
         for view in p.views() {
-            let mut markers: Vec<(Marker, bool)> =
-                compute_markers_for_view(&p, view.id).map_err(derivation_error)?.into_iter().map(|m| (m, false)).collect();
-            if view.kind == ViewKind::Vertical {
-                markers.extend(compute_seen_markers_for_vertical_view(&p, &view).map_err(derivation_error)?.into_iter().map(|m| (m, true)));
-                markers.extend(compute_crossing_markers_for_vertical_view(&p, &view).map_err(derivation_error)?.into_iter().map(|m| (m, false)));
-            }
-            for (m, seen) in markers {
+            for m in compute_link_markers_for_view(&p, view.id).map_err(derivation_error)? {
                 let was_there = || {
                     changed
                         .iter()
@@ -990,7 +1004,9 @@ fn sweep_markers(
                         .flat_map(|(_, segments)| segments)
                         .any(|seg| closest_point_on_segment(seg, m.position).distance <= marker_reach())
                 };
-                let sourced = touched.contains(&m.source_entity_id) || (seen && new.contains(&m.source_entity_id));
+                let sourced = touched.contains(&m.source_entity_id)
+                    || (m.shape == MarkerShape::Diamond && new.contains(&m.source_entity_id))
+                    || (opened.contains(&view.id) && is_below_marker(&p, &m));
                 if m.filled || !(sourced || was_there()) {
                     continue;
                 }
@@ -1014,6 +1030,7 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
     let before_views = before_project.document().views.clone();
     let before_links = before_project.document().links.clone();
     let before_layers = entity_layers(&before_project);
+    let before_seen = entity_seen(&before_project);
     drop(before_project);
 
     // 0: travel, before anything reads `after`.
@@ -1036,6 +1053,7 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
         let p = DrawingProject::new(after)?;
         let after_entities = entity_map(&p);
         let after_layers = entity_layers(&p);
+        let after_seen = entity_seen(&p);
         let touched_views = touched_views(&before_views, &p.document().views);
         let touched = |id: Id| match after_entities.get(&id) {
             None => false,
@@ -1043,6 +1061,8 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
                 touched_views.contains(view)
                     || before_entities.get(&id).is_none_or(|(bv, bp)| bv != view || bp != poly)
                     || before_layers.get(&id).is_some_and(|layer| after_layers.get(&id) != Some(layer))
+                    // A plan marks the faces below it for `seen` lines only (LAMB T771).
+                    || before_seen.get(&id).zip(after_seen.get(&id)).is_some_and(|(was, is)| was != is)
             }
         };
         let mut links = Vec::with_capacity(p.document().links.len());
