@@ -273,6 +273,8 @@ pub(crate) fn z_at(s: &Session, p: Vec2) -> f64 {
     let elevation = d.header.f64("ELEVATION", 0.0);
     let ap = s.pixel_size() * s.settings.pickbox.max(1.0) * 1.5;
     let space = s.space();
+    // A reading of what is drawn there, on a locked layer too, not a selection.
+    let _locked = crate::select::LockedPicking::allow(true);
     crate::select::pick(d, &space, p, ap)
         .and_then(|h| d.entity(h))
         .and_then(|e| entity_z(e, p))
@@ -1044,7 +1046,7 @@ impl Interactive for ListM {
         Ok(Step::Continue)
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        self.sel.prompt()
+        self.sel.prompt().takes_locked()
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         match self.sel.feed(s, &i)? {
@@ -1254,7 +1256,7 @@ impl Interactive for AreaM {
             };
         }
         if self.object {
-            return Prompt::new(format!("{}Select objects", self.mode_prefix()), Accept::SELECT);
+            return Prompt::new(format!("{}Select objects", self.mode_prefix()), Accept::SELECT).takes_locked();
         }
         if self.length {
             return length_prompt();

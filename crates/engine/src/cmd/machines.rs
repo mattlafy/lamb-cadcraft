@@ -130,12 +130,14 @@ pub struct SelectRun {
     single: Option<&'static str>,
     /// Stay active after each pick, until Enter or Esc (LAYOFF).
     repeat: bool,
+    /// Objects on locked layers can be picked ([`Prompt::takes_locked`]).
+    locked: bool,
     sel: SelectPhase,
 }
 
 impl SelectRun {
     pub fn new(id: &'static str, name: &'static str) -> Self {
-        SelectRun { id, name, single: None, repeat: false, sel: SelectPhase::default() }
+        SelectRun { id, name, single: None, repeat: false, locked: false, sel: SelectPhase::default() }
     }
     /// Pick one object, with a command-specific prompt.
     pub fn single(id: &'static str, name: &'static str, msg: &'static str) -> Self {
@@ -145,6 +147,11 @@ impl SelectRun {
     /// turns off the layer of every object picked, one after another, in one command.
     pub fn repeat(id: &'static str, name: &'static str, msg: &'static str) -> Self {
         SelectRun { single: Some(msg), repeat: true, ..SelectRun::new(id, name) }
+    }
+    /// Objects on locked layers can be picked: the command acts on their layer, not on them.
+    pub fn takes_locked(mut self) -> Self {
+        self.locked = true;
+        self
     }
     fn run(&self, s: &mut Session, hs: &[Handle]) -> Result<()> {
         let spec = super::find_command(self.id).ok_or_else(|| EngineError::UnknownCommand(self.id.into()))?;
@@ -184,11 +191,12 @@ impl Interactive for SelectRun {
         Ok(Step::Continue)
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        match self.single {
+        let p = match self.single {
             // A repeating run keeps asking for the next object, whatever selection keywords were typed.
             Some(msg) if self.repeat || !self.sel.removing => Prompt::new(msg, Accept::SELECT),
             _ => self.sel.prompt(),
-        }
+        };
+        if self.locked { p.takes_locked() } else { p }
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         // A repeating run acts on each pick and prompts again; Enter (or Esc) ends it.

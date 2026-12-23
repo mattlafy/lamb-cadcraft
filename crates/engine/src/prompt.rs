@@ -139,6 +139,10 @@ pub struct Prompt {
     /// ([`crate::Session::parse_typed_displacement`]); a picked one is the world point it is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub displacement: bool,
+    /// A pick here may take an object on a locked layer, which the two-state layer rule keeps every
+    /// other prompt from doing ([`crate::layer_rule`], LAMB fork patch 67).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub takes_locked: bool,
 }
 
 /// Parse `@distance<angle` (relative polar), returning `(distance, angle in radians)`. The
@@ -249,6 +253,11 @@ impl Prompt {
     /// Accept deferred tangent/perpendicular snaps (the `deferred` field).
     pub fn deferred(mut self) -> Self {
         self.deferred = true;
+        self
+    }
+    /// Objects on locked layers may be picked here (the `takes_locked` field).
+    pub fn takes_locked(mut self) -> Self {
+        self.takes_locked = true;
         self
     }
     /// The keywords follow the message without "or" (the `options_only` field).

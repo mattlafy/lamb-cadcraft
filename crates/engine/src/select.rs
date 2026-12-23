@@ -1290,21 +1290,64 @@ pub(crate) fn on_frozen_layer(frozen: &[String], e: &Entity) -> bool {
 }
 
 /// The last object of `store`, in draw order, that is not on one of the layers in `frozen`, the
-/// layers frozen in the layout viewport the selection is made through: what the Last option
-/// takes there. With no such layers it is the last object, whether the drawing shows it or not.
+/// layers frozen in the layout viewport the selection is made through, nor on a locked layer
+/// ([`LockedLayers`]): what the Last option takes there. With no such layers it is the last
+/// object, whether the drawing shows it or not.
 /// A proxy is passed over: no selection takes one in ([`kept_as_read`]); nor a layout's own viewport ([`is_sheet_viewport`]).
-pub(crate) fn last_in(store: &cadcraft_doc::EntityStore, space: &Space, frozen: &[String]) -> Option<Handle> {
-    store.iter_rev().find(|e| !kept_as_read(&e.kind) && !is_sheet_viewport(space, e) && !on_frozen_layer(frozen, e)).map(|e| e.handle)
+pub(crate) fn last_in(d: &Drawing, space: &Space, frozen: &[String]) -> Option<Handle> {
+    let locked = LockedLayers::of(d);
+    d.space(space)?
+        .iter_rev()
+        .find(|e| !kept_as_read(&e.kind) && !is_sheet_viewport(space, e) && !on_frozen_layer(frozen, e) && !locked.hold(e))
+        .map(|e| e.handle)
 }
 
-/// Whether a selection can take `e`: the drawing shows it ([`Drawing::is_visible`]), it is not
+/// The locked layers whose objects the selection under way leaves out (LAMB fork patch 67): every
+/// one under the two-state layer rule ([`crate::layer_rule`]), none without it or at a prompt that
+/// takes them ([`LockedPicking`]). Read from the layer table once per selection.
+pub(crate) struct LockedLayers<'a>(Vec<&'a str>);
+
+impl<'a> LockedLayers<'a> {
+    pub(crate) fn of(d: &'a Drawing) -> Self {
+        if !crate::layer_rule::two_state() || LOCKED_PICKABLE.with(std::cell::Cell::get) {
+            return Self(Vec::new());
+        }
+        Self(d.layers.iter().filter(|l| l.locked).map(|l| l.name.as_str()).collect())
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Whether `e` itself is on one of them. What a block draws on one does not count.
+    pub(crate) fn hold(&self, e: &Entity) -> bool {
+        self.0.iter().any(|l| l.eq_ignore_ascii_case(&e.common.layer))
+    }
+}
+
+/// What one selection can take: [`selectable`] for each object, with the locked layers read once.
+pub(crate) struct Taking<'a> {
+    d: &'a Drawing,
+    space: &'a Space,
+    frozen: &'a [String],
+    locked: LockedLayers<'a>,
+}
+
+impl<'a> Taking<'a> {
+    pub(crate) fn new(d: &'a Drawing, space: &'a Space, frozen: &'a [String]) -> Self {
+        Taking { d, space, frozen, locked: LockedLayers::of(d) }
+    }
+    pub(crate) fn takes(&self, e: &Entity) -> bool {
+        selectable(self.d, self.space, e, self.frozen) && !self.locked.hold(e)
+    }
+}
+
+/// Whether a selection can take `e`, locked layers aside ([`Taking`] is the whole test): the drawing shows it ([`Drawing::is_visible`]), it is not
 /// on one of the layers in `frozen`, the layers frozen in the layout viewport the selection is
 /// made through ([`crate::DocState::viewport_frozen`]; empty anywhere else), and commands can
 /// edit it. A viewport shows model space, so `frozen` goes with a selection in model space only.
 /// A layout's own viewport (id 1) is neither drawn nor selected ([`is_sheet_viewport`]). A proxy (or
 /// another record CADCraft keeps as it was read) is drawn and snapped to, but never
 /// selected: commands can't edit it, and saving writes its record as it was read.
-pub(crate) fn selectable(d: &Drawing, space: &Space, e: &Entity, frozen: &[String]) -> bool {
+fn selectable(d: &Drawing, space: &Space, e: &Entity, frozen: &[String]) -> bool {
     d.is_visible(e)
         && !on_frozen_layer(frozen, e)
         && (!kept_as_read(&e.kind) || (proxies_pickable() && is_drawn_proxy(&e.kind)))
@@ -1321,6 +1364,7 @@ pub(crate) fn is_sheet_viewport(space: &Space, e: &Entity) -> bool {
 
 thread_local! {
     static PROXIES_PICKABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCKED_PICKABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the selection under way may take a proxy ([`ProxyPicking`]).
@@ -1348,6 +1392,22 @@ impl ProxyPicking {
 impl Drop for ProxyPicking {
     fn drop(&mut self) {
         PROXIES_PICKABLE.with(|c| c.set(self.0));
+    }
+}
+
+/// While it lives, selections take objects on locked layers, or leave them out, as the prompt being
+/// answered says ([`crate::Prompt::takes_locked`]).
+pub(crate) struct LockedPicking(bool);
+
+impl LockedPicking {
+    pub(crate) fn allow(on: bool) -> Self {
+        Self(LOCKED_PICKABLE.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for LockedPicking {
+    fn drop(&mut self) {
+        LOCKED_PICKABLE.with(|c| c.set(self.0));
     }
 }
 
@@ -1660,9 +1720,10 @@ pub(crate) fn pick_scanning(
     // candidate, from whichever of the readings below asks.
     let view = std::cell::RefCell::new(ViewportBounds::new(frozen));
     let _cache = hit_geom_cache::scope(d, frozen);
+    let taking = Taking::new(d, space, frozen);
     let hit = |e: &Entity, known: Option<Bounds2>| {
         let view = &mut *view.borrow_mut();
-        selectable(d, space, e, frozen)
+        taking.takes(e)
             && (is_infinite(e) || touch_box_in(d, e, known, view).expand(aperture).intersects(&probe))
             && entity_distance_in(d, e, view, p, aperture / 4.0, aperture) <= aperture
     };
@@ -1713,9 +1774,10 @@ pub fn pick_all_in(d: &Drawing, space: &Space, frozen: &[String], p: Vec2, apert
     let Some(cands) = candidates(d, space, &ix, &probe.expand(aperture), true, true) else { return Vec::new() };
     let mut view = ViewportBounds::new(frozen);
     let _cache = hit_geom_cache::scope(d, frozen);
+    let taking = Taking::new(d, space, frozen);
     cands
         .filter(|(e, known)| {
-            selectable(d, space, e, frozen)
+            taking.takes(e)
                 && (is_infinite(e) || touch_box_in(d, e, *known, &mut view).expand(aperture).intersects(&probe))
                 && entity_distance_in(d, e, &mut view, p, aperture / 4.0, aperture) <= aperture
         })
@@ -1767,10 +1829,8 @@ pub(crate) fn select_window_with(
     let tol = window_tol(&bx);
     let _cache = hit_geom_cache::scope(d, frozen);
     let mut view = ViewportBounds::new(frozen);
-    cands
-        .filter(|(e, known)| selectable(d, space, e, frozen) && in_window_in(d, e, *known, &mut view, &bx, crossing, tol))
-        .map(|(e, _)| e.handle)
-        .collect()
+    let taking = Taking::new(d, space, frozen);
+    cands.filter(|(e, known)| taking.takes(e) && in_window_in(d, e, *known, &mut view, &bx, crossing, tol)).map(|(e, _)| e.handle).collect()
 }
 
 /// The tessellation tolerance window and crossing tests use for a box.
@@ -2026,10 +2086,11 @@ fn fence_hits_with(
     let Some(cands) = candidates(d, space, ix, &probe, true, false) else { return Vec::new() };
     let _cache = hit_geom_cache::scope(d, frozen);
     let mut view = ViewportBounds::new(frozen);
+    let taking = Taking::new(d, space, frozen);
     let mut out = Vec::new();
     for (e, known) in cands {
         // Infinite objects have no useful bounds; like window selection, test their geometry directly.
-        if !selectable(d, space, e, frozen) || (!is_infinite(e) && !touch_box_in(d, e, known, &mut view).intersects(&probe)) {
+        if !taking.takes(e) || (!is_infinite(e) && !touch_box_in(d, e, known, &mut view).intersects(&probe)) {
             continue;
         }
         let polys = selection_polylines(d, e, &mut view, tol);
@@ -2080,10 +2141,11 @@ fn polygon_hits(d: &Drawing, space: &Space, frozen: &[String], poly: &[Vec2], cr
         poly.windows(2).filter_map(|w| Some(Line::new(*w.first()?, *w.get(1)?))).chain(poly.last().map(|l| Line::new(*l, *first))).collect();
     let _cache = hit_geom_cache::scope(d, frozen);
     let mut view = ViewportBounds::new(frozen);
+    let taking = Taking::new(d, space, frozen);
     let mut out = Vec::new();
     for (e, known) in cands {
         let infinite = is_infinite(e);
-        if !selectable(d, space, e, frozen) || (infinite && !crossing) {
+        if !taking.takes(e) || (infinite && !crossing) {
             continue;
         }
         let eb = if crossing { touch_box_in(d, e, known, &mut view) } else { bounds_in(d, e, known, &mut view) };
@@ -2133,7 +2195,8 @@ pub fn select_group(d: &Drawing, space: &Space, name: &str) -> Option<Vec<Handle
 pub fn select_group_in(d: &Drawing, space: &Space, frozen: &[String], name: &str) -> Option<Vec<Handle>> {
     let g = d.groups.iter().find(|g| g.name.eq_ignore_ascii_case(name.trim()))?;
     let store = d.space(space)?;
-    Some(g.members.iter().copied().filter(|h| store.get(*h).is_some_and(|e| selectable(d, space, e, frozen))).collect())
+    let taking = Taking::new(d, space, frozen);
+    Some(g.members.iter().copied().filter(|h| store.get(*h).is_some_and(|e| taking.takes(e))).collect())
 }
 
 /// A selection mode typed at "Select objects", collecting its points before it selects.
