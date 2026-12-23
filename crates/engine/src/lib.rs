@@ -32,6 +32,7 @@ mod guard;
 pub mod idle_pick;
 pub mod keyboard;
 pub mod launch_defaults;
+pub mod layer_rule;
 pub mod lisp;
 pub mod mtext_edit;
 pub mod panes;
