@@ -756,7 +756,7 @@ impl Session {
         crate::guard::tests::panic_if_armed();
         cmd::groups::after_command(self, before);
         cmd::constraints::after_command(self, before, ok);
-        assoc::after_command_with_scale(self, before, uid, scale_xy.as_ref());
+        assoc::after_command_with_scale(self, before, uid, scale_xy.as_ref(), ok);
     }
 
     fn resume_suspended(&mut self) {

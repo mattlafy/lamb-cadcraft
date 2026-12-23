@@ -848,3 +848,24 @@ fn reserved_user_hatch_cannot_be_shadowed_by_a_custom_pattern() {
     assert!(!cadcraft_engine::pattern_choices_in(drawing).iter().any(|p| is_user_pattern(&p.name)));
     assert!(!cadcraft_engine::pattern_choices().iter().any(|p| is_user_pattern(&p.name)));
 }
+
+/// LAMB (fork, T564): with HATCHENFORCE on the Associative box is ticked whatever HPASSOC says, and
+/// a hatch that is not associative yet is not changed by opening it.
+#[test]
+fn hatch_enforcement_ticks_the_associative_box() {
+    let (mut app, rect) = app_with_rect();
+    app.session.execute("setvar", &json!({"name": "HPASSOC", "value": 0})).unwrap();
+    app.session.execute("hatch", &json!({"handles": [rect.hex()]})).unwrap();
+    let hatch = app.session.doc().unwrap().model.iter().find(|e| matches!(e.kind, EntityKind::Hatch(_))).unwrap().handle;
+    app.session.settings.hatch_enforce = true;
+    open_create(&mut app, false);
+    app.ui.dialog = Some("hatch".into());
+    frames(&mut app);
+    assert!(app.hatch_dlg.as_ref().unwrap().fill.associative);
+    let st = app.session.state().unwrap();
+    app.hatch_dlg = edit_state(&st.doc, st.uid, vec![hatch]);
+    app.ui.dialog = Some("hatch".into());
+    frames(&mut app);
+    let dlg = app.hatch_dlg.as_ref().unwrap();
+    assert!(!dlg.fill.associative && ok_call(dlg).is_none());
+}

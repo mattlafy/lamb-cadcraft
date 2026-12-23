@@ -618,3 +618,240 @@ fn thin_walled_region_hatch_keeps_its_hole_on_move() {
     assert!(close(shoelace(&outline(island)).abs(), 999.9 * 999.9));
     assert!(close(area(&hh), expected), "area {}", area(&hh));
 }
+
+// ---------------- HATCHENFORCE (LAMB T564) ----------------
+
+fn enforced() -> Session {
+    let mut s = Session::new();
+    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 1 })).unwrap();
+    s
+}
+
+fn present(s: &Session, h: &str) -> bool {
+    s.doc().unwrap().entity(Handle::parse_hex(h).unwrap()).is_some()
+}
+
+/// The lines said since `from`.
+fn said(s: &Session, from: usize) -> Vec<String> {
+    s.log.iter().skip(from).filter(|l| l.contains("atch")).cloned().collect()
+}
+
+/// The model without the handles' order: what one Undo has to bring back.
+fn model(s: &Session) -> Vec<(String, EntityKind)> {
+    s.doc().unwrap().model.iter().map(|e| (e.handle.hex(), e.kind.clone())).collect()
+}
+
+fn new_hatches(s: &Session, but: &str) -> Vec<Hatch> {
+    let hs = s.doc().unwrap().model.iter().filter(|e| e.handle.hex() != but);
+    hs.filter_map(|e| if let EntityKind::Hatch(h) = &e.kind { Some(h.clone()) } else { None }).collect()
+}
+
+#[test]
+fn enforce_is_off_until_turned_on_and_is_a_saved_preference() {
+    let mut s = Session::new();
+    assert_eq!(s.execute("options", &json!({})).unwrap()["HATCHENFORCE"], json!(0));
+    assert_eq!(s.execute("options", &json!({ "HATCHENFORCE": 1 })).unwrap()["HATCHENFORCE"], json!(1));
+    assert!(s.execute("options", &json!({ "HATCHENFORCE": 2 })).is_err());
+    assert_eq!(s.execute("options", &json!({ "reset": true })).unwrap()["HATCHENFORCE"], json!(0));
+}
+
+#[test]
+fn enforce_makes_every_new_hatch_associative_and_says_so_once() {
+    let mut s = enforced();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [4, 2] })).unwrap());
+    let from = s.log.len();
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r], "associative": false })).unwrap());
+    assert!(hatch(&s, &h).associative);
+    assert_eq!(said(&s, from), ["HATCHENFORCE is on: the hatch stays associative."]);
+    // HATCHEDIT's Disassociate is refused with the same words; its other changes stand.
+    let from = s.log.len();
+    s.execute("hatchedit", &json!({ "handles": [h.clone()], "associative": false, "scale": 3 })).unwrap();
+    let hh = hatch(&s, &h);
+    assert!(hh.associative && hh.scale == 3.0);
+    assert_eq!(said(&s, from), ["HATCHENFORCE is on: the hatch stays associative."]);
+    // HPASSOC 0, asked for at the prompt.
+    s.execute("setvar", &json!({ "name": "HPASSOC", "value": 0 })).unwrap();
+    s.execute("rectang", &json!({ "p1": [10, 0], "p2": [14, 2] })).unwrap();
+    s.cmdline("-hatch").unwrap();
+    s.cmdline("11,1").unwrap();
+    s.cmdline("").unwrap();
+    assert!(new_hatches(&s, &h).iter().all(|x| x.associative && !x.loops[0].sources.is_empty()));
+    assert_eq!(new_hatches(&s, &h).len(), 1);
+}
+
+#[test]
+fn enforce_matchprop_from_an_unbound_hatch_keeps_the_target_bound() {
+    let mut s = Session::new();
+    let a = handle(&s.execute("rectang", &json!({ "p1": [20, 0], "p2": [24, 2] })).unwrap());
+    let from = handle(&s.execute("hatch", &json!({ "handles": [a], "associative": false, "scale": 5 })).unwrap());
+    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 1 })).unwrap();
+    let (_, h) = square_of_lines(&mut s);
+    s.execute("matchprop", &json!({ "source": from.clone(), "targets": [h.clone()] })).unwrap();
+    let hh = hatch(&s, &h);
+    assert!(hh.associative && hh.scale == 5.0 && hh.loops[0].sources.len() == 4);
+    assert!(!hatch(&s, &from).associative, "a hatch that was unbound before is left alone");
+}
+
+#[test]
+fn enforce_puts_back_a_hatch_moved_without_its_boundary() {
+    let mut s = enforced();
+    let (ls, h) = square_of_lines(&mut s);
+    let other = line(&mut s, [50.0, 0.0], [60.0, 0.0]);
+    let was = hatch(&s, &h);
+    let before = model(&s);
+    let from = s.log.len();
+    s.execute("move", &json!({ "handles": [h.clone(), other.clone()], "delta": [0, 30] })).unwrap();
+    assert_eq!(hatch(&s, &h), was);
+    assert_ne!(model(&s), before, "the line did move");
+    assert_eq!(said(&s, from), [format!("Hatch {h}: a hatch cannot leave its boundary.")]);
+    s.execute("u", &json!({})).unwrap();
+    assert_eq!(model(&s), before);
+    // Turned, scaled or lifted alone: the same.
+    s.execute("rotate", &json!({ "handles": [h.clone()], "base": [0, 0], "angle": 30 })).unwrap();
+    s.execute("scale", &json!({ "handles": [h.clone()], "base": [0, 0], "factor": 2 })).unwrap();
+    s.execute("change", &json!({ "handles": [h.clone()], "elevation": 7 })).unwrap();
+    assert_eq!(hatch(&s, &h), was);
+    // Together with its boundary it goes, and stays linked.
+    let mut all = ls.clone();
+    all.push(h.clone());
+    s.execute("change", &json!({ "handles": all.clone(), "elevation": 7 })).unwrap();
+    let hh = hatch(&s, &h);
+    assert!(hh.associative && hh.elevation == 7.0 && sorted_sources(&hh) == sorted_sources(&was));
+    s.execute("move", &json!({ "handles": all, "delta": [20, 0] })).unwrap();
+    let hh = hatch(&s, &h);
+    assert!(hh.associative && bounds(&hh).min.dist(Vec2::new(20.0, 0.0)) < 1e-6);
+}
+
+#[test]
+fn enforce_deletes_a_hatch_with_its_boundary_and_one_undo_brings_both_back() {
+    let mut s = enforced();
+    let (ls, h) = square_of_lines(&mut s);
+    let before = model(&s);
+    let from = s.log.len();
+    s.execute("erase", &json!({ "handles": ls.clone() })).unwrap();
+    assert!(!present(&s, &h));
+    assert_eq!(said(&s, from), [format!("Hatch {h}: its boundary is gone, so it was deleted.")]);
+    s.execute("u", &json!({})).unwrap();
+    assert_eq!(model(&s), before);
+    s.execute("redo", &json!({})).unwrap();
+    assert!(!present(&s, &h) && s.doc().unwrap().model.is_empty());
+    s.execute("u", &json!({})).unwrap();
+    // Opened instead of erased; the hatch was selected.
+    s.set_selection(vec![Handle::parse_hex(&h).unwrap()]);
+    s.execute("move", &json!({ "handles": [ls[2].clone()], "delta": [0, 5] })).unwrap();
+    assert!(!present(&s, &h) && s.selection().is_empty());
+    s.execute("u", &json!({})).unwrap();
+    assert_eq!(model(&s), before);
+    // The hatch erased itself: nothing to say, nothing else goes.
+    let from = s.log.len();
+    s.execute("erase", &json!({ "handles": [h] })).unwrap();
+    assert_eq!(s.doc().unwrap().model.len(), 4);
+    assert!(said(&s, from).is_empty());
+}
+
+#[test]
+fn enforce_undo_of_an_edit_made_while_off_is_left_alone() {
+    let mut s = Session::new();
+    let (ls, h) = square_of_lines(&mut s);
+    s.execute("hatchedit", &json!({ "handles": [h.clone()], "associative": false })).unwrap();
+    s.execute("erase", &json!({ "handles": ls })).unwrap();
+    s.execute("u", &json!({})).unwrap();
+    s.execute("u", &json!({})).unwrap();
+    assert!(hatch(&s, &h).associative);
+    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 1 })).unwrap();
+    s.execute("redo", &json!({ "count": 2 })).unwrap();
+    assert!(!hatch(&s, &h).associative, "redo gives what was there");
+}
+
+#[test]
+fn enforce_says_one_line_for_several_hatches() {
+    let mut s = enforced();
+    let mut rs = Vec::new();
+    for x in [0, 10, 20] {
+        let r = handle(&s.execute("rectang", &json!({ "p1": [x, 0], "p2": [x + 4, 2] })).unwrap());
+        s.execute("hatch", &json!({ "handles": [r.clone()] })).unwrap();
+        rs.push(r);
+    }
+    let from = s.log.len();
+    s.execute("erase", &json!({ "handles": rs })).unwrap();
+    assert!(s.doc().unwrap().model.is_empty());
+    assert_eq!(said(&s, from), ["3 hatches: their boundaries are gone, so they were deleted."]);
+}
+
+#[test]
+fn enforce_still_fills_an_erased_island() {
+    let mut s = enforced();
+    s.execute("rectang", &json!({ "p1": [0, 0], "p2": [20, 20] })).unwrap();
+    let c = handle(&s.execute("circle", &json!({ "center": [10, 10], "radius": 2 })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "points": [[1, 1]] })).unwrap());
+    s.execute("erase", &json!({ "handles": [c] })).unwrap();
+    let hh = hatch(&s, &h);
+    assert!(hh.associative && hh.loops.len() == 1 && close(area(&hh), 400.0));
+}
+
+#[test]
+fn enforce_draws_a_boundary_for_a_hatch_copied_or_pasted_without_one() {
+    let mut s = enforced();
+    s.execute("layer.new", &json!({ "name": "FILL", "current": true })).unwrap();
+    s.execute("rectang", &json!({ "p1": [0, 0], "p2": [20, 20] })).unwrap();
+    s.execute("circle", &json!({ "center": [10, 10], "radius": 2 })).unwrap();
+    let h = handle(&s.execute("hatch", &json!({ "points": [[1, 1]] })).unwrap());
+    s.execute("layer.current", &json!({ "name": "0" })).unwrap();
+    let before = model(&s);
+    s.execute("copy", &json!({ "handles": [h.clone()], "delta": [30, 0] })).unwrap();
+    assert_eq!(model(&s).len(), before.len() + 3, "the copy and a polyline for each of its two loops");
+    let copy = new_hatches(&s, &h).remove(0);
+    assert!(copy.associative && close(area(&copy), area(&hatch(&s, &h))));
+    for l in &copy.loops {
+        let e = s.doc().unwrap().entity(l.sources[0]).unwrap().clone();
+        assert_eq!(e.common.layer, "FILL");
+        assert!(matches!(&e.kind, EntityKind::LwPolyline(p) if p.closed && p.vertices == l.vertices));
+    }
+    s.execute("u", &json!({})).unwrap();
+    assert_eq!(model(&s), before);
+    s.execute("copyclip", &json!({ "handles": [h.clone()] })).unwrap();
+    s.execute("pasteclip", &json!({ "at": [100, 100] })).unwrap();
+    let pasted = new_hatches(&s, &h).remove(0);
+    assert!(pasted.associative && pasted.loops.iter().all(|l| l.sources.len() == 1));
+    assert_eq!(model(&s).len(), before.len() + 3);
+}
+
+#[test]
+fn enforce_links_an_exploded_block_hatch_to_what_came_with_it() {
+    let mut s = enforced();
+    let (mut ls, h) = square_of_lines(&mut s);
+    ls.push(h.clone());
+    // With its lines: linked to the lines, no boundary drawn. Alone: a boundary is drawn.
+    for (name, hs, extra) in [("ALL", ls.clone(), 0), ("FILL", vec![h.clone()], 1)] {
+        s.execute("block", &json!({ "name": name, "base": [0, 0], "handles": hs.clone(), "keep": "retain" })).unwrap();
+        let n = s.doc().unwrap().model.len();
+        let i = handle(&s.execute("insert", &json!({ "name": name, "at": [40, 0] })).unwrap());
+        s.execute("explode", &json!({ "handles": [i] })).unwrap();
+        assert_eq!(s.doc().unwrap().model.len(), n + hs.len() + extra, "{name}");
+        let x = new_hatches(&s, &h).remove(0);
+        assert!(x.associative && close(area(&x), 100.0), "{name}");
+        assert_eq!(x.loops[0].sources.len(), if extra == 0 { 4 } else { 1 }, "{name}");
+        // A definition is not drawn in.
+        assert_eq!(s.doc().unwrap().block(name).unwrap().entities.len(), hs.len(), "{name}");
+        s.execute("u", &json!({})).unwrap();
+        s.execute("u", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().model.len(), n);
+    }
+}
+
+#[test]
+fn enforce_holds_for_lisp_entdel_and_at_the_prompt() {
+    let mut s = enforced();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [4, 2] })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [&r] })).unwrap());
+    let before = model(&s);
+    s.cmdline(&format!(r#"(entdel (handent "{r}"))"#)).unwrap();
+    assert!(!present(&s, &h));
+    s.execute("u", &json!({})).unwrap();
+    assert_eq!(model(&s), before);
+    s.set_selection(vec![Handle::parse_hex(&h).unwrap()]);
+    for t in ["move", "0,0", "5,5"] {
+        s.cmdline(t).unwrap();
+    }
+    assert_eq!(model(&s), before);
+}

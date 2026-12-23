@@ -8,6 +8,7 @@ use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, point_in_polygon};
 use serde_json::{Value, json};
 
 use super::assoc::{detach, same_shape};
+use super::enforce::{STAYS, draw_boundaries};
 use super::{
     GRADIENT_NAMES, ORIGIN_KW, OriginMode, closed_loop, dedup_loops, gradient_name, island_style, joined_vertices, loops_at, loops_from_handles,
     same_joined,
@@ -518,12 +519,18 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
     let mut created = Vec::new();
     let mut notes = Vec::new();
     let mut budget = MAX_LOOPS;
+    let enforce = s.settings.hatch_enforce;
+    let mut refused = false;
     for handle in &hs {
         let Some(EntityKind::Hatch(mut h)) = s.doc()?.entity(*handle).map(|e| e.kind.clone()) else { continue };
+        // HATCHENFORCE refuses to unlink a hatch.
+        let keep = enforce && h.associative && p.get("associative").and_then(Value::as_bool) == Some(false);
+        refused |= keep;
+        let associative = p.get("associative").and_then(Value::as_bool).filter(|_| !keep);
         edit_loops(&mut h, &added, &removed)?;
-        if h.associative && h.loops.iter().any(|l| l.sources.is_empty()) && p.get("associative").and_then(Value::as_bool) != Some(false) {
+        if h.associative && h.loops.iter().any(|l| l.sources.is_empty()) && associative != Some(false) {
             let missing = link(s.doc()?, *handle, &mut h, None, &mut budget);
-            if missing != 0 {
+            if missing != 0 && !(enforce && draw_boundaries(s.doc_mut()?, *handle, &mut h, MAX_LOOPS).is_some()) {
                 detach(&mut h);
                 notes.push(format!("Hatch {}: {missing} new boundary loop(s) could not be linked; it is now non-associative.", handle.hex()));
             }
@@ -538,7 +545,7 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
         if origin.is_some() || mode.is_some() {
             h.origin = mode.unwrap_or_default().origin(&h.loops, origin.unwrap_or(h.origin));
         }
-        match p.get("associative").and_then(Value::as_bool) {
+        match associative {
             Some(false) => detach(&mut h),
             Some(true) => {
                 // All loops or none: a hatch with loops left over keeps what it had.
@@ -569,6 +576,9 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
         if bool_or(p, "separate", false) {
             created.extend(separate(s, *handle)?);
         }
+    }
+    if refused {
+        notes.push(STAYS.to_string());
     }
     for n in &notes {
         s.echo(n.clone());

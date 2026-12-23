@@ -856,6 +856,24 @@ mod tests {
         Ok(())
     }
 
+    /// HATCHENFORCE leaves the fills alone: they have no boundary objects (LAMB T564).
+    #[test]
+    fn hatch_enforcement_leaves_layer_fills_as_they_are() -> R {
+        let run = |on: bool| -> T<Vec<EntityKind>> {
+            let (mut s, plan, stud) = placed()?;
+            s.settings.hatch_enforce = on;
+            s.execute("move", &json!({ "handles": [stud.hex()], "delta": [100, 0] }))?;
+            s.execute("layerhatches", &json!({ "on": false }))?;
+            s.execute("layerhatches", &json!({ "on": true }))?;
+            s.execute("line", &json!({ "points": [[0, 500], [10, 500]] }))?;
+            Ok(fill_block(&s, plan).ok_or("no fill block")?.entities.iter().map(|e| e.kind.clone()).collect())
+        };
+        let (off, on) = (run(false)?, run(true)?);
+        assert_eq!(off.len(), 1);
+        assert_eq!(on, off);
+        Ok(())
+    }
+
     #[test]
     fn moving_the_stud_moves_its_fill_and_one_undo_puts_both_back() -> R {
         let (mut s, plan, stud) = placed()?;

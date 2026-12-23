@@ -477,7 +477,7 @@ pub fn update(after: &mut Arc<Drawing>, before: &Drawing) -> usize {
 /// finishes. `uid` (when known) is the document the command started in.
 pub fn after_command(s: &mut crate::Session, before: Option<&Arc<Drawing>>, uid: Option<u64>) {
     let scale = s.hatch_scale_xy.take();
-    after_command_with_scale(s, before, uid, scale.as_ref());
+    after_command_with_scale(s, before, uid, scale.as_ref(), true);
 }
 
 pub(crate) struct HatchScaleXY {
@@ -487,20 +487,39 @@ pub(crate) struct HatchScaleXY {
     pub sources: std::collections::HashMap<Handle, EntityKind>,
 }
 
-pub(crate) fn after_command_with_scale(s: &mut crate::Session, before: Option<&Arc<Drawing>>, uid: Option<u64>, scale: Option<&HatchScaleXY>) {
+/// `ok` is false for a failed command and for one outside undo, such as UNDO and REDO, whose result
+/// HATCHENFORCE leaves alone.
+pub(crate) fn after_command_with_scale(
+    s: &mut crate::Session,
+    before: Option<&Arc<Drawing>>,
+    uid: Option<u64>,
+    scale: Option<&HatchScaleXY>,
+    ok: bool,
+) {
     let Some(before) = before else { return };
     let mut notes = Vec::new();
+    let enforce = ok && s.settings.hatch_enforce;
+    let mut ran = false;
     if let Ok(st) = s.state_mut()
         && uid.is_none_or(|u| u == st.uid)
         && !Arc::ptr_eq(before, &st.doc)
     {
         update(&mut st.doc, before);
         let frozen = st.viewport_frozen().to_vec();
+        let space = enforce.then(|| st.edit_space());
         notes = if let Some(scale) = scale.filter(|scale| scale.uid == st.uid) {
-            crate::cmd::hatch::refill_scaled(&mut st.doc, before, scale, &frozen)
+            crate::cmd::hatch::refill_scaled(&mut st.doc, before, scale, &frozen, space.as_ref())
         } else {
-            crate::cmd::hatch::refill_associative(&mut st.doc, before, &frozen)
+            crate::cmd::hatch::refill_associative(&mut st.doc, before, &frozen, space.as_ref())
         };
+        ran = enforce;
+    }
+    if ran {
+        // A hatch deleted with its boundary leaves the selection and its groups too.
+        if let Ok(st) = s.state_mut() {
+            st.drop_erased_from_selection();
+        }
+        crate::cmd::groups::after_command(s, Some(before));
     }
     notes.into_iter().for_each(|n| s.echo(n));
 }

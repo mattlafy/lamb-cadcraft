@@ -14,15 +14,19 @@
 //!   associative. COPY, MIRROR, ROTATE and SCALE that copy a hatch together with all of its
 //!   objects point the copy at the copied objects first ([`remap_sources`]), so it follows them.
 //!
+//! With HATCHENFORCE on, a hatch never stops being associative this way: [`super::enforce`] says
+//! what happens to it instead.
+//!
 //! Only hatches whose own objects changed are traced again, so a command costs a scan of the
 //! hatches plus the work on the ones it touched.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cadcraft_doc::{Drawing, EntityKind, Handle, Hatch, HatchLoop, ViewportBounds};
+use cadcraft_doc::{Drawing, EntityKind, Handle, Hatch, HatchLoop, Space, ViewportBounds};
 use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, region, shoelace};
 
+use super::enforce::{self, Fix, Why};
 use super::{closed_loop, gap_tolerance, object_polys};
 
 /// Upper bound on the source objects of one loop that are traced (hostile files).
@@ -56,9 +60,19 @@ struct Pass<'a> {
     scale: Option<&'a crate::assoc::HatchScaleXY>,
     /// The layers frozen in the active viewport ([`crate::Session::viewport_frozen`]).
     frozen: &'a [String],
+    /// HATCHENFORCE is on: the space being drawn in ([`enforce`]).
+    enforce: Option<&'a Space>,
 }
 
-fn changed(before: &Drawing, after: &Drawing, h: Handle) -> bool {
+/// What happens to a hatch after a command ([`follow`]).
+enum Followed {
+    /// Filled again from its objects, still linked.
+    Refilled(Hatch),
+    /// It no longer follows its boundary.
+    Unbound(Why),
+}
+
+pub(super) fn changed(before: &Drawing, after: &Drawing, h: Handle) -> bool {
     match (before.entity(h), after.entity(h)) {
         (Some(x), Some(y)) => !Arc::ptr_eq(x, y) && x.kind != y.kind,
         (Some(_), None) => true,
@@ -87,7 +101,7 @@ fn map_point(p: Vec2, from: &Bounds2, to: &Bounds2) -> Vec2 {
     Vec2::new(axis(p.x, from.min.x, from.max.x, to.min.x, to.max.x), axis(p.y, from.min.y, from.max.y, to.min.y, to.max.y))
 }
 
-fn outline_of(vs: &[PolyVertex], tol: f64) -> Vec<Vec2> {
+pub(super) fn outline_of(vs: &[PolyVertex], tol: f64) -> Vec<Vec2> {
     Polyline { vertices: vs.to_vec(), closed: true }.tessellate(tol)
 }
 
@@ -342,7 +356,7 @@ fn reshaped(prev: &Hatch, h: &Hatch) -> bool {
 
 /// Whether the new loop `l` is where its objects are, as the active viewport draws them (HATCH
 /// traced it from those parts) or whole: `frozen` lists the layers it does not draw.
-fn on_its_objects(after: &Drawing, l: &HatchLoop, frozen: &[String], used: &mut HashSet<(Handle, usize)>) -> bool {
+pub(super) fn on_its_objects(after: &Drawing, l: &HatchLoop, frozen: &[String], used: &mut HashSet<(Handle, usize)>) -> bool {
     let mut fits = |frozen| matches!(refill(after, after, l, None, true, used, Trace { transform: None, frozen }), Refill::Loop(vs) if same_shape(&vs, &l.vertices));
     fits(frozen) || (!frozen.is_empty() && fits(&[]))
 }
@@ -363,22 +377,13 @@ fn valid_loop_edit(prev: &Hatch, h: &Hatch, after: &Drawing, frozen: &[String]) 
 }
 
 /// What happens to one associative hatch after a command; `None` when nothing changes.
-fn follow(
-    before: &Drawing,
-    after: &Drawing,
-    handle: Handle,
-    h: &Hatch,
-    erased_source: bool,
-    checked: &mut usize,
-    pass: Pass,
-) -> Option<(Hatch, Option<String>)> {
+fn follow(before: &Drawing, after: &Drawing, handle: Handle, h: &Hatch, erased_source: bool, checked: &mut usize, pass: Pass) -> Option<Followed> {
     let prev = match before.entity(handle).map(|e| &e.kind) {
         Some(EntityKind::Hatch(p)) => Some(p),
         _ => None,
     };
     // A boundary created and erased within one Lisp routine is absent from both snapshots.
     let touched = erased_source || h.loops.iter().flat_map(|l| &l.sources).any(|s| changed(before, after, *s));
-    let mut nh = h.clone();
     if !touched {
         if let (Some(x), Some(y)) = (before.entity(handle), after.entity(handle))
             && Arc::ptr_eq(x, y)
@@ -387,10 +392,7 @@ fn follow(
         }
         match prev {
             // Moved or reshaped on its own: no longer tied to the boundary.
-            Some(p) if reshaped(p, h) && !valid_loop_edit(p, h, after, pass.frozen) => {
-                detach(&mut nh);
-                return Some((nh, None));
-            }
+            Some(p) if reshaped(p, h) && !valid_loop_edit(p, h, after, pass.frozen) => return Some(Followed::Unbound(Why::Moved)),
             Some(_) => return None,
             None => {
                 // A new hatch (a copy, a paste, an exploded block) keeps its link only when its
@@ -403,11 +405,7 @@ fn follow(
                     && order
                         .into_iter()
                         .all(|i| h.loops.get(i).is_some_and(|l| l.sources.is_empty() || on_its_objects(after, l, pass.frozen, &mut used)));
-                if fits {
-                    return None;
-                }
-                detach(&mut nh);
-                return Some((nh, None));
+                return (!fits).then_some(Followed::Unbound(Why::New));
             }
         }
     }
@@ -441,18 +439,15 @@ fn follow(
             }
             // An erased island: the hatch fills its area.
             Refill::Erased if !l.outer => {}
-            r @ (Refill::Erased | Refill::Open) => {
-                detach(&mut nh);
-                let why = if matches!(r, Refill::Erased) { "was erased" } else { "no longer encloses an area" };
-                return Some((nh, Some(format!("Hatch {}: its boundary {why}; the hatch is no longer associative.", handle.hex()))));
-            }
+            Refill::Erased => return Some(Followed::Unbound(Why::Erased)),
+            Refill::Open => return Some(Followed::Unbound(Why::Open)),
         }
     }
     let loops: Vec<HatchLoop> = out.into_iter().flatten().collect();
     if !loops.iter().any(|l| l.outer) && h.loops.iter().any(|l| l.outer) {
-        detach(&mut nh);
-        return Some((nh, None));
+        return Some(Followed::Unbound(Why::NoOuter));
     }
+    let mut nh = h.clone();
     if !h.loops.is_empty()
         && h.loops.iter().all(|l| matrix_for(l).is_some())
         && let Some(scale) = pass.scale
@@ -460,38 +455,65 @@ fn follow(
         nh.origin = scale.matrix.apply(nh.origin);
     }
     nh.loops = loops;
-    (nh != *h).then_some((nh, None))
+    (nh != *h).then_some(Followed::Refilled(nh))
 }
 
 /// After a change: fill every associative hatch whose boundary objects changed again, and
 /// unlink hatches that no longer follow their boundary. `frozen`: the layers frozen in the active
-/// viewport, whose block parts a new loop may have been traced without. Returns the messages to show.
-pub fn update(after: &mut Arc<Drawing>, before: &Drawing, frozen: &[String]) -> Vec<String> {
-    update_hatches(after, before, None, Pass { scale: None, frozen })
+/// viewport, whose block parts a new loop may have been traced without. `enforce`: HATCHENFORCE is
+/// on, and the space being drawn in. Returns the messages to show.
+pub fn update(after: &mut Arc<Drawing>, before: &Drawing, frozen: &[String], enforce: Option<&Space>) -> Vec<String> {
+    update_hatches(after, before, None, Pass { scale: None, frozen, enforce })
 }
 
 /// A LISP routine may use `entdel` without starting a command. At the end of the routine, refresh
 /// only hatches that still have an erased source. A source brought back by `entdel` or Undo is live.
-pub fn refill_erased_boundaries(after: &mut Arc<Drawing>, before: &Drawing, erased: impl Fn(Handle) -> bool) -> Vec<String> {
-    update_hatches(after, before, Some(&erased), Pass::default())
+pub fn refill_erased_boundaries(after: &mut Arc<Drawing>, before: &Drawing, enforce: Option<&Space>, erased: impl Fn(Handle) -> bool) -> Vec<String> {
+    update_hatches(after, before, Some(&erased), Pass { enforce, ..Pass::default() })
 }
 
-pub(crate) fn refill_scaled(after: &mut Arc<Drawing>, before: &Drawing, scale: &crate::assoc::HatchScaleXY, frozen: &[String]) -> Vec<String> {
-    update_hatches(after, before, None, Pass { scale: Some(scale), frozen })
+pub(crate) fn refill_scaled(
+    after: &mut Arc<Drawing>,
+    before: &Drawing,
+    scale: &crate::assoc::HatchScaleXY,
+    frozen: &[String],
+    enforce: Option<&Space>,
+) -> Vec<String> {
+    update_hatches(after, before, None, Pass { scale: Some(scale), frozen, enforce })
 }
 
 fn update_hatches(after: &mut Arc<Drawing>, before: &Drawing, erased: Option<&dyn Fn(Handle) -> bool>, pass: Pass) -> Vec<String> {
     let mut changes: Vec<(Handle, Hatch)> = Vec::new();
+    let mut fixes: Vec<(Handle, Fix)> = Vec::new();
     let mut notes = Vec::new();
     {
         let d: &Drawing = after;
         let mut checked = 0;
+        // A hatch without a boundary matters only to HATCHENFORCE, and only where the command
+        // changed something.
+        let same: HashSet<u64> = pass.enforce.map(|_| crate::assoc::assoc_stores(before).map(|st| st.content_token()).collect()).unwrap_or_default();
         for store in crate::assoc::assoc_stores(d) {
+            let look = pass.enforce.is_some() && erased.is_none() && !same.contains(&store.content_token());
             for e in store.iter() {
                 let EntityKind::Hatch(h) = &e.kind else { continue };
-                if !h.associative || h.loops.iter().all(|l| l.sources.is_empty()) {
-                    continue;
-                }
+                let relinked: Hatch;
+                let mut unlinked = false;
+                let h = if enforce::bound(h) {
+                    h
+                } else {
+                    match look.then(|| enforce::unlinked(before, d, e.handle, h)).flatten() {
+                        None => continue,
+                        Some(Err(fix)) => {
+                            fixes.push((e.handle, fix));
+                            continue;
+                        }
+                        Some(Ok(linked)) => {
+                            relinked = linked;
+                            unlinked = true;
+                            &relinked
+                        }
+                    }
+                };
                 let erased_source = erased.is_some_and(|erased| {
                     h.loops.iter().flat_map(|loop_| &loop_.sources).copied().any(|source| erased(source) && !exists(d, source))
                 });
@@ -505,17 +527,41 @@ fn update_hatches(after: &mut Arc<Drawing>, before: &Drawing, erased: Option<&dy
                     Some(sc) if h.loops.iter().flat_map(|l| &l.sources).any(|s| sc.sources.contains_key(s)) => &sc.before,
                     _ => before,
                 };
-                if let Some((nh, note)) = follow(from, d, e.handle, h, erased_source, &mut checked, pass) {
-                    changes.push((e.handle, nh));
-                    notes.extend(note);
+                let followed = follow(from, d, e.handle, h, erased_source, &mut checked, pass);
+                if pass.enforce.is_some() {
+                    let fix = match followed {
+                        Some(Followed::Unbound(why)) => enforce::fix(before, d, e.handle, h, why),
+                        _ if enforce::lifted(before, d, e.handle, h) => enforce::fix(before, d, e.handle, h, Why::Moved),
+                        Some(Followed::Refilled(nh)) => Fix::Set(nh),
+                        // The command unlinked it, and its boundary still holds.
+                        None if unlinked => Fix::Set(h.clone()),
+                        // A new hatch with objects for some of its loops only.
+                        None if h.loops.iter().any(|l| l.sources.is_empty()) && before.entity(e.handle).is_none() => Fix::Bind(h.clone()),
+                        None => continue,
+                    };
+                    fixes.push((e.handle, fix));
+                    continue;
+                }
+                match followed {
+                    Some(Followed::Refilled(nh)) => changes.push((e.handle, nh)),
+                    Some(Followed::Unbound(why)) => {
+                        let mut nh = h.clone();
+                        detach(&mut nh);
+                        changes.push((e.handle, nh));
+                        notes.extend(why.note().map(|n| format!("Hatch {}: its boundary {n}; the hatch is no longer associative.", e.handle.hex())));
+                    }
+                    None => {}
                 }
             }
         }
     }
-    if changes.is_empty() {
+    if changes.is_empty() && fixes.is_empty() {
         return notes;
     }
     let d = Arc::make_mut(after);
+    if let Some(space) = pass.enforce {
+        notes.extend(enforce::apply(d, before, space, fixes));
+    }
     for (h, nh) in changes {
         let _ = d.modify_entity(h, |e| e.kind = EntityKind::Hatch(nh));
     }

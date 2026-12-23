@@ -581,6 +581,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     // Esc cancels, as the Cancel button does.
     let mut action = if crate::framework::escape_pressed(ctx) { Action::Cancel } else { Action::None };
     let phone = app.phone_layout();
+    let enforce = app.session.settings.hatch_enforce;
     let window = egui::Window::new(title).id(egui::Id::unique("hatch_dialog")).open(open).collapsible(false).resizable(false);
     crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         // LAMB (fork, T783): on a phone the boundaries and options go under the pattern.
@@ -605,7 +606,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 if !phone {
                     ui.set_width(230.0);
                 }
-                options_ui(ui, phone, &mut st, &mut action);
+                options_ui(ui, phone, enforce, &mut st, &mut action);
             });
         });
         if let Some(e) = &st.error {
@@ -788,7 +789,7 @@ fn fill_ui(
     });
 }
 
-fn options_ui(ui: &mut egui::Ui, phone: bool, st: &mut HatchDlgState, action: &mut Action) {
+fn options_ui(ui: &mut egui::Ui, phone: bool, enforce: bool, st: &mut HatchDlgState, action: &mut Action) {
     if st.edit.is_empty() || st.edit.len() == 1 {
         ui.strong(crate::tl!("Boundaries"));
         if ui.button(crate::tl!("Add: Pick points")).clicked() {
@@ -829,7 +830,14 @@ fn options_ui(ui: &mut egui::Ui, phone: bool, st: &mut HatchDlgState, action: &m
         ui.separator();
     }
     ui.strong(crate::tl!("Options"));
-    ui.checkbox(&mut st.fill.associative, crate::tl!("Associative"));
+    // LAMB (fork, T564): HATCHENFORCE makes every new hatch associative and unlinks none. A hatch
+    // that is not associative yet can still be made so here.
+    let fixed = enforce && (st.edit.is_empty() || st.opened.associative);
+    if fixed {
+        st.fill.associative = true;
+    }
+    ui.add_enabled(!fixed, egui::Checkbox::new(&mut st.fill.associative, crate::tl!("Associative")))
+        .on_disabled_hover_text(crate::tl!("Hatches are kept tied to their boundaries (HATCHENFORCE)."));
     if st.edit.is_empty() {
         ui.checkbox(&mut st.separate, crate::tl!("Create separate hatches"));
     }

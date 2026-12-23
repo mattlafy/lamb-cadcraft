@@ -643,7 +643,12 @@ impl Session {
             // Direct erasures do not run the command's association pass. Keep their hatch edits
             // together with the routine's other changes in the same Undo step.
             if !env.deleted.is_empty() {
-                hatch_messages = crate::cmd::hatch::refill_erased_boundaries(&mut st.doc, &doc, |handle| env.deleted.contains_key(&handle));
+                let enforce = self.settings.hatch_enforce.then(|| st.edit_space());
+                hatch_messages =
+                    crate::cmd::hatch::refill_erased_boundaries(&mut st.doc, &doc, enforce.as_ref(), |handle| env.deleted.contains_key(&handle));
+                if enforce.is_some() {
+                    st.drop_erased_from_selection();
+                }
             }
             // Restoring drawing settings can change the Arc without leaving an edit to undo.
             if sel == st.selection && doc.model.content_token() == st.doc.model.content_token() && doc == st.doc {

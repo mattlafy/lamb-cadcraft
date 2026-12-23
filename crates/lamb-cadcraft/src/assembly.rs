@@ -4889,6 +4889,27 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// HATCHENFORCE leaves the band and detail hatches LAMB writes in its own blocks alone (LAMB T564).
+    #[test]
+    fn hatch_enforcement_leaves_the_assembly_block_s_hatches_as_they_are() -> R {
+        let run = |on: bool| -> T<(Vec<(String, Hatch)>, usize)> {
+            let (mut s, plan) = room("exterior_face", true)?;
+            s.settings.hatch_enforce = on;
+            crate::maintain::install(&mut s);
+            let cd = corner_detail(&mut s, plan, "exterior_face", false, (0.0, 0.0))?;
+            hatch_in(&mut s, cd, plan, json!([[-300, 100], [-100, 100], [-100, 150], [-300, 150]]), 0.0)?;
+            s.execute("assemblyplan", &json!({ "viewId": plan.0 }))?;
+            s.execute("line", &json!({ "points": [[9000, 9000], [9500, 9000]] }))?;
+            let name = assembly_block_name(plan);
+            assert!(block_matches_view(s.doc()?, plan));
+            Ok((block_hatches(&s, &name)?, s.doc()?.block(&name).ok_or("no block")?.entities.len()))
+        };
+        let (off, on) = (run(false)?, run(true)?);
+        assert_eq!(off.0.len(), 4);
+        assert_eq!(on, off);
+        Ok(())
+    }
+
     #[test]
     fn hatchedit_of_a_corner_detail_s_hatch_rewrites_the_block_in_its_step() -> R {
         let (mut s, plan) = room("exterior_face", true)?;

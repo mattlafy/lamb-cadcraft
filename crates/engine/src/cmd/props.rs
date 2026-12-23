@@ -8,6 +8,7 @@ mod matchprop;
 mod rename;
 mod set;
 pub(crate) mod xdata;
+pub(crate) use change::elevation_of;
 
 pub use matchprop::MatchProps;
 pub(in crate::cmd) use set::LeftOut;

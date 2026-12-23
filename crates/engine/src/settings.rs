@@ -86,6 +86,8 @@ pub struct Settings {
     /// FILEDIA: kept for routines that switch file dialogs off around a script; no command reads it yet.
     pub filedia: bool,
     pub pickadd: bool,
+    /// HATCHENFORCE: hatches stay tied to their boundaries (`cmd::hatch::enforce`). CADCraft only.
+    pub hatch_enforce: bool,
     /// COPYMODE: COPY makes one copy and ends (true, 1), or copies until Enter (false, 0).
     pub copymode: bool,
     /// PROXYOBJECTSIMPORT: what a drawing's proxies (custom objects, drawn from their proxy graphics)
@@ -213,6 +215,7 @@ impl Default for Settings {
             cmdecho: true,
             filedia: true,
             pickadd: true,
+            hatch_enforce: false,
             copymode: false,
             proxy_objects_import: 0,
             pickdrag: true,

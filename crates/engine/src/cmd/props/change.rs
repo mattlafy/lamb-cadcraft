@@ -339,7 +339,7 @@ fn shared_z(zs: impl IntoIterator<Item = f64>) -> Option<f64> {
 
 /// The elevation of an object Elev sets: `Some(None)` when its points differ in z (a line between
 /// two heights), `None` for the kinds Elev leaves alone.
-pub(super) fn elevation_of(kind: &EntityKind) -> Option<Option<f64>> {
+pub(crate) fn elevation_of(kind: &EntityKind) -> Option<Option<f64>> {
     match kind {
         EntityKind::Line(l) => Some(shared_z([l.a.z, l.b.z])),
         EntityKind::Polyline3d(p) => Some(shared_z(p.points.iter().map(|q| q.z))),
@@ -414,13 +414,15 @@ pub(super) struct Elevated {
 
 /// Set the elevation of the objects among `hs` whose points share one.
 pub(super) fn elevate(s: &mut Session, hs: &[Handle], z: f64) -> Result<Elevated> {
+    // With HATCHENFORCE on the after-command pass ties them again, or puts them back.
+    let unlinks = !s.settings.hatch_enforce;
     let d = s.doc_mut()?;
     let mut r = Elevated { set: Vec::new(), differing: 0, detached: 0 };
     for &h in hs {
         let Some(e) = d.entity(h) else { continue };
         match elevation_of(&e.kind) {
             Some(Some(_)) => {
-                r.detached += usize::from(matches!(&e.kind, EntityKind::Hatch(hatch) if hatch.associative));
+                r.detached += usize::from(matches!(&e.kind, EntityKind::Hatch(hatch) if unlinks && hatch.associative));
                 d.modify_entity(h, |e| set_elevation(&mut e.kind, z))?;
                 r.set.push(h);
             }

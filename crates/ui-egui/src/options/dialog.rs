@@ -525,6 +525,14 @@ fn selection(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) 
         if left.checkbox(&mut grouping, crate::tl!("Object grouping")).changed() {
             changes.insert("PICKSTYLE".into(), json!((st.pickstyle & !1) | u8::from(grouping)));
         }
+        let mut enforce = st.hatch_enforce;
+        if left
+            .checkbox(&mut enforce, crate::tl!("Keep hatches tied to their boundaries"))
+            .on_hover_text(crate::tl!("A hatch can't leave its boundary, and is deleted with it. New hatches are always associative."))
+            .changed()
+        {
+            changes.insert("HATCHENFORCE".into(), json!(i32::from(enforce)));
+        }
         let mut qp = st.qpmode;
         if left.checkbox(&mut qp, crate::tl!("Show Quick Properties for selected objects")).changed() {
             changes.insert("QPMODE".into(), json!(i32::from(qp)));

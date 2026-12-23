@@ -285,6 +285,14 @@ impl DocState {
         self.leave_out_locked(&mut hs);
         hs
     }
+    /// Take objects that are gone out of the selection: HATCHENFORCE deletes a hatch after the
+    /// command that erased its boundary.
+    pub(crate) fn drop_erased_from_selection(&mut self) {
+        if self.selection.iter().any(|h| self.doc.entity(*h).is_none()) {
+            let doc = &self.doc;
+            self.selection.retain(|h| doc.entity(*h).is_some());
+        }
+    }
     /// Take the objects on locked layers out of the selection: a layer was locked, or a command
     /// that may pick them ended. Nothing without the two-state layer rule (LAMB fork patch 67).
     pub(crate) fn drop_locked_from_selection(&mut self) {
