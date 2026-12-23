@@ -85,6 +85,8 @@ pub struct CommandSpec {
     pub label: &'static str,
     /// Menu placement, e.g. `["Draw", "Circle", "Center, Radius"]`. Empty = not in menus.
     pub menu: &'static [&'static str],
+    /// A second menu placement, listed exactly like the first. Empty = one place at most.
+    pub also: &'static [&'static str],
     pub shortcut: Option<&'static str>,
     pub aliases: &'static [&'static str],
     pub params: &'static str,
@@ -102,6 +104,7 @@ impl CommandSpec {
             id,
             label,
             menu: &[],
+            also: &[],
             shortcut: None,
             aliases: &[],
             params: "",
@@ -114,6 +117,10 @@ impl CommandSpec {
     }
     pub const fn menu(mut self, m: &'static [&'static str]) -> Self {
         self.menu = m;
+        self
+    }
+    pub const fn also(mut self, m: &'static [&'static str]) -> Self {
+        self.also = m;
         self
     }
     pub const fn key(mut self, k: &'static str) -> Self {
@@ -150,6 +157,7 @@ impl CommandSpec {
             id: self.id,
             label: self.label,
             menu: self.menu.to_vec(),
+            also: self.also.to_vec(),
             shortcut: self.shortcut,
             aliases: self.aliases.to_vec(),
             params: self.params,
@@ -166,6 +174,8 @@ pub struct CommandInfo {
     pub id: &'static str,
     pub label: &'static str,
     pub menu: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<&'static str>,
     pub shortcut: Option<&'static str>,
     pub aliases: Vec<&'static str>,
     pub params: &'static str,

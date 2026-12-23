@@ -104,6 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{pdmode, pdsize}"),
         CommandSpec::new("rename", "Rename...", run_rename)
             .menu(&["Format", "Rename..."])
+            .also(&["Modify", ""])
             .alias(&["ren", "-rename"])
             .params("{table: layer|linetype|style|dimstyle|block|mleaderstyle|tablestyle|view|ucs|vport, from, to}")
             .interactive(|_| Ok(Box::new(rename::RenameM::default()))),

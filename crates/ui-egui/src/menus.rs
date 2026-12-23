@@ -775,6 +775,14 @@ fn top_entries<'a>(out: &'a mut Vec<(String, Vec<Entry>)>, top: &str) -> Option<
 
 /// The full menu tree from the command registry plus UI commands, in registration order.
 pub fn tree(app: &CadApp) -> Vec<(String, Vec<Entry>)> {
+    tree_of(app, cadcraft_engine::command_specs())
+}
+
+/// [`tree`] for the commands `specs`. A command with a second path ([`CommandSpec::also`]) has an
+/// entry at each, alike in label, shortcut and enabled state.
+///
+/// [`CommandSpec::also`]: cadcraft_engine::CommandSpec::also
+pub fn tree_of<'a>(app: &CadApp, specs: impl IntoIterator<Item = &'a cadcraft_engine::CommandSpec>) -> Vec<(String, Vec<Entry>)> {
     let mut out: Vec<(String, Vec<Entry>)> = MENUS.iter().map(|m| (m.to_string(), Vec::new())).collect();
     let user = &app.ui.shortcuts;
     let mut add = |path: &[&str], label: &str, id: &str, shortcut: Option<&str>, enabled: bool| {
@@ -804,13 +812,9 @@ pub fn tree(app: &CadApp) -> Vec<(String, Vec<Entry>)> {
             }
         }
     };
-    for c in cadcraft_engine::command_specs() {
-        if !c.menu.is_empty() {
-            let enabled = crate::clipboard::offered(&app.session, c);
-            add(c.menu, c.label, c.id, c.shortcut, enabled);
-            if c.id == "rename" {
-                add(&["Modify", ""], c.label, c.id, c.shortcut, enabled);
-            }
+    for c in specs {
+        for path in [c.menu, c.also].into_iter().filter(|p| !p.is_empty()) {
+            add(path, c.label, c.id, c.shortcut, crate::clipboard::offered(&app.session, c));
         }
     }
     for (id, label, menu, sc) in UI_COMMANDS {
@@ -1440,6 +1444,16 @@ mod reference_order_tests {
         let file = tree(&app).into_iter().find(|(m, _)| m == "File").map(|(_, e)| e).unwrap_or_default();
         let open = file.iter().position(|e| matches!(e, Entry::Item { id, .. } if id == "open")).unwrap();
         assert_eq!(file.get(open + 1).map(label), Some(super::OPEN_RECENT));
+    }
+
+    /// RENAME sits in Format and, by its second path, in Modify.
+    #[test]
+    fn rename_is_in_both_its_menus() {
+        let app = CadApp::new(Session::new(), Services::default());
+        let menus = tree(&app);
+        let holds = |e: &&Entry| matches!(e, Entry::Item { id, label, .. } if id == "rename" && label == "Rename...");
+        let tops: Vec<&str> = menus.iter().filter(|(_, es)| es.iter().filter(holds).count() == 1).map(|(m, _)| m.as_str()).collect();
+        assert_eq!(tops, ["Format", "Modify"]);
     }
 
     /// Edit starts with Undo and Redo, as the reference's does: its Undo is named by the last
