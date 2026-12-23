@@ -410,6 +410,8 @@ impl Session {
         // ERASE and EXPLODE take proxies too (see `select::ProxyPicking`). Set before a typed selection
         // mode (`W`, `C`, `F`, ...) collects its points, which reach `select_mode_input` below.
         let _proxies = select::ProxyPicking::allow(self.running.as_ref().is_some_and(|r| matches!(r.id.as_str(), "erase" | "explode")));
+        // LAMB fork patch 67: the prompt says whether locked layers' objects can be picked.
+        let _locked = select::LockedPicking::allow(prompt.takes_locked);
         if self.select_mode.is_some() {
             return self.select_mode_input(input);
         }
@@ -476,15 +478,14 @@ impl Session {
             Input::Text(_) | Input::Keyword(_) => {
                 let tl = word.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
                 let d = self.doc()?;
-                let store = d.space(&space);
                 let frozen = self.viewport_frozen();
                 let picked = match tl.as_str() {
-                    "all" => store.map(|s| s.iter().filter(|e| select::selectable(d, &space, e, frozen)).map(|e| e.handle).collect()),
-                    "l" | "last" => store.and_then(|s| select::last_in(s, &space, frozen)).map(|h| vec![h]),
-                    "p" | "previous" => {
-                        let st = self.state()?;
-                        Some(st.drawn_in_viewport(&st.previous_selection))
+                    "all" => {
+                        let taking = select::Taking::new(d, &space, frozen);
+                        d.space(&space).map(|s| s.iter().filter(|e| taking.takes(e)).map(|e| e.handle).collect())
                     }
+                    "l" | "last" => select::last_in(d, &space, frozen).map(|h| vec![h]),
+                    "p" | "previous" => Some(self.state()?.previous_to_take()),
                     _ => None,
                 };
                 match picked {
@@ -545,6 +546,9 @@ impl Session {
     pub(crate) fn feed(&mut self, input: Option<Input>) -> Result<()> {
         let base = if matches!(input, Some(Input::Point(_))) { self.current_prompt().and_then(|p| p.base) } else { None };
         let given = self.view_given(input.as_ref());
+        // Read while the command is still the running one: a prompt picking one object picks it
+        // itself, from its point.
+        let takes_locked = matches!(input, Some(Input::Point(_))) && self.prompt_takes_locked();
         let Some(mut run) = self.running.take() else { return Ok(()) };
         self.forget_moved();
         let step = match input {
@@ -573,7 +577,9 @@ impl Session {
                     // A temporary tracking point (TT) serves one point.
                     self.tracking.release_temporary();
                 }
+                let locked = select::LockedPicking::allow(takes_locked);
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.machine.input(self, i)));
+                drop(locked);
                 match r {
                     Ok(r) => r,
                     Err(_) => Err(EngineError::Internal(run.id.clone(), "panic".into())),
@@ -655,6 +661,13 @@ impl Session {
         // LAMB fork patch 19: the observers have read the grip edit's travel set.
         if id == "grip" {
             self.restore_grip_links();
+        }
+        // LAMB fork patch 67: nothing on a locked layer stays selected after a command, whether the
+        // command locked the layer or could pick there.
+        if self.suspended.is_none()
+            && let Ok(st) = self.state_mut()
+        {
+            st.drop_locked_from_selection();
         }
         self.clear_moved();
     }

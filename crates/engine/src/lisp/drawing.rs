@@ -1513,10 +1513,13 @@ pub fn ssget(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
             let order = handles_in_order(ctx);
             // Inside an MSPACE viewport, the objects that viewport does not draw are passed over.
             let st = ctx.s.state().ok();
-            let drawn = |h: &Handle| st.is_none_or(|st| st.doc.entity(*h).is_none_or(|e| !st.hidden_in_viewport(e)));
+            let locked = st.map(|st| crate::select::LockedLayers::of(&st.doc));
+            let drawn = |h: &Handle| {
+                st.is_none_or(|st| st.doc.entity(*h).is_none_or(|e| !st.hidden_in_viewport(e) && !locked.as_ref().is_some_and(|l| l.hold(e))))
+            };
             order.iter().rev().copied().find(drawn).into_iter().collect()
         }
-        Some("P") => ctx.s.state().map(|st| st.drawn_in_viewport(&st.previous_selection)).unwrap_or_default(),
+        Some("P") => ctx.s.state().map(crate::DocState::previous_to_take).unwrap_or_default(),
         Some("I") => ctx.s.selection(),
         Some("W") | Some("C") => {
             // A selection window is the box around its corners in the world, like SELECT's: the

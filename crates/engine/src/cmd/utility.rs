@@ -420,7 +420,7 @@ impl Interactive for RadiusM {
         "MEASUREGEOM"
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        Prompt::new("Select arc or circle", Accept::POINT)
+        Prompt::new("Select arc or circle", Accept::POINT).takes_locked()
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         let Some(h) = s.selection().first().copied() else { return Ok(Step::Continue) };
@@ -506,7 +506,7 @@ impl Interactive for MeasureM {
     fn prompt(&self, s: &Session) -> Prompt {
         match &self.inner {
             Some(m) => m.prompt(s),
-            None if self.radius => Prompt::new("Select arc or circle", Accept::POINT),
+            None if self.radius => Prompt::new("Select arc or circle", Accept::POINT).takes_locked(),
             None => Prompt::new("Enter an option", Accept { point: false, number: false, text: false, select: false, enter: true })
                 .kw(&["Distance", "Radius", "Angle", "ARea", "Volume"])
                 .default("Distance"),
@@ -565,8 +565,8 @@ impl Interactive for AngleM {
             return Prompt::new(msg, Accept::POINT).base_opt(pts.first().copied());
         }
         match self.first {
-            None => Prompt::new("Select arc, circle, line", Accept::POINT).default("specify vertex"),
-            Some(_) => Prompt::new("Select second line", Accept::POINT),
+            None => Prompt::new("Select arc, circle, line", Accept::POINT).takes_locked().default("specify vertex"),
+            Some(_) => Prompt::new("Select second line", Accept::POINT).takes_locked(),
         }
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {

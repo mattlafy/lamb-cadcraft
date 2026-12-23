@@ -170,6 +170,7 @@ impl Session {
             return Vec::new();
         }
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
+        let _locked = select::LockedPicking::allow(self.prompt_takes_locked());
         self.doc().map(|d| select::pick_all_in(d, &self.space(), self.viewport_frozen(), p, ap)).unwrap_or_default()
     }
 
@@ -199,12 +200,30 @@ impl Session {
             return Ok(());
         }
         if self.running.is_some() {
-            let hs = cmd::groups::expand(self, vec![h]);
+            let hs = {
+                let _locked = select::LockedPicking::allow(self.prompt_takes_locked());
+                cmd::groups::expand(self, vec![h])
+            };
             return self.input(Input::Pick(hs));
         }
         self.idle_pick(h, shift);
         self.settle_travel();
         Ok(())
+    }
+
+    /// Whether the running command's prompt takes objects on locked layers
+    /// ([`crate::Prompt::takes_locked`], LAMB fork patch 67). Not [`Session::current_prompt`], which
+    /// is a typed selection mode's own prompt while that collects its points.
+    pub fn prompt_takes_locked(&self) -> bool {
+        self.lisp_prompt().is_none() && self.running.as_ref().is_some_and(|r| r.machine.prompt(self).takes_locked)
+    }
+
+    /// The object under `p` that a click there would pick, by the running command's prompt or by
+    /// none: what the pointer highlights.
+    pub fn pick_under(&self, p: Vec2, aperture: f64) -> Option<Handle> {
+        let st = self.state().ok()?;
+        let _locked = select::LockedPicking::allow(self.prompt_takes_locked());
+        select::pick_in(&st.doc, &st.edit_space(), st.viewport_frozen(), p, aperture)
     }
 
     /// Remember the selection used by a command as "Previous".

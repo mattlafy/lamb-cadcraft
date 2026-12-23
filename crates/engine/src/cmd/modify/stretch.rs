@@ -31,10 +31,10 @@ fn add_mline_vertex_hits(s: &Session, area: &StretchArea, hs: &mut Vec<Handle>) 
     let Some(d) = s.try_doc() else { return };
     let space = s.space();
     let Some(store) = d.space(&space) else { return };
-    let frozen = s.viewport_frozen();
+    let taking = crate::select::Taking::new(d, &space, s.viewport_frozen());
     for e in store.iter() {
         if let EntityKind::MLine(m) = &e.kind
-            && crate::select::selectable(d, &space, e, frozen)
+            && taking.takes(e)
             && !hs.contains(&e.handle)
             && m.vertices.iter().any(|v| area.contains(v.p.xy()))
         {
@@ -327,7 +327,6 @@ impl StretchM {
                 self.corner = None;
                 let d = s.doc()?;
                 let space = s.space();
-                let store = d.space(&space);
                 let frozen = s.viewport_frozen();
                 let word = t.trim().to_ascii_lowercase();
                 // `_C`, `_L`: the English name, as scripts write it.
@@ -345,16 +344,12 @@ impl StretchM {
                         self.removing = false;
                         None
                     }
-                    "all" => Some(
-                        store
-                            .map(|st| st.iter().filter(|e| crate::select::selectable(d, &space, e, frozen)).map(|e| e.handle).collect())
-                            .unwrap_or_default(),
-                    ),
-                    "l" | "last" => Some(store.and_then(|st| crate::select::last_in(st, &space, frozen)).map(|h| vec![h]).unwrap_or_default()),
-                    "p" | "previous" => {
-                        let st = s.state()?;
-                        Some(st.drawn_in_viewport(&st.previous_selection))
+                    "all" => {
+                        let taking = crate::select::Taking::new(d, &space, frozen);
+                        Some(d.space(&space).map(|st| st.iter().filter(|e| taking.takes(e)).map(|e| e.handle).collect()).unwrap_or_default())
                     }
+                    "l" | "last" => Some(crate::select::last_in(d, &space, frozen).map(|h| vec![h]).unwrap_or_default()),
+                    "p" | "previous" => Some(s.state()?.previous_to_take()),
                     _ => {
                         s.echo("*Invalid selection*");
                         None

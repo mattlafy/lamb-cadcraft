@@ -278,6 +278,29 @@ impl DocState {
         gone.sort_unstable();
         handles.iter().copied().filter(|h| gone.binary_search(h).is_err()).collect()
     }
+    /// The Previous set as a selection takes it: without what the active MSPACE viewport does not
+    /// draw, and without the objects on locked layers ([`crate::select::LockedLayers`]).
+    pub(crate) fn previous_to_take(&self) -> Vec<Handle> {
+        let mut hs = self.drawn_in_viewport(&self.previous_selection);
+        self.leave_out_locked(&mut hs);
+        hs
+    }
+    /// Take the objects on locked layers out of the selection: a layer was locked, or a command
+    /// that may pick them ended. Nothing without the two-state layer rule (LAMB fork patch 67).
+    pub(crate) fn drop_locked_from_selection(&mut self) {
+        let mut hs = std::mem::take(&mut self.selection);
+        self.leave_out_locked(&mut hs);
+        self.selection = hs;
+    }
+    fn leave_out_locked(&self, hs: &mut Vec<Handle>) {
+        if hs.is_empty() {
+            return;
+        }
+        let locked = crate::select::LockedLayers::of(&self.doc);
+        if !locked.is_empty() {
+            hs.retain(|h| !self.doc.entity(*h).is_some_and(|e| locked.hold(e)));
+        }
+    }
     /// The selection as the view being edited has it: [`DocState::selection`] without the objects
     /// the active MSPACE viewport does not draw. Those stay in [`DocState::selection`] until the
     /// selection is replaced or cleared, and count as selected again once that viewport draws
