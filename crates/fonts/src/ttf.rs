@@ -1063,9 +1063,16 @@ pub fn font_alt() -> String {
     a
 }
 
-/// Set FONTALT ("" or "." clears it).
+/// Set FONTALT ("" or "." clears it). The value it already has changes nothing.
 pub fn set_font_alt(name: &str) {
-    prefs().alt = clean_name(name);
+    let name = clean_name(name);
+    {
+        let mut p = prefs();
+        if p.alt == name {
+            return;
+        }
+        p.alt = name;
+    }
     changed();
 }
 
@@ -1074,9 +1081,17 @@ pub fn fallback_fonts() -> String {
     prefs().fallback.join(", ")
 }
 
-/// Set FONTFALLBACK from a comma- or semicolon-separated list ("" or "." clears it).
+/// Set FONTFALLBACK from a comma- or semicolon-separated list ("" or "." clears it). The
+/// list it already has changes nothing.
 pub fn set_fallback_fonts(list: &str) {
-    prefs().fallback = split_list(list);
+    let list = split_list(list);
+    {
+        let mut p = prefs();
+        if p.fallback == list {
+            return;
+        }
+        p.fallback = list;
+    }
     changed();
 }
 

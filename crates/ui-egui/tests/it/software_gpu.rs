@@ -18,6 +18,19 @@ pub struct SoftwareGpu {
     _turn: MutexGuard<'static, ()>,
 }
 
+/// Wait for this process's font turn, and keep it until the guard is dropped. The canvas draws again
+/// when the process's fonts change, so a test that expects drawn geometry to be kept holds the turn
+/// for its whole length, and every test in this binary that changes fonts holds it while it does:
+/// registering a font, setting FONTALT, FONTFALLBACK or a font folder, and opening a drawing by its
+/// path (its folder is searched for SHX fonts).
+///
+/// Take it before [`render_state`], never after, so the two turns cannot wait on each other. Like
+/// the GPU turn it is not reentrant.
+pub fn font_turn() -> MutexGuard<'static, ()> {
+    static FONTS: Mutex<()> = Mutex::new(());
+    FONTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Wait for the turn, then make the device.
 pub fn render_state() -> SoftwareGpu {
     static TURN: Mutex<()> = Mutex::new(());

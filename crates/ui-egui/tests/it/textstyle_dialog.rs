@@ -477,6 +477,7 @@ fn set_current_rename_and_delete() {
 
 #[test]
 fn fonts_are_picked_by_family_and_style() {
+    let _fonts = crate::software_gpu::font_turn();
     cadcraft_fonts::ttf::register("cadcraft-dialog-test.ttf", font_with_names("CADCraft Dialog Test", "Regular"));
     cadcraft_fonts::ttf::register("cadcraft-dialog-test-bd.ttf", font_with_names("CADCraft Dialog Test", "Bold"));
     let mut h = dialog(|app| {
@@ -687,6 +688,7 @@ fn tab_and_shift_tab_reach_every_control_without_a_trap() {
 
 #[test]
 fn the_keyboard_chooses_a_style_and_a_font_then_applies() {
+    let _fonts = crate::software_gpu::font_turn();
     cadcraft_fonts::ttf::register("cadcraft-keyboard-test.ttf", font_with_names("CADCraft Keyboard Test", "Regular"));
     let mut h = dialog(|app| {
         app.run("style", json!({ "name": "Notes", "current": false })).unwrap();

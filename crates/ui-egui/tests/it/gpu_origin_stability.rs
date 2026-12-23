@@ -201,6 +201,7 @@ fn assert_aligned(app: &CadApp, r: &FrameRender, target: Vec2, label: &str) {
 
 #[test]
 fn model_space_far_from_origin_reuses_mesh_recenters_and_keeps_highlight_aligned() {
+    let _fonts = software_gpu::font_turn();
     let rs = create_render_state();
     let mut d = Drawing::new_metric();
     let anchor = d
@@ -293,6 +294,7 @@ fn model_space_far_from_origin_reuses_mesh_recenters_and_keeps_highlight_aligned
 
 #[test]
 fn layout_viewport_far_from_origin_reuses_mesh_recenters_and_keeps_highlight_aligned() {
+    let _fonts = software_gpu::font_turn();
     let rs = create_render_state();
     let mut d = Drawing::new_metric();
     let anchor = d
