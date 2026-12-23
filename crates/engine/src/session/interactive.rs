@@ -80,7 +80,8 @@ impl Session {
         let guarded = guard::Guarded::wrap(machine);
         let st = self.state()?;
         let (before, selection_before) = (st.doc.clone(), st.selection.clone());
-        self.running = Some(Running { id: id.to_string(), machine: guarded, before, selection_before });
+        self.view_reads.clear();
+        self.running = Some(Running { id: id.to_string(), machine: guarded, before, selection_before, view: Default::default() });
         self.pending_window = None;
         self.point_mods.clear();
         self.feed(None)?;
@@ -207,6 +208,7 @@ impl Session {
         }
         match spec.interactive {
             Some(factory) => {
+                self.view_reads.clear();
                 let machine = guard::Guarded::create(spec.id, factory, self)?;
                 let st = self.state()?;
                 let before = st.doc.clone();
@@ -214,7 +216,7 @@ impl Session {
                 if nested {
                     self.suspended = self.running.take();
                 }
-                self.running = Some(Running { id: spec.id.to_string(), machine, before, selection_before });
+                self.running = Some(Running { id: spec.id.to_string(), machine, before, selection_before, view: Default::default() });
                 self.pending_window = None;
                 // Some commands complete immediately (e.g. ERASE with a pickfirst selection).
                 self.feed(None)?;
@@ -521,6 +523,7 @@ impl Session {
 
     pub(crate) fn feed(&mut self, input: Option<Input>) -> Result<()> {
         let base = if matches!(input, Some(Input::Point(_))) { self.current_prompt().and_then(|p| p.base) } else { None };
+        let given = self.view_given(input.as_ref());
         let Some(mut run) = self.running.take() else { return Ok(()) };
         self.forget_moved();
         let step = match input {
@@ -558,6 +561,7 @@ impl Session {
         }
         match step {
             Ok(Step::Continue) => {
+                run.view = run.view.after(given, &self.view_reads);
                 self.running = Some(run);
                 Ok(())
             }

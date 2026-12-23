@@ -251,6 +251,8 @@ pub struct Session {
     grip_links: Option<travel::GripLinks>,
     /// What the moved-objects observer was last told ([`travel::MovedObserver`]).
     moved_told: std::cell::RefCell<travel::MovedTold>,
+    /// What the running command has read of the current view ([`panes::ViewHold`]).
+    view_reads: panes::ViewReads,
 }
 
 impl Default for Session {
@@ -325,6 +327,7 @@ impl Session {
             grip_carries_links: true,
             grip_links: None,
             moved_told: Default::default(),
+            view_reads: Default::default(),
         }
     }
 
@@ -367,6 +370,7 @@ impl Session {
     }
     /// The space commands act on (model space while working inside a layout viewport).
     pub fn space(&self) -> Space {
+        self.view_reads.space();
         self.state().map(DocState::edit_space).unwrap_or_default()
     }
     /// The layers frozen in the active MSPACE viewport ([`DocState::viewport_frozen`]): what a
@@ -382,7 +386,9 @@ impl Session {
     /// inside an MSPACE viewport, without the objects on layers frozen in that viewport. Commands,
     /// grips and palettes start from this; [`DocState::selection`] holds every selected object.
     pub fn selection(&self) -> Vec<Handle> {
-        self.state().map(DocState::shown_selection).unwrap_or_default()
+        let sel = self.state().map(DocState::shown_selection).unwrap_or_default();
+        self.view_reads.selection(&sel);
+        sel
     }
     /// Every selected object ([`DocState::selection`]), also the ones the active MSPACE viewport
     /// does not draw, which [`Session::selection`] leaves out. Adding to the selection or removing

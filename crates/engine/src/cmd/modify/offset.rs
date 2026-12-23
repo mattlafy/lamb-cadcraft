@@ -496,6 +496,9 @@ impl Interactive for OffsetM {
                         let header = s.doc()?.header.clone();
                         s.state_mut()?.restore_drawing(doc);
                         s.doc_mut()?.header = header;
+                        // Not an object of another view, offset before the command came to this one.
+                        let here = s.space();
+                        let picked = picked.filter(|h| s.doc().is_ok_and(|d| d.space_of(*h).as_ref() == Some(&here)));
                         self.picked = if self.multiple { picked } else { None };
                         if self.picked.is_none() {
                             self.multiple = false;
@@ -564,6 +567,10 @@ impl Interactive for OffsetM {
             }
             _ => Ok(Step::Continue),
         }
+    }
+    /// The distance belongs to no view; the object to offset does (LAMB fork patch 9).
+    fn view_free(&self) -> bool {
+        self.picked.is_none() && self.distance_first.is_none()
     }
     fn preview(&self, s: &Session, c: Vec2) -> Vec<EntityKind> {
         if let Some(base) = self.distance_first

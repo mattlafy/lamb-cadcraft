@@ -2,8 +2,9 @@
 //! (`Session::tile_spaces`, LAMB T318) — a plan beside a section — with a display list of its
 //! own, built at that tile's zoom for that tile's view, and that space's LAMB overlays (markers
 //! and cut lines) sized to that tile's view. A tile showing the edit space draws the canvas's
-//! own list, as upstream does. Input is unchanged: only the current tile takes the pointer, and
+//! own list, as upstream does. Only the current tile takes the pointer, and
 //! a click in another makes it current (and its space the edit space).
+//! A running command with nothing of a view yet takes that click there (`click_other_tile`, T603).
 //!
 //! Each tile is also drawn turned by its display-only rotation (`Session::tile_rotations`, LAMB
 //! T320) — a plan beside a section turns so the section's cut line reads horizontal. The

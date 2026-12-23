@@ -457,7 +457,8 @@ pub(crate) fn next_name(s: &Session, prefix: &str, kind: impl Fn(&AnyView) -> bo
 
 /// The LAMB view the session is editing (`Space::Block(view_block_name(id))`), if any.
 pub(crate) fn edited_view(s: &Session) -> Option<Id> {
-    let Space::Block(name) = &s.state().ok()?.space else { return None };
+    // Through `space()`: a command that asks for its view when it starts is then known to belong to it.
+    let Space::Block(name) = &s.space() else { return None };
     let id = Id(name.strip_prefix("LAMB_VIEW_")?.parse().ok()?);
     let doc = read_document(s.doc().ok()?).ok()?;
     (view_block_name(id) == *name && doc.views.iter().any(|v| v.id() == id)).then_some(id)

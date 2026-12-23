@@ -86,6 +86,7 @@ mod touch_canvas_input;
 mod touch_canvas_menus;
 mod typed_open;
 mod typed_window_rubber_band;
+mod view_under_mouse;
 mod viewport_double_click_selection;
 mod viewport_frozen_grips;
 mod workspace_focus;
