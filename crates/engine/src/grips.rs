@@ -431,7 +431,7 @@ pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
 }
 
 /// What Tab steps through after the move while polyline grip `index` of `kind` is hot (LAMB fork
-/// patch 63), each applied by a click: a segment midpoint bulges the segment (an arc one too) or
+/// patch 65), each applied by a click: a segment midpoint bulges the segment (an arc one too) or
 /// splits it; a vertex gets a vertex before it, one after it, or goes, unless only two are left.
 /// Empty for any other grip.
 pub fn grip_steps(kind: &EntityKind, index: usize) -> Vec<GripAction> {
