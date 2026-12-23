@@ -6,7 +6,8 @@
 //! [`complete`] posts `{model, messages, stream: false}` to `{base}/chat/completions` and returns
 //! `choices[0].message.content`; [`list_models`] gets `{base}/models` and returns every
 //! `data[].id`, in server order. [`ask_fn`] wraps [`complete`] as the turn loop's
-//! [`AskFn`](crate::assistant::AskFn).
+//! [`AskFn`](crate::assistant::AskFn). [`unload_model`] uses Ollama's own `api/generate`, beside
+//! `/v1`, to free the memory a model holds.
 //!
 //! Every failure is an `Err(String)`: an unreachable server, a non-2xx status (with the body's
 //! first 300 characters), an unexpected body, a non-`http://` URL, or a read that outlasts
@@ -24,6 +25,7 @@ use crate::assistant::Message;
 pub const DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIPPET: usize = 300;
 
 /// Which server and model [`complete`] talks to.
@@ -52,6 +54,19 @@ pub fn list_models(base_url: &str) -> Result<Vec<String>, String> {
     let v = parse_json(&url, &reply)?;
     let data = v["data"].as_array().ok_or_else(|| unexpected(&url, &reply))?;
     data.iter().map(|m| m["id"].as_str().map(str::to_owned).ok_or_else(|| unexpected(&url, &reply))).collect()
+}
+
+/// Free the memory `model` holds on the server; its next completion loads it again. The error is a
+/// whole sentence for the user.
+pub fn unload_model(base_url: &str, model: &str) -> Result<(), String> {
+    let base = base_url.trim_end_matches('/');
+    let url = join(base.strip_suffix("/v1").unwrap_or(base), "api/generate");
+    let body = json!({ "model": model, "keep_alive": 0 }).to_string();
+    let failed = |e: String| format!("Could not unload {model}: {e}");
+    match exchange(base_url, &url, "POST", Some(&body), Some(UNLOAD_TIMEOUT)).map_err(failed)? {
+        (404 | 405, _) => Err("This server cannot unload a model.".to_owned()),
+        (status, text) => success(&url, status, text).map(|_| ()).map_err(failed),
+    }
 }
 
 /// [`complete`] as the turn loop's model call.
@@ -111,6 +126,17 @@ fn connect(base: &str, addr: &str) -> Result<TcpStream, String> {
 
 /// Sends one request and returns the 2xx body as text.
 fn request(base: &str, url: &str, method: &str, body: Option<&str>, read_timeout: Option<Duration>) -> Result<String, String> {
+    let (status, text) = exchange(base, url, method, body, read_timeout)?;
+    success(url, status, text)
+}
+
+/// The body of a 2xx response; any other status is an error naming it.
+fn success(url: &str, status: u16, text: String) -> Result<String, String> {
+    if (200..300).contains(&status) { Ok(text) } else { Err(format!("{url} returned {status}: {}", snippet(&text))) }
+}
+
+/// Sends one request and returns the response's status and body, whatever the status.
+fn exchange(base: &str, url: &str, method: &str, body: Option<&str>, read_timeout: Option<Duration>) -> Result<(u16, String), String> {
     let (addr, host, path) = split_url(url)?;
     let mut stream = connect(base, &addr)?;
     stream.set_read_timeout(read_timeout).map_err(|e| format!("{url}: {e}"))?;
@@ -129,11 +155,7 @@ fn request(base: &str, url: &str, method: &str, body: Option<&str>, read_timeout
             _ => format!("{url}: {e}"),
         });
     }
-    let (status, text) = parse_response(&raw).ok_or_else(|| unexpected(url, &String::from_utf8_lossy(&raw)))?;
-    if !(200..300).contains(&status) {
-        return Err(format!("{url} returned {status}: {}", snippet(&text)));
-    }
-    Ok(text)
+    parse_response(&raw).ok_or_else(|| unexpected(url, &String::from_utf8_lossy(&raw)))
 }
 
 /// A whole HTTP/1.x response → (status, decoded body).
@@ -270,6 +292,35 @@ mod tests {
         let (base, rx) = stub(ok_json(r#"{"object":"list","data":[{"id":"qwen2.5"},{"id":"llama3"},{"id":"mistral"}]}"#), 0)?;
         assert_eq!(list_models(&base)?, vec!["qwen2.5", "llama3", "mistral"]);
         assert!(rx.recv()?.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unload_posts_a_zero_keep_alive_beside_v1() -> R {
+        for tail in ["", "/"] {
+            let (base, rx) = stub(ok_json(r#"{"model":"llama3","done":true,"done_reason":"unload"}"#), 0)?;
+            unload_model(&format!("{base}{tail}"), "llama3")?;
+            let req = rx.recv()?;
+            assert!(req.starts_with("POST /api/generate HTTP/1.1\r\n"), "{req}");
+            let body: Value = serde_json::from_str(req.split("\r\n\r\n").nth(1).ok_or("no body")?)?;
+            assert_eq!(body, json!({ "model": "llama3", "keep_alive": 0 }));
+        }
+        // A base URL without `/v1` is the root as it stands.
+        let (base, rx) = stub(ok_json("{}"), 0)?;
+        unload_model(&base.replace("/v1", "/proxy"), "llama3")?;
+        assert!(rx.recv()?.starts_with("POST /proxy/api/generate HTTP/1.1\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_unload_says_why() -> R {
+        for status in ["404 Not Found", "405 Method Not Allowed"] {
+            let (base, _rx) = stub(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"), 0)?;
+            assert_eq!(unload_model(&base, "llama3"), Err("This server cannot unload a model.".to_owned()));
+        }
+        let (base, _rx) = stub("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nbusy".to_owned(), 0)?;
+        let e = unload_model(&base, "llama3").err().ok_or("expected an error")?;
+        assert!(e.starts_with("Could not unload llama3: http://") && e.ends_with("/api/generate returned 500: busy"), "{e}");
         Ok(())
     }
 
