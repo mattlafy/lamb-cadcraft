@@ -61,8 +61,19 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     }
 }
 
+/// LAMB (fork, T783): a row of controls, which goes on in the next line where a phone's screen ends.
+pub(crate) fn row<R>(phone: bool, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    if phone { ui.horizontal_wrapped(add) } else { ui.horizontal(add) }
+}
+
+/// LAMB (fork, T783): groups beside each other, or one under the other on a phone.
+pub(crate) fn side_by_side<R>(phone: bool, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    if phone { ui.vertical(add) } else { ui.horizontal_top(add) }
+}
+
 /// Drafting Settings window: snap/grid modes and spacing, isometric snap, polar tracking and object snaps, editing the session settings directly.
 fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
+    let phone = app.phone_layout();
     let settings = app.session.drafting_settings();
     let (mut snapunit, mut gridunit) = (settings.snapunit, settings.gridunit);
     let window = egui::Window::new(crate::tl!("Drafting Settings")).id(egui::Id::unique("Drafting Settings")).open(open).resizable(false);
@@ -71,24 +82,24 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     // gives the scroll area all of it, not the 420-point default or a height kept from a shorter
     // screen; the window still takes the height of its contents when they fit.
     let window = window.min_height(ctx.content_rect().height());
-    window.show(ctx, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        let mut options = |ui: &mut egui::Ui| {
             let s = &mut app.session.settings;
             ui.heading(crate::tl!("Snap and Grid"));
             ui.checkbox(&mut s.snapmode, crate::tl!("Snap On (F9)"));
             // SNAPSTYL: the isometric snap and grid (ISODRAFT).
-            ui.horizontal(|ui| {
+            row(phone, ui, |ui| {
                 ui.radio_value(&mut s.isodraft, false, crate::tl!("Rectangular snap"));
                 ui.radio_value(&mut s.isodraft, true, crate::tl!("Isometric snap"));
             });
-            ui.horizontal(|ui| {
+            row(phone, ui, |ui| {
                 let x_label = ui.label(crate::tl!("Snap X spacing"));
                 ui.add(egui::DragValue::new(&mut snapunit.x).speed(0.05).range(0.0001..=1e6).clamp_existing_to_range(false)).labelled_by(x_label.id);
                 let y_label = ui.label(crate::tl!("Y"));
                 ui.add(egui::DragValue::new(&mut snapunit.y).speed(0.05).range(0.0001..=1e6).clamp_existing_to_range(false)).labelled_by(y_label.id);
             });
             // SNAPTYPE and POLARDIST.
-            ui.horizontal(|ui| {
+            row(phone, ui, |ui| {
                 ui.label(crate::tl!("Snap type"));
                 ui.radio_value(&mut s.polarsnap, false, crate::tl!("Grid snap"));
                 ui.radio_value(&mut s.polarsnap, true, crate::tl!("PolarSnap"));
@@ -100,7 +111,7 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 });
             });
             ui.checkbox(&mut s.gridmode, crate::tl!("Grid On (F7)"));
-            ui.horizontal(|ui| {
+            row(phone, ui, |ui| {
                 let grid_label = ui.label(crate::tl!("Grid spacing"));
                 ui.add(egui::DragValue::new(&mut gridunit.x).speed(0.05).range(0.0..=1e6).clamp_existing_to_range(false)).labelled_by(grid_label.id);
                 let major_label = ui.label(crate::tl!("Major line every"));
@@ -125,7 +136,7 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             if deg != current {
                 s.polarang = deg.to_radians();
             }
-            tracking_options(ui, s);
+            tracking_options(ui, phone, s);
             ui.separator();
             ui.heading(crate::tl!("Object Snap"));
             let mut on = s.osmode & cadcraft_engine::snap::mode::OFF == 0;
@@ -157,11 +168,11 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             ui.indent("dynpi", |ui| {
                 ui.add_enabled_ui(s.dynmode, |ui| {
                     ui.label(crate::tl!("Second and next points:"));
-                    ui.horizontal(|ui| {
+                    row(phone, ui, |ui| {
                         ui.radio_value(&mut s.dynpi_cartesian, false, crate::tl!("Polar (distance < angle)"));
                         ui.radio_value(&mut s.dynpi_cartesian, true, crate::tl!("Cartesian (x, y)"));
                     });
-                    ui.horizontal(|ui| {
+                    row(phone, ui, |ui| {
                         ui.radio_value(&mut s.dynpi_absolute, false, crate::tl!("Relative"));
                         ui.radio_value(&mut s.dynpi_absolute, true, crate::tl!("Absolute"));
                     });
@@ -170,7 +181,14 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 });
             });
             ui.checkbox(&mut s.orthomode, crate::tl!("Ortho (F8)"));
-        })
+        };
+        // LAMB (fork, T783): on a phone the window itself scrolls.
+        if phone {
+            options(ui);
+        } else {
+            egui::ScrollArea::vertical().show(ui, options);
+        }
+        crate::phone::follow_focus(phone, ui);
     });
     // Drawing edits go through the same command as the CLI, including dirty state and undo.
     for (name, before, after) in [("SNAPUNIT", settings.snapunit, snapunit), ("GRIDUNIT", settings.gridunit, gridunit)] {
@@ -183,7 +201,7 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 /// The polar and object snap tracking options of Drafting Settings: additional angles
 /// (POLARMODE bit 4, POLARADDANG), tracking on every polar angle (bit 2) and angles relative to
 /// the last segment (bit 1).
-fn tracking_options(ui: &mut egui::Ui, s: &mut cadcraft_engine::Settings) {
+fn tracking_options(ui: &mut egui::Ui, phone: bool, s: &mut cadcraft_engine::Settings) {
     use cadcraft_engine::snap::tracking::polarmode;
     /// A radio button for POLARMODE `bit` being `on`.
     fn flag(ui: &mut egui::Ui, flags: &mut u32, bit: u32, on: bool, label: &str) {
@@ -214,12 +232,12 @@ fn tracking_options(ui: &mut egui::Ui, s: &mut cadcraft_engine::Settings) {
         }
     });
     ui.label(crate::tl!("Object Snap Tracking Settings"));
-    ui.horizontal(|ui| {
+    row(phone, ui, |ui| {
         flag(ui, &mut s.polar_flags, polarmode::TRACK_POLAR, false, crate::tl!("Track orthogonally only"));
         flag(ui, &mut s.polar_flags, polarmode::TRACK_POLAR, true, crate::tl!("Track using all polar angle settings"));
     });
     ui.label(crate::tl!("Polar angle measurement"));
-    ui.horizontal(|ui| {
+    row(phone, ui, |ui| {
         flag(ui, &mut s.polar_flags, polarmode::RELATIVE, false, crate::tl!("Absolute"));
         flag(ui, &mut s.polar_flags, polarmode::RELATIVE, true, crate::tl!("Relative to last segment"));
     });
@@ -295,38 +313,51 @@ fn units(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     });
     let (mut apply, mut cancel) = (false, false);
     let title = crate::tl!("Drawing Units");
-    egui::Window::new(title).id(egui::Id::unique("Drawing Units")).open(open).resizable(false).collapsible(false).show(ctx, |ui| {
+    let phone = app.phone_layout();
+    let window = egui::Window::new(title).id(egui::Id::unique("Drawing Units")).open(open).resizable(false).collapsible(false);
+    // LAMB (fork, T783): on a phone each label goes above its list.
+    let label = |ui: &mut egui::Ui, text: &str| {
+        ui.label(text);
+        if phone {
+            ui.end_row();
+        }
+    };
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         let [lu, lp, au, ap, ins] = &mut v;
         let types = |t: &[(i64, &str)]| t.iter().map(|(k, l)| (*k, crate::i18n::t(l).to_string())).collect::<Vec<_>>();
-        egui::Grid::new("units_grid").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        egui::Grid::new("units_grid").num_columns(if phone { 1 } else { 2 }).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
             ui.strong(crate::tl!("Length"));
             ui.end_row();
-            ui.label(crate::tl!("Type"));
+            label(ui, crate::tl!("Type"));
             pick(ui, "units_lunits", lu, &types(&LENGTH_TYPES));
             ui.end_row();
-            ui.label(crate::tl!("Precision"));
+            label(ui, crate::tl!("Precision"));
             pick(ui, "units_luprec", lp, &length_precisions(*lu));
             ui.end_row();
             ui.strong(crate::tl!("Angle"));
             ui.end_row();
-            ui.label(crate::tl!("Type"));
+            label(ui, crate::tl!("Type"));
             pick(ui, "units_aunits", au, &types(&ANGLE_TYPES));
             ui.end_row();
-            ui.label(crate::tl!("Precision"));
+            label(ui, crate::tl!("Precision"));
             pick(ui, "units_auprec", ap, &(0..=8).map(|p| (p, format_angle(45f64.to_radians(), *au, p))).collect::<Vec<_>>());
             ui.end_row();
             ui.strong(crate::tl!("Insertion scale"));
             ui.end_row();
-            ui.label(crate::tl!("Units to scale inserted content"));
+            label(ui, crate::tl!("Units to scale inserted content"));
             let names = INSERTION_UNITS.iter().enumerate().map(|(k, l)| (k as i64, crate::i18n::t(l).to_string())).collect::<Vec<_>>();
             pick(ui, "units_insunits", ins, &names);
             ui.end_row();
             ui.strong(crate::tl!("Sample output"));
             ui.end_row();
-            ui.label("");
+            if !phone {
+                ui.label("");
+            }
             ui.label(format!("{},{},{}", format_distance(1.5, *lu, *lp), format_distance(2.0039, *lu, *lp), format_distance(0.0, *lu, *lp)));
             ui.end_row();
-            ui.label("");
+            if !phone {
+                ui.label("");
+            }
             ui.label(format_angle(45f64.to_radians(), *au, *ap));
             ui.end_row();
         });
@@ -335,6 +366,7 @@ fn units(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             apply = ui.button(crate::tl!("OK")).clicked();
             cancel = ui.button(crate::tl!("Cancel")).clicked();
         });
+        crate::phone::follow_focus(phone, ui);
     });
     if apply {
         let [lu, lp, au, ap, ins] = v;
@@ -390,38 +422,45 @@ fn about(ctx: &egui::Context, open: &mut bool) {
 /// Command Reference window; filters commands by id or label (English or translated) and starts the clicked command after closing the dialog.
 fn commands(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let mut start = None;
-    egui::Window::new(crate::tl!("Command Reference")).id(egui::Id::unique("Command Reference")).open(open).default_size(vec2(640.0, 480.0)).show(
-        ctx,
-        |ui| {
-            let id = ui.scope_id().with("cmdfilter");
-            let mut filter = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
-            ui.horizontal(|ui| {
-                let label = ui.label(crate::tl!("Filter"));
-                ui.text_edit_singleline(&mut filter).labelled_by(label.id);
-            });
-            ui.data_mut(|d| d.insert_temp(id, filter.clone()));
-            let f = filter.to_lowercase();
+    let phone = app.phone_layout();
+    let window =
+        egui::Window::new(crate::tl!("Command Reference")).id(egui::Id::unique("Command Reference")).open(open).default_size(vec2(640.0, 480.0));
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        let id = ui.scope_id().with("cmdfilter");
+        let mut filter = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            let label = ui.label(crate::tl!("Filter"));
+            ui.text_edit_singleline(&mut filter).labelled_by(label.id);
+        });
+        ui.data_mut(|d| d.insert_temp(id, filter.clone()));
+        let f = filter.to_lowercase();
+        let shown = cadcraft_engine::command_specs().iter().filter(|c| {
+            f.is_empty() || c.id.contains(&f) || c.label.to_ascii_lowercase().contains(&f) || crate::i18n::t(c.label).to_lowercase().contains(&f)
+        });
+        let mut command = |ui: &mut egui::Ui, c: &cadcraft_engine::cmd::CommandSpec| {
+            if ui.link(c.id.to_ascii_uppercase()).clicked() {
+                start = Some(c.id);
+            }
+            ui.label(crate::i18n::t(c.label));
+            ui.label(RichText::new(if c.aliases.is_empty() { String::new() } else { c.aliases.join(", ").to_ascii_uppercase() }).small());
+        };
+        // LAMB (fork, T783): on a phone each command wraps, and the window itself scrolls.
+        if phone {
+            for c in shown {
+                ui.horizontal_wrapped(|ui| command(ui, c));
+            }
+        } else {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new("cmdref").striped(true).num_columns(3).show(ui, |ui| {
-                    for c in cadcraft_engine::command_specs() {
-                        if !f.is_empty()
-                            && !c.id.contains(&f)
-                            && !c.label.to_ascii_lowercase().contains(&f)
-                            && !crate::i18n::t(c.label).to_lowercase().contains(&f)
-                        {
-                            continue;
-                        }
-                        if ui.link(c.id.to_ascii_uppercase()).clicked() {
-                            start = Some(c.id);
-                        }
-                        ui.label(crate::i18n::t(c.label));
-                        ui.label(RichText::new(if c.aliases.is_empty() { String::new() } else { c.aliases.join(", ").to_ascii_uppercase() }).small());
+                    for c in shown {
+                        command(ui, c);
                         ui.end_row();
                     }
                 });
             });
-        },
-    );
+        }
+        crate::phone::follow_focus(phone, ui);
+    });
     if let Some(c) = start {
         app.ui.dialog = None;
         app.start(c);
@@ -430,7 +469,13 @@ fn commands(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 
 /// Interface Language combo; selecting a language runs `ui.language` with its code.
 fn language(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
-    egui::Window::new(crate::tl!("Interface Language")).id(egui::Id::unique("interface_language")).open(open).resizable(false).show(ctx, |ui| {
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Interface Language")).id(egui::Id::unique("interface_language")).open(open).resizable(false);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        if phone {
+            // The window is as wide as its contents: room for its title.
+            ui.set_min_width(ui.available_width());
+        }
         egui::ComboBox::from_id_salt("interface_language_choice").selected_text(app.ui.interface_language.name()).show_ui(ui, |ui| {
             for preference in crate::i18n::Preference::for_picker() {
                 if ui.selectable_label(app.ui.interface_language == preference, preference.name()).clicked() {
@@ -439,6 +484,7 @@ fn language(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 }
             }
         });
+        crate::phone::follow_focus(phone, ui);
     });
 }
 

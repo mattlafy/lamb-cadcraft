@@ -580,21 +580,32 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let title = if st.edit.is_empty() { crate::tl!("Hatch and Gradient") } else { crate::tl!("Hatch Edit") };
     // Esc cancels, as the Cancel button does.
     let mut action = if crate::framework::escape_pressed(ctx) { Action::Cancel } else { Action::None };
-    egui::Window::new(title).id(egui::Id::unique("hatch_dialog")).open(open).collapsible(false).resizable(false).show(ctx, |ui| {
-        ui.horizontal_top(|ui| {
+    let phone = app.phone_layout();
+    let window = egui::Window::new(title).id(egui::Id::unique("hatch_dialog")).open(open).collapsible(false).resizable(false);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        // LAMB (fork, T783): on a phone the boundaries and options go under the pattern.
+        crate::dialogs::side_by_side(phone, ui, |ui| {
             ui.vertical(|ui| {
-                ui.set_width(340.0);
-                fill_ui(ui, &mut st.fill, &st.choices, &mut st.saved_source, &mut action);
+                if !phone {
+                    ui.set_width(340.0);
+                }
+                fill_ui(ui, phone, &mut st.fill, &st.choices, &mut st.saved_source, &mut action);
                 if st.edit.is_empty() && !st.fill.gradient {
-                    custom_pattern_ui(ui, &mut st.custom, &mut st.capture_tile, &mut action);
+                    custom_pattern_ui(ui, phone, &mut st.custom, &mut st.capture_tile, &mut action);
                 }
             });
             // Space, not a vertical separator: a separator takes the height available, and the
             // window grew by it every frame until the buttons left the screen.
-            ui.add_space(16.0);
+            if phone {
+                ui.separator();
+            } else {
+                ui.add_space(16.0);
+            }
             ui.vertical(|ui| {
-                ui.set_width(230.0);
-                options_ui(ui, &mut st, &mut action);
+                if !phone {
+                    ui.set_width(230.0);
+                }
+                options_ui(ui, phone, &mut st, &mut action);
             });
         });
         if let Some(e) = &st.error {
@@ -611,6 +622,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 action = Action::Cancel;
             }
         });
+        crate::phone::follow_focus(phone, ui);
     });
     app.hatch_dlg = Some(st);
     match action {
@@ -633,7 +645,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     }
 }
 
-fn custom_pattern_ui(ui: &mut egui::Ui, custom: &mut Option<CustomPattern>, capture_tile: &mut bool, action: &mut Action) {
+fn custom_pattern_ui(ui: &mut egui::Ui, phone: bool, custom: &mut Option<CustomPattern>, capture_tile: &mut bool, action: &mut Action) {
     let mut enabled = custom.is_some();
     if ui.checkbox(&mut enabled, crate::tl!("Create a custom hatch pattern")).changed() {
         *custom = enabled.then(CustomPattern::default);
@@ -653,10 +665,10 @@ fn custom_pattern_ui(ui: &mut egui::Ui, custom: &mut Option<CustomPattern>, capt
     ui.add(egui::TextEdit::singleline(&mut draft.name).char_limit(31)).labelled_by(name.id);
     ui.label(crate::tl!("Use spaces between dashes: positive draws, negative skips, zero marks a dot."));
     let mut remove = None;
-    egui::ScrollArea::vertical().id_salt("custom-hatch-families").max_height(125.0).show(ui, |ui| {
+    let mut families = |ui: &mut egui::Ui| {
         for (index, family) in draft.families.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
-                ui.horizontal(|ui| {
+                crate::dialogs::row(phone, ui, |ui| {
                     let angle = ui.label(crate::tl!("Angle"));
                     ui.add(egui::DragValue::new(&mut family.angle).suffix("°")).labelled_by(angle.id);
                     let spacing = ui.label(crate::tl!("Spacing"));
@@ -669,7 +681,12 @@ fn custom_pattern_ui(ui: &mut egui::Ui, custom: &mut Option<CustomPattern>, capt
                 })
             });
         }
-    });
+    };
+    if phone {
+        families(ui);
+    } else {
+        egui::ScrollArea::vertical().id_salt("custom-hatch-families").max_height(125.0).show(ui, families);
+    }
     if let Some(index) = remove
         && draft.families.len() > 1
     {
@@ -688,7 +705,14 @@ fn custom_pattern_ui(ui: &mut egui::Ui, custom: &mut Option<CustomPattern>, capt
 }
 
 /// Pattern/gradient fill selector and its controls; an origin pick is reported through `action`.
-fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, choices: &[cadcraft_engine::PatternChoice], saved_source: &mut Option<String>, action: &mut Action) {
+fn fill_ui(
+    ui: &mut egui::Ui,
+    phone: bool,
+    f: &mut Fill,
+    choices: &[cadcraft_engine::PatternChoice],
+    saved_source: &mut Option<String>,
+    action: &mut Action,
+) {
     ui.horizontal(|ui| {
         ui.selectable_value(&mut f.gradient, false, crate::tl!("Pattern"));
         ui.selectable_value(&mut f.gradient, true, crate::tl!("Gradient"));
@@ -724,7 +748,9 @@ fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, choices: &[cadcraft_engine::PatternC
             ui.end_row();
         });
     } else {
-        if let Some(name) = crate::palettes::patterns::manager(ui, &f.pattern, choices) {
+        // LAMB (fork, T783): on a short phone screen the window still shows beside the swatches, to scroll it by.
+        let height = if phone { (ui.ctx().content_rect().height() * 0.4).min(220.0) } else { 220.0 };
+        if let Some(name) = crate::palettes::patterns::manager(ui, height, &f.pattern, choices) {
             *saved_source = None;
             f.pattern = name;
         }
@@ -762,7 +788,7 @@ fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, choices: &[cadcraft_engine::PatternC
     });
 }
 
-fn options_ui(ui: &mut egui::Ui, st: &mut HatchDlgState, action: &mut Action) {
+fn options_ui(ui: &mut egui::Ui, phone: bool, st: &mut HatchDlgState, action: &mut Action) {
     if st.edit.is_empty() || st.edit.len() == 1 {
         ui.strong(crate::tl!("Boundaries"));
         if ui.button(crate::tl!("Add: Pick points")).clicked() {
@@ -780,7 +806,7 @@ fn options_ui(ui: &mut egui::Ui, st: &mut HatchDlgState, action: &mut Action) {
             }
         });
         if !st.edit.is_empty() {
-            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+            let mut loops = |ui: &mut egui::Ui| {
                 for (i, outer) in st.loop_outer.iter().enumerate() {
                     let mut remove = st.remove_loops.contains(&i);
                     let label = format!("{} {} ({})", crate::tl!("Boundary"), i + 1, if *outer { crate::tl!("Outer") } else { crate::tl!("Island") });
@@ -792,7 +818,12 @@ fn options_ui(ui: &mut egui::Ui, st: &mut HatchDlgState, action: &mut Action) {
                         }
                     }
                 }
-            });
+            };
+            if phone {
+                loops(ui);
+            } else {
+                egui::ScrollArea::vertical().max_height(120.0).show(ui, loops);
+            }
             ui.label(crate::tl!("Select boundaries to remove"));
         }
         ui.separator();

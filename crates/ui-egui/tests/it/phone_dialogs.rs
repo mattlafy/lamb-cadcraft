@@ -18,8 +18,8 @@ const SHORT: Vec2 = Vec2::new(640.0, 200.0);
 
 type App = Harness<'static, CadApp>;
 
-/// Every dialog here, and its last button.
-const DIALOGS: [(&str, &str); 13] = [
+/// Every dialog here, and its last button or other control; empty where [`last_control`] finds it.
+const DIALOGS: [(&str, &str); 26] = [
     ("find", "Replace All"),
     ("rename", "Close"),
     ("textedit", "OK"),
@@ -34,7 +34,24 @@ const DIALOGS: [(&str, &str); 13] = [
     ("qselect", "Cancel"),
     ("quick_properties", "Close"),
     ("array", "Cancel"),
+    // LAMB T783
+    ("hatch", "Cancel"),
+    ("pdfimport", "Cancel"),
+    ("preview", "Close"),
+    ("dsettings", "Ortho (F8)"),
+    ("units", "Cancel"),
+    ("commands", ""),
+    ("language", ""),
+    ("ptype", "Set Size in Absolute Units"),
+    ("plot", "Cancel"),
+    ("csettings", "Angle tolerance (degrees)"),
+    ("battman", "Apply changes to existing references"),
+    ("battman_empty", "Open a drawing first."),
+    ("hatch_pattern", ""),
 ];
+
+/// Dialogs whose last control does not close them.
+const STAYS: [&str; 9] = ["find", "dsettings", "commands", "language", "ptype", "csettings", "battman", "battman_empty", "hatch_pattern"];
 
 fn harness(size: Vec2, phone: bool) -> App {
     let mut app = CadApp::new(Session::new(), Services::default());
@@ -143,6 +160,62 @@ fn open(h: &mut App, dialog: &str) -> Id {
             arraydlg::open(app, ArrayLiveKind::Polar);
             "array_dialog"
         }
+        "hatch" => {
+            app.ui.dialog = Some("hatch".into());
+            "hatch_dialog"
+        }
+        "pdfimport" => {
+            app.services.pick_open = Some(Box::new(|| Some("A house with a rather long drawing name.pdf".into())));
+            app.start("pdfimport");
+            "cc_pdf_import"
+        }
+        "preview" => {
+            app.ui.dialog = Some("preview".into());
+            "Plot Preview"
+        }
+        "dsettings" => {
+            app.ui.dialog = Some("dsettings".into());
+            "Drafting Settings"
+        }
+        "units" => {
+            app.ui.dialog = Some("units".into());
+            "Drawing Units"
+        }
+        "commands" => {
+            app.ui.dialog = Some("commands".into());
+            "Command Reference"
+        }
+        "language" => {
+            app.ui.dialog = Some("language".into());
+            "interface_language"
+        }
+        "ptype" => {
+            app.ui.dialog = Some("ptype".into());
+            "Point Style"
+        }
+        "plot" => {
+            app.ui.dialog = Some("plot".into());
+            "Plot"
+        }
+        "csettings" => {
+            app.ui.dialog = Some("csettings".into());
+            "Constraint Settings"
+        }
+        "battman" => {
+            attribute_block(app);
+            app.ui.dialog = Some("battman".into());
+            "Block Attribute Manager"
+        }
+        "battman_empty" => {
+            app.run("close", json!({})).unwrap();
+            assert!(app.session.doc().is_err());
+            app.ui.dialog = Some("battman".into());
+            "Block Attribute Manager"
+        }
+        "hatch_pattern" => {
+            app.session.start("hatch").unwrap();
+            "Hatch Pattern"
+        }
         _ => {
             for i in 0..12 {
                 let drawing = format!("A house with a rather long drawing name {i}.dxf");
@@ -152,7 +225,9 @@ fn open(h: &mut App, dialog: &str) -> Id {
         }
     };
     h.run_steps(8);
-    Id::unique(id)
+    // A window without an id of its own has its title's, which egui holds as an option.
+    let titled = ["preview", "ptype", "plot", "csettings", "battman", "battman_empty"];
+    if titled.contains(&dialog) { Id::unique(Some(id)) } else { Id::unique(id) }
 }
 
 /// Whether the dialog still waits for an answer.
@@ -162,6 +237,8 @@ fn is_open(app: &CadApp, dialog: &str) -> bool {
         "attentry" => app.session.attribute_entry().is_some(),
         "bedit_save" => app.bedit.ask_save,
         "quick_properties" => app.session.settings.qpmode,
+        "battman_empty" => app.ui.dialog.as_deref() == Some("battman"),
+        "hatch_pattern" => app.session.current_prompt().is_some_and(|p| p.picker.is_some()),
         "recovery" => !app.recovery.items.is_empty(),
         _ => app.ui.dialog.as_deref() == Some(dialog),
     }
@@ -181,9 +258,29 @@ fn click(h: &mut App, at: Pos2) {
     h.run_steps(3);
 }
 
-/// Where `label`'s button in `within` is.
+/// Where the control `label` in `within` is: a button if there is one.
 fn button(h: &App, within: Rect, label: &str) -> Option<Rect> {
-    h.query_all_by_role_and_label(Role::Button, label).map(|n| n.rect()).rfind(|r| within.x_range().contains(r.center().x))
+    [Role::Button, Role::CheckBox, Role::RadioButton, Role::Link, Role::TextInput, Role::Label]
+        .into_iter()
+        .find_map(|role| h.query_all_by_role_and_label(role, label).map(|n| n.rect()).rfind(|r| within.x_range().contains(r.center().x)))
+}
+
+/// Where `dialog`'s last control is: `last` as [`DIALOGS`] names it.
+fn last_control(h: &App, within: Rect, dialog: &str, last: &str) -> Option<Rect> {
+    match dialog {
+        "language" => h.query_all_by_role(Role::ComboBox).map(|n| n.rect()).rfind(|r| within.contains_rect(*r)),
+        "commands" => button(h, within, &cadcraft_engine::command_specs().last()?.id.to_ascii_uppercase()),
+        "hatch_pattern" => button(h, within, &cadcraft_engine::pattern_choices().last()?.name),
+        _ => button(h, within, last),
+    }
+}
+
+/// A control of the dialog `id` that is wider than its window, which does not scroll sideways.
+fn cut_off(h: &App, id: Id) -> Option<Rect> {
+    let r = area(h, id).x_range().expand(1.0);
+    let layer = egui::LayerId::new(egui::Order::Middle, id);
+    h.ctx
+        .viewport(|v| v.prev_pass.widgets.get_layer(layer).map(|w| w.rect).find(|w| w.is_positive() && !(r.contains(w.min.x) && r.contains(w.max.x))))
 }
 
 /// Scroll the window at `at` to its end.
@@ -193,7 +290,7 @@ fn scroll_down(h: &mut App, at: Pos2) {
         h.event(Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             source: egui::MouseWheelSource::Unknown,
-            delta: vec2(0.0, -100.0),
+            delta: vec2(0.0, -5000.0),
             phase: egui::TouchPhase::Move,
             modifiers: Modifiers::NONE,
         });
@@ -208,10 +305,19 @@ fn misfit(size: Vec2, dialog: &str, last: &str) -> Option<String> {
     let mut h = harness(size, true);
     let id = open(&mut h, dialog);
     assert!(is_open(h.state(), dialog), "{dialog} opens");
+    if dialog == "preview" {
+        assert!(h.query_all_by_label_contains(" · ").next().is_some(), "the sheet is shown");
+    }
     let room = h.ctx.content_rect().shrink(7.0);
-    let r = area(&h, id);
+    let Some(r) = h.ctx.memory(|m| m.area_rect(id)) else { return Some("not shown".into()) };
     if !room.contains_rect(r) {
         return Some(format!("{r:?}"));
+    }
+    // The save question's title bar is 3 points wider than its window, which is as narrow as its text.
+    if dialog != "bedit_save"
+        && let Some(w) = cut_off(&h, id)
+    {
+        return Some(format!("{w:?} is cut off by {r:?}"));
     }
     // Later is there without scrolling.
     if dialog != "recovery" {
@@ -221,10 +327,11 @@ fn misfit(size: Vec2, dialog: &str, last: &str) -> Option<String> {
     if !room.contains_rect(r) {
         return Some(format!("scrolled: {r:?}"));
     }
-    let Some(b) = button(&h, r, last).filter(|b| r.contains_rect(*b)) else {
-        return Some(format!("{last}: {:?} in {r:?}", button(&h, r, last)));
+    let b = last_control(&h, r, dialog, last);
+    let Some(b) = b.filter(|b| r.contains_rect(*b)) else {
+        return Some(format!("{last}: {b:?} in {r:?}"));
     };
-    if dialog != "find" {
+    if !STAYS.contains(&dialog) {
         click(&mut h, b.center());
         if is_open(h.state(), dialog) {
             return Some(format!("{last} at {b:?} does not close it"));
@@ -245,7 +352,7 @@ fn dialogs_fit_the_phone_and_their_last_button_is_reached() {
 }
 
 /// The sizes the dialogs have off the phone layout, in the order of [`DIALOGS`].
-const DESKTOP_SIZES: [(Vec2, [(f32, f32); 13]); 3] = [
+const DESKTOP_SIZES: [(Vec2, [(f32, f32); 26]); 3] = [
     (
         PORTRAIT,
         [
@@ -262,6 +369,19 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 13]); 3] = [
             (350.0, 466.5),
             (254.0, 281.0),
             (340.0, 449.0),
+            (606.0, 609.0),
+            (340.0, 275.0),
+            (713.0, 643.0),
+            (374.4, 640.0),
+            (373.2, 383.0),
+            (524.3, 480.0),
+            (340.0, 74.0),
+            (340.0, 294.0),
+            (468.2, 453.5),
+            (340.0, 397.0),
+            (350.0, 529.0),
+            (340.0, 68.0),
+            (322.0, 430.0),
         ],
     ),
     (
@@ -280,6 +400,19 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 13]); 3] = [
             (380.0, 466.5),
             (254.0, 281.0),
             (340.0, 221.0),
+            (606.0, 474.0),
+            (340.0, 275.0),
+            (713.0, 643.0),
+            (374.4, 200.0),
+            (373.2, 383.0),
+            (630.0, 190.0),
+            (340.0, 74.0),
+            (340.0, 294.0),
+            (468.2, 453.5),
+            (340.0, 397.0),
+            (460.0, 461.0),
+            (340.0, 68.0),
+            (322.0, 190.0),
         ],
     ),
     (
@@ -298,6 +431,19 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 13]); 3] = [
             (380.0, 466.5),
             (254.0, 281.0),
             (340.0, 449.0),
+            (606.0, 609.0),
+            (340.0, 275.0),
+            (713.0, 643.0),
+            (374.4, 760.0),
+            (373.2, 383.0),
+            (640.0, 480.0),
+            (340.0, 74.0),
+            (340.0, 294.0),
+            (468.2, 453.5),
+            (340.0, 397.0),
+            (460.0, 529.0),
+            (340.0, 68.0),
+            (322.0, 430.0),
         ],
     ),
 ];
@@ -309,7 +455,10 @@ fn dialogs_keep_their_size_off_the_phone_layout() {
         for ((dialog, _), (width, height)) in DIALOGS.into_iter().zip(sizes) {
             let mut h = harness(size, false);
             let id = open(&mut h, dialog);
-            let r = area(&h, id);
+            let Some(r) = h.ctx.memory(|m| m.area_rect(id)) else {
+                wrong.push(format!("{dialog} at {size:?} is not shown"));
+                continue;
+            };
             if (r.size() - vec2(width, height)).abs().max_elem() >= 1.0 {
                 wrong.push(format!("SIZE {dialog} at {size:?}: ({:.1}, {:.1}), was ({width}, {height})", r.width(), r.height()));
             }
@@ -361,9 +510,18 @@ fn the_focused_text_box_stays_in_view_as_the_keyboard_opens() {
 
 #[test]
 fn the_last_text_box_of_a_long_dialog_stays_in_view_as_the_keyboard_opens() {
-    for dialog in ["wblock", "attedit"] {
+    for (dialog, tick) in [("wblock", None), ("attedit", None), ("hatch", Some("Create a custom hatch pattern")), ("plot", Some("Fit to paper"))] {
         let mut h = harness(PORTRAIT, true);
         let id = open(&mut h, dialog);
+        // The option that shows or allows its last text box.
+        if let Some(option) = tick {
+            let at = area(&h, id).left_center() + vec2(5.0, 10.0);
+            scroll_down(&mut h, at);
+            let r = area(&h, id);
+            let option = button(&h, r, option).filter(|b| r.contains_rect(*b)).unwrap();
+            click(&mut h, option.center());
+            h.run_steps(5);
+        }
         let at = area(&h, id).left_center() + vec2(5.0, 10.0);
         scroll_down(&mut h, at);
         let r = area(&h, id);

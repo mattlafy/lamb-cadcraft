@@ -281,7 +281,9 @@ fn point_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action
     let size = if pdsize == 0.0 { 5.0 } else { pdsize.abs() };
     let set = |m: i64, size: f64, rel: bool| Some(("ddptype", json!({ "pdmode": m, "pdsize": if rel { -size } else { size } })));
     let mut action = None;
-    egui::Window::new("Point Style").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
+    let phone = app.phone_layout();
+    let window = egui::Window::new("Point Style").open(open).collapsible(false).resizable(false);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         egui::Grid::new("ptype_grid").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
             for (i, v) in PDMODES.iter().enumerate() {
                 let (rect, r) = ui.allocate_exact_size(vec2(44.0, 36.0), Sense::click());
@@ -316,6 +318,7 @@ fn point_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action
         if ui.radio(!rel, "Set Size in Absolute Units").clicked() && rel {
             action = set(mode, size, false);
         }
+        crate::phone::follow_focus(phone, ui);
     });
     action
 }
@@ -575,7 +578,7 @@ fn page_setup(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action 
             right.label(RichText::new(format!("Page setup of {name}")).strong());
             // Layout plotting always prints the whole sheet, so only that area is offered.
             let unit_mm = cadcraft_render::paper::page_unit_mm(d, page);
-            let rows = PageRows { areas: &["layout"], scale: true, center: true, paper_mm: Some(unit_mm == 1.0), unit_mm };
+            let rows = PageRows { areas: &["layout"], scale: true, center: true, paper_mm: Some(unit_mm == 1.0), unit_mm, list: None };
             egui::Grid::new("pagesetup_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(right, |ui| {
                 if let Some((k, v)) = page_rows(ui, egui::Id::unique(("pagesetup", uid, name, opened)), page, &rows, &choices, None) {
                     if k == NEW_TABLE || k == EDIT_TABLE {
@@ -666,6 +669,8 @@ struct PageRows {
     /// Millimetres per unit of a custom sheet's width and height fields: the layout's paper units,
     /// millimetres on Model (a custom Model sheet is a millimetre sheet).
     unit_mm: f64,
+    /// LAMB (fork, T783): on a phone, the width of the lists.
+    list: Option<f32>,
 }
 
 /// The temp ids of a custom sheet's width and height fields: the text being typed, or typed and
@@ -688,7 +693,7 @@ fn size_invalid(ctx: &egui::Context, salt: egui::Id, unit_mm: f64) -> bool {
 /// the new size as a `size` change (`width` and `height` mm, `landscape` from the typed shape).
 /// Text that is no size from 1 to 5080 mm stays in its field with an error, announced, until it
 /// is corrected; the dialog's other actions wait for it.
-fn size_rows(ui: &mut egui::Ui, page: &cadcraft_doc::PageSetup, unit_mm: f64, ids: [egui::Id; 2]) -> Option<Value> {
+fn size_rows(ui: &mut egui::Ui, wrap: bool, page: &cadcraft_doc::PageSetup, unit_mm: f64, ids: [egui::Id; 2]) -> Option<Value> {
     let max = cadcraft_doc::MAX_PAPER_MM;
     let inches = unit_mm != 1.0;
     let sheet = if page.landscape { [page.height_mm, page.width_mm] } else { [page.width_mm, page.height_mm] };
@@ -735,11 +740,24 @@ fn size_rows(ui: &mut egui::Ui, page: &cadcraft_doc::PageSetup, unit_mm: f64, id
         } else {
             crate::tf!("Type a size from {min} to {max} mm", min = 1, max = fmt_num(max))
         };
-        let shown = ui.colored_label(Tokens::get().warn, text);
+        let shown = warning(ui, wrap, text);
         ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
         ui.end_row();
     }
     out
+}
+
+/// A warning in the page-setup rows, over more than one line where a phone's screen is too narrow.
+fn warning(ui: &mut egui::Ui, wrap: bool, text: impl Into<String>) -> egui::Response {
+    let label = egui::Label::new(RichText::new(text).color(Tokens::get().warn));
+    ui.add(if wrap { label.wrap() } else { label })
+}
+
+/// A list of the page-setup rows: 190 points wide, or `width`, where a phone's screen sets it, with
+/// a longer name cut off.
+fn page_list(width: Option<f32>, id: impl egui::AsIdSalt, selected: &str) -> egui::ComboBox<'static> {
+    let list = egui::ComboBox::from_id_salt(id).selected_text(selected).width(width.unwrap_or(190.0));
+    if width.is_some() { list.truncate() } else { list }
 }
 
 /// The devices and plot style tables the page-setup rows offer.
@@ -838,7 +856,7 @@ fn page_rows(
 ) -> Option<(&'static str, Value)> {
     let mut change = None;
     ui.label("Printer/plotter");
-    egui::ComboBox::from_id_salt(salt.with("device")).selected_text(device_label(page)).width(190.0).show_ui(ui, |ui| {
+    page_list(rows.list, salt.with("device"), device_label(page)).show_ui(ui, |ui| {
         if ui.selectable_label(device_label(page) == "None", "None").on_hover_text("PDF on the paper chosen below").clicked()
             && device_label(page) != "None"
         {
@@ -860,7 +878,7 @@ fn page_rows(
     let sizable = device.is_none_or(|dev| !dev.system);
     let custom = sizable && cadcraft_engine::cmd::plotters::custom_paper(device, page);
     let paper_label = ui.label("Paper size");
-    let menu = egui::ComboBox::from_id_salt(salt.with("paper")).selected_text(page.paper.as_str()).width(190.0).show_ui(ui, |ui| {
+    let menu = page_list(rows.list, salt.with("paper"), page.paper.as_str()).show_ui(ui, |ui| {
         let names: Vec<&str> = match device {
             Some(dev) => dev.papers.iter().map(|p| p.name.as_str()).collect(),
             None => cadcraft_render::PAPER_SIZES.iter().map(|p| p.name).collect(),
@@ -892,7 +910,7 @@ fn page_rows(
     }
     ui.data_mut(|d| d.insert_temp(salt.with("size_for"), typed_for));
     // A size typed and left by clicking another control wins this frame: the typing is not lost.
-    let typed = if custom { size_rows(ui, page, rows.unit_mm, ids) } else { None };
+    let typed = if custom { size_rows(ui, rows.list.is_some(), page, rows.unit_mm, ids) } else { None };
     ui.label("Orientation");
     ui.horizontal(|ui| {
         if ui.radio(!page.landscape, "Portrait").clicked() && page.landscape {
@@ -958,7 +976,7 @@ fn page_rows(
         }
         if supported && !*center && offset_mm.iter().any(|v| !v.is_finite() || v.abs() > cadcraft_render::paper::MAX_PLOT_OFFSET_MM) {
             ui.label("");
-            ui.colored_label(Tokens::get().warn, "Offsets must be within ±100000 mm");
+            warning(ui, rows.list.is_some(), "Offsets must be within ±100000 mm");
             ui.end_row();
         }
     }
@@ -998,8 +1016,9 @@ fn page_rows(
     }
     ui.end_row();
     let label = ui.label("Plot style table");
-    ui.horizontal(|ui| {
-        let menu = egui::ComboBox::from_id_salt(salt.with("styles")).selected_text(style_label(page)).width(190.0).show_ui(ui, |ui| {
+    // LAMB (fork, T783): on a phone Edit... goes under the list.
+    let table = |ui: &mut egui::Ui| {
+        let menu = page_list(rows.list, salt.with("styles"), style_label(page)).show_ui(ui, |ui| {
             if ui.selectable_label(style_label(page) == "None", "None").clicked() && style_label(page) != "None" {
                 change = Some(("plotStyleTable", json!("None")));
             }
@@ -1021,7 +1040,12 @@ fn page_rows(
         if edit.clicked() {
             change = Some((EDIT_TABLE, json!(page.plot_style_table)));
         }
-    });
+    };
+    if rows.list.is_some() {
+        ui.vertical(table);
+    } else {
+        ui.horizontal(table);
+    }
     ui.end_row();
     typed.map(|v| ("size", v)).or(change)
 }
@@ -1322,10 +1346,14 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let (mut cancel, mut action, mut pick, mut preview) = (false, None, false, false);
     let mut menu = None;
     let center = ctx.content_rect().center();
-    egui::Window::new("Plot").open(open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(center).show(ctx, |ui| {
+    let phone = app.phone_layout();
+    // LAMB (fork, T783): the lists beside their labels, as wide as a phone leaves them.
+    let list = phone.then(|| (crate::phone::fit_width(phone, ctx, &egui::Frame::window(&ctx.global_style()), 480.0) - 125.0).clamp(0.0, 190.0));
+    let window = egui::Window::new("Plot").open(open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(center);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         egui::Grid::new("plot_target").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
             ui.label("Layout");
-            egui::ComboBox::from_id_salt("plot_layout").selected_text(st.target.as_str()).width(190.0).show_ui(ui, |ui| {
+            page_list(list, "plot_layout", st.target.as_str()).show_ui(ui, |ui| {
                 for n in &targets {
                     if ui.selectable_label(*n == st.target, n).clicked() && *n != st.target {
                         st.page = plot_page(d, n);
@@ -1336,12 +1364,12 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             ui.end_row();
         });
         ui.separator();
-        ui.horizontal_top(|ui| {
+        crate::dialogs::side_by_side(phone, ui, |ui| {
             egui::Grid::new("plot_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                 let rows = if model {
-                    PageRows { areas: MODEL_AREAS, scale: true, center: false, paper_mm: None, unit_mm: 1.0 }
+                    PageRows { areas: MODEL_AREAS, scale: true, center: false, paper_mm: None, unit_mm: 1.0, list }
                 } else {
-                    PageRows { areas: &["layout"], scale: false, center: false, paper_mm: None, unit_mm }
+                    PageRows { areas: &["layout"], scale: false, center: false, paper_mm: None, unit_mm, list }
                 };
                 let placement = model.then_some((&mut st.center, &mut st.offset_mm, offset_supported));
                 if let Some((k, v)) = page_rows(ui, salt, &st.page, &rows, &choices, placement) {
@@ -1359,15 +1387,17 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                 if model && st.page.plot_area == "window" {
                     for (i, label) in [(0, "First corner"), (2, "Opposite corner")] {
                         ui.label(label);
-                        ui.horizontal(|ui| {
+                        crate::dialogs::side_by_side(phone, ui, |ui| {
                             for (j, axis) in ["X", "Y"].iter().enumerate() {
-                                let axis_label = ui.label(*axis);
-                                let k = i + j;
-                                if let Some(slot) = st.window.get_mut(k)
-                                    && let Some(v) = num_field(ui, ("plot_window", k), *slot, Some(axis_label.id))
-                                {
-                                    *slot = v;
-                                }
+                                ui.horizontal(|ui| {
+                                    let axis_label = ui.label(*axis);
+                                    let k = i + j;
+                                    if let Some(slot) = st.window.get_mut(k)
+                                        && let Some(v) = num_field(ui, ("plot_window", k), *slot, Some(axis_label.id))
+                                    {
+                                        *slot = v;
+                                    }
+                                });
                             }
                         });
                         ui.end_row();
@@ -1406,6 +1436,7 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             // Focus stays where it was, so the wait is announced.
             ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
         }
+        crate::phone::follow_focus(phone, ui);
     });
     set_temp(ctx, "plot_state", st.clone());
     // The manager takes the dialog's place and brings it back, with these settings, when it closes.
@@ -1529,7 +1560,9 @@ fn constraint_settings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -
     let types = cadcraft_doc::ParametricSettings::default().auto_types;
     let mut action = None;
     let set = |k: &str, v: Value| Some(("constraintsettings", json!({ k: v })));
-    egui::Window::new("Constraint Settings").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
+    let phone = app.phone_layout();
+    let window = egui::Window::new("Constraint Settings").open(open).collapsible(false).resizable(false);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         ui.heading("Geometric");
         let mut infer = s.infer;
         if ui.checkbox(&mut infer, "Infer geometric constraints").changed() {
@@ -1554,7 +1587,8 @@ fn constraint_settings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -
         ui.separator();
         ui.heading("AutoConstrain");
         ui.label(RichText::new("Constraint types AUTOCONSTRAIN applies").color(t.text_dim));
-        egui::Grid::new("csettings_types").num_columns(3).show(ui, |ui| {
+        let columns = if phone { 2 } else { 3 };
+        egui::Grid::new("csettings_types").num_columns(columns).show(ui, |ui| {
             for (i, ty) in types.iter().enumerate() {
                 let mut on = s.auto_types.iter().any(|a| a.eq_ignore_ascii_case(ty));
                 if ui.checkbox(&mut on, ty.as_str()).changed() {
@@ -1562,7 +1596,7 @@ fn constraint_settings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -
                         types.iter().filter(|x| if *x == ty { on } else { s.auto_types.iter().any(|a| a.eq_ignore_ascii_case(x)) }).collect();
                     action = set("autoTypes", json!(list));
                 }
-                if i % 3 == 2 {
+                if i % columns == columns - 1 {
                     ui.end_row();
                 }
             }
@@ -1579,6 +1613,7 @@ fn constraint_settings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -
             }
             ui.end_row();
         });
+        crate::phone::follow_focus(phone, ui);
     });
     action
 }
