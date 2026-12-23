@@ -253,172 +253,196 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         Some(_) => "Layer Properties Manager — current viewport",
         None => "Layer Properties Manager",
     };
-    egui::Window::new(crate::i18n::t(title))
+    // LAMB (fork, T785): on a phone the window fits its screen, the filters are above the table, and
+    // the table scrolls sideways in it.
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::i18n::t(title))
         .id(egui::Id::unique("lpm_window"))
         .open(open)
         .default_size(vec2(1180.0, 440.0))
         .min_width(640.0)
-        .resizable(true)
-        .show(ctx, |ui| {
-            // ----- tool row -----
-            ui.horizontal(|ui| {
-                if icons::button(ui, Icon::Plus, 24.0, "New Layer", false).clicked() {
-                    let name = next_layer_name(d);
-                    actions.push(("layer.new", json!({ "name": name })));
-                    st.renaming = Some((name.clone(), name.clone()));
-                    st.selected = Some(name);
-                }
-                if icons::button(ui, Icon::Close, 24.0, "Delete Layer", false).clicked()
-                    && let Some(s) = &st.selected
-                {
-                    actions.push(("layer.delete", json!({ "name": s })));
-                }
-                if icons::button(ui, Icon::MakeCurrent, 24.0, "Set Current", false).clicked()
-                    && let Some(s) = &st.selected
-                {
-                    actions.push(("layer.current", json!({ "name": s })));
-                }
-                ui.separator();
-                // Layer states.
-                ui.label(crate::tl!("Layer State"));
-                let label = st.state_sel.clone().unwrap_or_else(|| crate::tl!("Unsaved Layer State").into());
-                egui::ComboBox::from_id_salt("lpm_states").selected_text(label).width(170.0).show_ui(ui, |ui| {
-                    for s in &states {
-                        if ui.selectable_label(st.state_sel.as_deref() == Some(s), s).clicked() {
-                            st.state_sel = Some(s.clone());
-                        }
-                    }
-                    if states.is_empty() {
-                        ui.label(RichText::new(crate::tl!("No saved layer states")).color(t.text_dim));
-                    }
-                });
-                let has = st.state_sel.is_some();
-                if ui.add_enabled(has, egui::Button::new(crate::tl!("Restore"))).clicked()
-                    && let Some(s) = &st.state_sel
-                {
-                    actions.push(("layerstate.restore", json!({ "name": s })));
-                }
-                if ui.add_enabled(has, egui::Button::new(crate::tl!("Delete"))).clicked()
-                    && let Some(s) = st.state_sel.take()
-                {
-                    actions.push(("layerstate.delete", json!({ "name": s })));
-                }
-                ui.add(egui::TextEdit::singleline(&mut st.state_name).hint_text(crate::tl!("New state name")).desired_width(120.0))
-                    .on_hover_text(crate::tl!("New state name"));
-                if ui.add_enabled(!st.state_name.trim().is_empty(), egui::Button::new(crate::tl!("Save State"))).clicked() {
-                    let n = st.state_name.trim().to_string();
-                    actions.push(("layerstate.save", json!({ "name": n })));
-                    st.state_sel = Some(n);
-                    st.state_name.clear();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(crate::tl!("Search for layer")).desired_width(160.0))
-                        .on_hover_text(crate::tl!("Search for layer"));
-                    icons::paint(
-                        ui.painter(),
-                        Rect::from_center_size(ui.cursor().right_center() - vec2(8.0, 0.0), vec2(14.0, 14.0)),
-                        Icon::Search,
-                        false,
-                    );
-                    ui.add_space(18.0);
-                });
-            });
+        .resizable(true);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        let search = |ui: &mut egui::Ui, st: &mut LpmState, width: f32| {
+            ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(crate::tl!("Search for layer")).desired_width(width))
+                .on_hover_text(crate::tl!("Search for layer"));
+        };
+        // ----- tool row -----
+        crate::dialogs::row(phone, ui, |ui| {
+            if icons::button(ui, Icon::Plus, 24.0, "New Layer", false).clicked() {
+                let name = next_layer_name(d);
+                actions.push(("layer.new", json!({ "name": name })));
+                st.renaming = Some((name.clone(), name.clone()));
+                st.selected = Some(name);
+            }
+            if icons::button(ui, Icon::Close, 24.0, "Delete Layer", false).clicked()
+                && let Some(s) = &st.selected
+            {
+                actions.push(("layer.delete", json!({ "name": s })));
+            }
+            if icons::button(ui, Icon::MakeCurrent, 24.0, "Set Current", false).clicked()
+                && let Some(s) = &st.selected
+            {
+                actions.push(("layer.current", json!({ "name": s })));
+            }
             ui.separator();
-            // A fixed-height table: the window keeps its size instead of growing to the screen.
-            let avail = 330.0;
-            ui.horizontal_top(|ui| {
-                // Cap the row: the vertical separator below takes all the height it is offered, and a
-                // resizable window offers its whole previous height, so the window grew every frame (#29).
-                ui.set_max_height(avail);
-                // ----- filter tree -----
-                ui.allocate_ui_with_layout(vec2(150.0, avail), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_min_width(150.0);
-                    ui.label(RichText::new(crate::tl!("Filters")).small().color(t.text_dim));
-                    for (i, l) in ["All", "All Used Layers"].iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(if i == 0 { 0.0 } else { 14.0 });
-                            if ui.selectable_label(st.filter == i as u8, crate::i18n::t(l)).clicked() {
-                                st.filter = i as u8;
-                            }
-                        });
+            // Layer states.
+            ui.label(crate::tl!("Layer State"));
+            let label = st.state_sel.clone().unwrap_or_else(|| crate::tl!("Unsaved Layer State").into());
+            egui::ComboBox::from_id_salt("lpm_states").selected_text(label).width(170.0).show_ui(ui, |ui| {
+                for s in &states {
+                    if ui.selectable_label(st.state_sel.as_deref() == Some(s), s).clicked() {
+                        st.state_sel = Some(s.clone());
                     }
-                    ui.add_space(8.0);
-                    if let Some((h, _)) = &vp {
-                        ui.label(RichText::new(crate::tf!("Viewport {id}", id = h.hex())).small().color(t.text_dim));
-                    }
-                });
-                ui.separator();
-                // ----- the table -----
-                ui.vertical(|ui| {
-                    egui::ScrollArea::both().id_salt("lpm_table").auto_shrink([false, false]).max_height(avail).show(ui, |ui| {
-                        let mut cols: Vec<&str> =
-                            vec!["Status", "Name", "On", "Freeze", "Lock", "Plot", "Color", "Linetype", "Lineweight", "Transparency"];
-                        let two_state = cadcraft_engine::layer_rule::two_state();
-                        if two_state {
-                            cols.retain(|c| !["Freeze", "Plot"].contains(c));
-                        }
-                        if vp.is_some() {
-                            cols.extend(["VP Freeze", "VP Color"]);
-                        }
-                        if !two_state {
-                            cols.push("New VP Freeze");
-                        }
-                        cols.push("Description");
-                        egui::Grid::new("lpm_grid").striped(true).num_columns(cols.len()).spacing(vec2(10.0, 3.0)).min_row_height(22.0).show(
-                            ui,
-                            |ui| {
-                                for h in &cols {
-                                    if *h == "Name" {
-                                        let arrow = if st.sort_desc { " ▼" } else { " ▲" };
-                                        if ui
-                                            .add(
-                                                egui::Label::new(RichText::new(format!("{}{arrow}", crate::tl!("Name"))).strong())
-                                                    .sense(Sense::click()),
-                                            )
-                                            .clicked()
-                                        {
-                                            st.sort_desc = !st.sort_desc;
-                                        }
-                                    } else {
-                                        ui.label(RichText::new(crate::i18n::t(h)).strong());
-                                    }
-                                }
-                                ui.end_row();
-                                for l in &shown {
-                                    row(
-                                        ui,
-                                        LayerRow {
-                                            layer: l,
-                                            current: &cur,
-                                            used: &used,
-                                            viewport: vp.as_ref(),
-                                            linetypes: &linetypes,
-                                            library: &library,
-                                            state: &mut st,
-                                            actions: &mut actions,
-                                        },
-                                    );
-                                    ui.end_row();
-                                }
-                            },
-                        );
-                    });
-                });
+                }
+                if states.is_empty() {
+                    ui.label(RichText::new(crate::tl!("No saved layer states")).color(t.text_dim));
+                }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(crate::tf!(
-                        "Layers displayed: {shown} of {total}.   Current layer: {layer}",
-                        shown = shown.len(),
-                        total = total,
-                        layer = cur
-                    ))
-                    .small()
-                    .color(t.text_dim),
+            let has = st.state_sel.is_some();
+            if ui.add_enabled(has, egui::Button::new(crate::tl!("Restore"))).clicked()
+                && let Some(s) = &st.state_sel
+            {
+                actions.push(("layerstate.restore", json!({ "name": s })));
+            }
+            if ui.add_enabled(has, egui::Button::new(crate::tl!("Delete"))).clicked()
+                && let Some(s) = st.state_sel.take()
+            {
+                actions.push(("layerstate.delete", json!({ "name": s })));
+            }
+            ui.add(egui::TextEdit::singleline(&mut st.state_name).hint_text(crate::tl!("New state name")).desired_width(120.0))
+                .on_hover_text(crate::tl!("New state name"));
+            if ui.add_enabled(!st.state_name.trim().is_empty(), egui::Button::new(crate::tl!("Save State"))).clicked() {
+                let n = st.state_name.trim().to_string();
+                actions.push(("layerstate.save", json!({ "name": n })));
+                st.state_sel = Some(n);
+                st.state_name.clear();
+            }
+            if phone {
+                return;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                search(ui, &mut st, 160.0);
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(ui.cursor().right_center() - vec2(8.0, 0.0), vec2(14.0, 14.0)),
+                    Icon::Search,
+                    false,
                 );
+                ui.add_space(18.0);
             });
         });
+        if phone {
+            search(ui, &mut st, f32::INFINITY);
+        }
+        ui.separator();
+        // A fixed-height table: the window keeps its size instead of growing to the screen.
+        let avail = 330.0;
+        crate::phone::panes(
+            phone,
+            ui,
+            &mut st,
+            // ----- filter tree -----
+            |ui, st| {
+                ui.label(RichText::new(crate::tl!("Filters")).small().color(t.text_dim));
+                for (i, l) in ["All", "All Used Layers"].iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(if i == 0 { 0.0 } else { 14.0 });
+                        if ui.selectable_label(st.filter == i as u8, crate::i18n::t(l)).clicked() {
+                            st.filter = i as u8;
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                if let Some((h, _)) = &vp {
+                    ui.label(RichText::new(crate::tf!("Viewport {id}", id = h.hex())).small().color(t.text_dim));
+                }
+            },
+            // ----- the table -----
+            |ui, st| {
+                let scroll = if phone { egui::ScrollArea::horizontal() } else { egui::ScrollArea::both().max_height(avail) };
+                scroll.id_salt("lpm_table").auto_shrink([false, phone]).show(ui, |ui| {
+                    let mut cols: Vec<&str> =
+                        vec!["Status", "Name", "On", "Freeze", "Lock", "Plot", "Color", "Linetype", "Lineweight", "Transparency"];
+                    let two_state = cadcraft_engine::layer_rule::two_state();
+                    if two_state {
+                        cols.retain(|c| !["Freeze", "Plot"].contains(c));
+                    }
+                    if vp.is_some() {
+                        cols.extend(["VP Freeze", "VP Color"]);
+                    }
+                    if !two_state {
+                        cols.push("New VP Freeze");
+                    }
+                    cols.push("Description");
+                    if phone {
+                        // The name comes first ([`layer_identity`]).
+                        cols.swap(0, 1);
+                    }
+                    egui::Grid::new("lpm_grid").striped(true).num_columns(cols.len()).spacing(vec2(10.0, 3.0)).min_row_height(22.0).show(ui, |ui| {
+                        for h in &cols {
+                            if *h == "Name" {
+                                let arrow = if st.sort_desc { " ▼" } else { " ▲" };
+                                if ui
+                                    .add(egui::Label::new(RichText::new(format!("{}{arrow}", crate::tl!("Name"))).strong()).sense(Sense::click()))
+                                    .clicked()
+                                {
+                                    st.sort_desc = !st.sort_desc;
+                                }
+                            } else {
+                                ui.label(RichText::new(crate::i18n::t(h)).strong());
+                            }
+                        }
+                        ui.end_row();
+                        for l in &shown {
+                            row(
+                                ui,
+                                LayerRow {
+                                    phone,
+                                    layer: l,
+                                    current: &cur,
+                                    used: &used,
+                                    viewport: vp.as_ref(),
+                                    linetypes: &linetypes,
+                                    library: &library,
+                                    state: st,
+                                    actions: &mut actions,
+                                },
+                            );
+                            ui.end_row();
+                        }
+                    });
+                });
+            },
+            |ui, st, filters, table| {
+                ui.horizontal_top(|ui| {
+                    // Cap the row: the vertical separator below takes all the height it is offered, and a
+                    // resizable window offers its whole previous height, so the window grew every frame (#29).
+                    ui.set_max_height(avail);
+                    ui.allocate_ui_with_layout(vec2(150.0, avail), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_width(150.0);
+                        filters(ui, st);
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| table(ui, st));
+                });
+            },
+        );
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(crate::tf!(
+                    "Layers displayed: {shown} of {total}.   Current layer: {layer}",
+                    shown = shown.len(),
+                    total = total,
+                    layer = cur
+                ))
+                .small()
+                .color(t.text_dim),
+            );
+        });
+        crate::phone::follow_focus(phone, ui);
+    });
     ctx.data_mut(|dd| dd.insert_temp(sid, st));
     for (c, p) in actions {
         let _ = app.run(c, p);
@@ -427,6 +451,8 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 
 /// One Layer Properties Manager row.
 struct LayerRow<'a> {
+    /// LAMB (fork, T785): the name comes before the status.
+    phone: bool,
     layer: &'a Layer,
     current: &'a str,
     used: &'a std::collections::HashSet<String>,
@@ -450,9 +476,9 @@ pub(crate) fn state_action(shift: bool, name: &str, property: &str, value: bool)
 }
 
 fn row(ui: &mut egui::Ui, args: LayerRow<'_>) {
-    let LayerRow { layer: l, current: cur, used, viewport: vp, linetypes, library, state: st, actions } = args;
+    let LayerRow { phone, layer: l, current: cur, used, viewport: vp, linetypes, library, state: st, actions } = args;
     let t = Tokens::get();
-    let name = layer_identity(ui, l, cur, used, st, actions);
+    let name = layer_identity(phone, ui, l, cur, used, st, actions);
     // On / Freeze / Lock / Plot.
     let two_state = cadcraft_engine::layer_rule::two_state();
     let on = layer_ext::is_on(l);
@@ -662,7 +688,9 @@ fn new_vp_freeze_cell(ui: &mut egui::Ui, l: &Layer, actions: &mut Vec<(&'static 
     }
 }
 
+/// A layer's status and name; on a phone the name is first (LAMB, T785).
 fn layer_identity(
+    phone: bool,
     ui: &mut egui::Ui,
     l: &Layer,
     cur: &str,
@@ -676,20 +704,25 @@ fn layer_identity(
     let is_used = used.contains(&name.to_ascii_lowercase());
     let selected = st.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&name));
     // Status.
-    let (sr, sresp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
-    if selected {
-        ui.painter().rect_filled(sr, 2.0, t.accent.gamma_multiply(0.35));
-    }
-    status_icon(ui.painter(), sr.shrink(2.0), current, is_used);
-    let tip = if current {
-        "Current layer"
-    } else if is_used {
-        "Layer contains objects (double-click to make current)"
-    } else {
-        "Layer is empty (double-click to make current)"
+    let status = |ui: &mut egui::Ui, actions: &mut Vec<(&'static str, Value)>| {
+        let (sr, sresp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+        if selected {
+            ui.painter().rect_filled(sr, 2.0, t.accent.gamma_multiply(0.35));
+        }
+        status_icon(ui.painter(), sr.shrink(2.0), current, is_used);
+        let tip = if current {
+            "Current layer"
+        } else if is_used {
+            "Layer contains objects (double-click to make current)"
+        } else {
+            "Layer is empty (double-click to make current)"
+        };
+        if sresp.on_hover_text(crate::i18n::t(tip)).double_clicked() {
+            actions.push(("layer.current", json!({ "name": name })));
+        }
     };
-    if sresp.on_hover_text(crate::i18n::t(tip)).double_clicked() {
-        actions.push(("layer.current", json!({ "name": name })));
+    if !phone {
+        status(ui, actions);
     }
     // Name (double-click or F2-style rename).
     match st.renaming.clone() {
@@ -740,6 +773,9 @@ fn layer_identity(
                 }
             });
         }
+    }
+    if phone {
+        status(ui, actions);
     }
     name
 }
