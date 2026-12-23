@@ -473,7 +473,7 @@ pub fn read_document(d: &Drawing) -> Result<LambDocument, SchemaError> {
     if found > u64::from(SCHEMA_VERSION) {
         return Err(SchemaError::FutureVersion { found, supported: SCHEMA_VERSION });
     }
-    let mut doc: LambDocument = serde_json::from_value(v.clone()).map_err(|e| malformed(what, e))?;
+    let mut doc: LambDocument = LambDocument::deserialize(v).map_err(|e| malformed(what, e))?;
     clear_entities(&mut doc);
     Ok(doc)
 }
