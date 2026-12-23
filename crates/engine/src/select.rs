@@ -4042,16 +4042,35 @@ mod hit_geom_cache_tests {
         ins.insert = Vec3::new(0.0, 5_000.0, 0.0);
         let h = d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
         let other = d.entity(h).unwrap().as_ref().clone();
-        let boxes = hit_geom_cache::block_boxes(&d, &[]);
+        with_steady_fonts(|| check_block_boxes(&d, &e, &other));
+    }
+
+    /// Runs `check` while no other test changes the process's fonts, which starts every thread's
+    /// cache over: a run they changed under is done again.
+    fn with_steady_fonts(check: impl Fn() + Sync) {
+        for _ in 0..50 {
+            let fonts = cadcraft_fonts::ttf::revision();
+            // A thread of its own has a cache of its own.
+            let result = std::thread::scope(|s| s.spawn(&check).join());
+            if fonts != cadcraft_fonts::ttf::revision() {
+                continue;
+            }
+            return result.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        }
+        panic!("the fonts changed under every run");
+    }
+
+    fn check_block_boxes(d: &Drawing, e: &Entity, other: &Entity) {
+        let boxes = hit_geom_cache::block_boxes(d, &[]);
         let size = || boxes.lock().unwrap().bytes();
         assert_eq!(size(), 0);
-        let _ = insert_distance(&d, &e, 0.1, &[], Vec2::new(5.0, 3.0), 0.5);
+        let _ = insert_distance(d, e, 0.1, &[], Vec2::new(5.0, 3.0), 0.5);
         let measured = size();
         assert!(measured > 0, "the first pick measures the block");
-        let _ = insert_distance(&d, &e, 0.2, &[], Vec2::new(5.0, 3.0), 1.0);
-        let _ = insert_distance(&d, &other, 0.1, &[], Vec2::new(5.0, 5_003.0), 0.5);
+        let _ = insert_distance(d, e, 0.2, &[], Vec2::new(5.0, 3.0), 1.0);
+        let _ = insert_distance(d, other, 0.1, &[], Vec2::new(5.0, 5_003.0), 0.5);
         assert_eq!(size(), measured, "another zoom level or reference measures nothing more");
-        let still_kept = || Arc::ptr_eq(&boxes, &hit_geom_cache::block_boxes(&d, &[]));
+        let still_kept = || Arc::ptr_eq(&boxes, &hit_geom_cache::block_boxes(d, &[]));
         hit_geom_cache::boxes_grown(&boxes, hit_geom_cache::MAX_BOX_BYTES);
         assert!(still_kept(), "boxes within the limit are kept");
         hit_geom_cache::boxes_grown(&Arc::default(), hit_geom_cache::MAX_BOX_BYTES + 1);
