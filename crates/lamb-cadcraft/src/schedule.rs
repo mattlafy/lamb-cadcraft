@@ -40,8 +40,6 @@
 //! jambDetail}], message}`.
 
 use std::collections::HashMap;
-use std::num::NonZero;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cadcraft_doc::{Drawing, EntityKind, Handle, Table};
@@ -76,8 +74,6 @@ const NONE: &str = "—";
 pub const UNREAD_MARK_Z_MM: f64 = 1200.0;
 /// How near in `u` a nearer facing opening hides one behind it on an elevation.
 pub const HIDE_U_MM: f64 = 300.0;
-/// The most plans whose openings are looked for at once.
-const MAX_THREADS: usize = 8;
 const HEADER: [&str; 7] = ["Mark", "Type", "Level", "Width", "Height", "Sill", "Jamb detail"];
 const COL_WIDTHS: [f64; 7] = [15.0, 20.0, 30.0, 20.0, 20.0, 20.0, 45.0];
 
@@ -184,8 +180,7 @@ fn block_token(d: &Drawing, view: Id) -> Option<u64> {
     d.block(&view_block_name(view)).map(|b| b.entities.content_token())
 }
 
-/// [`openings_of_plan`] of each of `plans`: kept from the last call where nothing it reads has changed, the
-/// others worked out side by side, since a wall linked through every floor changes every plan.
+/// [`openings_of_plan`] of each of `plans`: kept from the last call where nothing it reads has changed.
 fn openings_by_plan(p: &DrawingProject<'_>, plans: &[Id]) -> Vec<Arc<Vec<Opening>>> {
     let d = p.drawing();
     let internal: Vec<String> = p.layers().iter().filter(|l| internal_layer(d, &l.name)).map(|l| l.name.clone()).collect();
@@ -194,29 +189,8 @@ fn openings_by_plan(p: &DrawingProject<'_>, plans: &[Id]) -> Vec<Arc<Vec<Opening
     let keys: Vec<Option<(Id, u64)>> = plans.iter().map(|id| block_token(d, *id).map(|token| (*id, token))).collect();
     let mut found: Vec<Option<Arc<Vec<Opening>>>> = keys.iter().map(|key| kept.get(key.as_ref()?).cloned()).collect();
 
-    let missing: Vec<(usize, Id)> = plans.iter().copied().enumerate().filter(|(i, _)| found.get(*i).is_some_and(Option::is_none)).collect();
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        while let Some(&(i, plan)) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
-            done.push((i, Arc::new(openings_of_plan(p, plan))));
-        }
-        done
-    };
-    let threads = std::thread::available_parallelism().map_or(1, NonZero::get).min(MAX_THREADS).min(missing.len());
-    let done = std::thread::scope(|scope| {
-        // This thread works too, so one that cannot start costs time only.
-        let started: Vec<_> = (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
-        let mut done = work();
-        for helper in started {
-            done.extend(helper.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-        }
-        done
-    });
-    for (i, openings) in done {
-        if let Some(slot) = found.get_mut(i) {
-            *slot = Some(openings);
-        }
+    for (slot, plan) in found.iter_mut().zip(plans).filter(|(slot, _)| slot.is_none()) {
+        *slot = Some(Arc::new(openings_of_plan(p, *plan)));
     }
     let found: Vec<Arc<Vec<Opening>>> = found.into_iter().map(Option::unwrap_or_default).collect();
     let plans = keys.iter().zip(&found).filter_map(|(key, openings)| Some(((*key)?, openings.clone()))).collect();

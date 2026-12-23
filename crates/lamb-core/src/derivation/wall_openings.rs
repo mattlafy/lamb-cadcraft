@@ -152,12 +152,17 @@ pub fn opening_bridges(
         ResolvedSegment { index: 0, from: add2(e.point, scale2(n, -h)), to: add2(e.point, scale2(n, h)), bulge: 0.0 }
     };
     let caps: Vec<ResolvedSegment> = ends.iter().map(cap).collect();
+    // The clusters at each end, in order: measured once per end, since a row of rooms has many facing pairs.
+    let near: Vec<Vec<usize>> = caps
+        .iter()
+        .map(|cap| clusters.iter().enumerate().filter(|(_, c)| cluster_cap_distance(c, cap) <= TOLERANCE.grouping_mm).map(|(k, _)| k).collect())
+        .collect();
     let sin_tol = deg_to_rad(TOLERANCE.angle_deg).sin();
 
     let mut cands: Vec<(f64, usize, usize, usize)> = Vec::new(); // (gap, i, j, cluster)
     for (i, a) in ends.iter().enumerate() {
         for (j, b) in ends.iter().enumerate().skip(i + 1) {
-            if a.key.0 == b.key.0 {
+            if a.key.0 == b.key.0 || near[i].is_empty() || near[j].is_empty() {
                 continue;
             }
             let facing = match (&runs[a.key.0].centreline, &runs[b.key.0].centreline) {
@@ -174,10 +179,7 @@ pub fn opening_bridges(
             if !facing {
                 continue;
             }
-            let spanning = clusters.iter().position(|c| {
-                cluster_cap_distance(c, &caps[i]) <= TOLERANCE.grouping_mm && cluster_cap_distance(c, &caps[j]) <= TOLERANCE.grouping_mm
-            });
-            if let Some(k) = spanning {
+            if let Some(k) = near[i].iter().copied().find(|k| near[j].contains(k)) {
                 cands.push((dist2(a.point, b.point), i, j, k));
             }
         }
