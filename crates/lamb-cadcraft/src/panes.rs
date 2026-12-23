@@ -43,7 +43,15 @@ fn with_views<T>(d: &Drawing, a: &Space, b: &Space, f: impl FnOnce(&DrawingProje
 /// The cut line of `vertical` in global XY, when `vertical` is a placed vertical view and `plan` any
 /// placed plan: always from the vertical view's own host, whichever plan is being shown.
 fn cut_basis(dp: &DrawingProject<'_>, vertical: &ViewRef<'_>, plan: &ViewRef<'_>) -> Option<AlignmentBasis> {
-    if vertical.kind != ViewKind::Vertical || plan.kind != ViewKind::Plan || plan.placement.is_none() {
+    if plan.kind != ViewKind::Plan || plan.placement.is_none() {
+        return None;
+    }
+    own_basis(dp, vertical)
+}
+
+/// The cut line of placed vertical view `vertical` in global XY, through its own placed host.
+fn own_basis(dp: &DrawingProject<'_>, vertical: &ViewRef<'_>) -> Option<AlignmentBasis> {
+    if vertical.kind != ViewKind::Vertical {
         return None;
     }
     let host = dp.view(vertical.host_view_id()?).filter(|h| h.placement.is_some())?;
@@ -70,8 +78,8 @@ fn uz_dir(view: &ViewRef<'_>, at: Uz, du: f64, dz: f64) -> Vec2 {
 
 /// `p` in `from`'s space, in `to`'s: vertical -> a placed plan is a point on the cut line; plan ->
 /// a placed vertical is the vertical line at that `u` (a plan point has no z); vertical <->
-/// vertical on the same host is the point where the cut lines cross, at `p`'s z (a horizontal line
-/// at that z when they are parallel). Anything else `None`.
+/// vertical, whichever plans host them, is the point where the cut lines cross, at `p`'s z (a
+/// horizontal line at that z when they are parallel). Anything else `None`.
 pub fn map(d: &Drawing, from: &Space, to: &Space, p: Vec2) -> Option<PaneMap> {
     with_views(d, from, to, |dp, f, t| {
         let local = pt(p);
@@ -85,14 +93,8 @@ pub fn map(d: &Drawing, from: &Space, to: &Space, p: Vec2) -> Option<PaneMap> {
             let at = Uz { u, z: 0.0 };
             return Some(PaneMap::Line { through: vec(vertical_uz_to_local(t, at)), dir: uz_dir(t, at, 0.0, 1.0) });
         }
-        if f.kind == ViewKind::Vertical && t.kind == ViewKind::Vertical && f.id != t.id {
-            let host_id = f.host_view_id()?;
-            if t.host_view_id() != Some(host_id) {
-                return None;
-            }
-            let host = dp.view(host_id)?;
-            let bt = compute_alignment_basis(t, &host).ok()?;
-            let bf = compute_alignment_basis(f, &host).ok()?;
+        if f.id != t.id {
+            let (bf, bt) = (own_basis(dp, f)?, own_basis(dp, t)?);
             let z = vertical_local_to_uz(f, local).z;
             let hit = infinite_line_intersect(bt.origin_xy, add2(bt.origin_xy, bt.c_hat), bf.origin_xy, add2(bf.origin_xy, bf.c_hat));
             return Some(match hit {
@@ -108,9 +110,20 @@ pub fn map(d: &Drawing, from: &Space, to: &Space, p: Vec2) -> Option<PaneMap> {
 }
 
 /// Camera lock: the centre `to`'s pane takes when `from`'s centres on `p`, given `to`'s previous
-/// centre `to_prev` (lamb-core `map_plan_vertical_center`; plan <-> plan by global XY too).
+/// centre `to_prev` (lamb-core `map_plan_vertical_center`; plan <-> plan by global XY too). Two
+/// vertical views that are not parallel share only Z: `p`'s z, at `to_prev`'s u (LAMB T765).
 pub fn centre(d: &Drawing, from: &Space, p: Vec2, to: &Space, to_prev: Vec2) -> Option<Vec2> {
-    with_views(d, from, to, |dp, f, t| map_plan_vertical_center(dp, f, pt(p), t, pt(to_prev)).ok().flatten().map(vec))
+    with_views(d, from, to, |dp, f, t| {
+        if let Some(c) = map_plan_vertical_center(dp, f, pt(p), t, pt(to_prev)).ok().flatten() {
+            return Some(vec(c));
+        }
+        if f.id == t.id {
+            return None;
+        }
+        own_basis(dp, f).and(own_basis(dp, t))?;
+        let at = Uz { u: vertical_local_to_uz(t, pt(to_prev)).u, z: vertical_local_to_uz(f, pt(p)).z };
+        Some(vec(vertical_uz_to_local(t, at)))
+    })
 }
 
 /// Register [`rotation`], [`map`] and [`centre`] in the engine's pane-relations slot.
