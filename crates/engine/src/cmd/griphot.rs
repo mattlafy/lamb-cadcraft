@@ -15,14 +15,20 @@ use super::gripcmds::stretch_grips;
 use super::helpers::line;
 use super::machines::number;
 use super::modify::{
-    at_elevation, extents_size, scale_drag_factor, scale_entities, scale_point_unit, scale_preview_factor, selection_extents, transform_entities,
-    transformed,
+    at_elevation, change_preview, extents_size, scale_drag_factor, scale_entities, scale_point_unit, scale_preview_factor, selection_extents,
+    transform_entities, transformed,
 };
-use crate::grips::{GripAction, GripMode, grip_action, grip_actions, mode_matrix};
+use crate::grips::{GripAction, GripMode, grip_action, grip_actions, grip_steps, mode_matrix};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Running, Session, Step};
 
 /// At most this many grips are hot at once (input-derived: a cap on the work per edit).
 const MAX_HOT: usize = 1000;
+
+/// The keyword Tab sends for the next step ([`Session::next_grip_step`]). No prompt lists it, so
+/// typed text never becomes it.
+const NEXT_STEP: &str = "Next step";
+/// The option only the mode prompts offer.
+const BASE_POINT: &str = "Base point";
 
 /// What the prompt asks for besides the mode's own point.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +60,8 @@ pub(crate) struct GripEdit {
     mode: GripMode,
     copy: bool,
     ask: Ask,
+    /// The option asked for came by Tab, and the prompt names it as a step.
+    stepped: bool,
     /// The drawing before each edit made in Copy mode (Undo).
     undo: Vec<Arc<Drawing>>,
     /// SCALE: the extents of what the scale changes ([`Self::measure`]), measured when the mode
@@ -98,6 +106,7 @@ impl GripEdit {
             mode: GripMode::Stretch,
             copy: false,
             ask: Ask::Mode,
+            stepped: false,
             undo: Vec::new(),
             extents: None,
             relative: false,
@@ -233,6 +242,47 @@ impl GripEdit {
         }
     }
 
+    /// What Tab steps through after the move ([`grip_steps`]): one hot polyline grip, in STRETCH mode.
+    fn steps(&self, s: &Session) -> Vec<GripAction> {
+        match self.hot.as_slice() {
+            [(h, i)] if self.mode == GripMode::Stretch => s.try_doc().and_then(|d| d.entity(*h)).map(|e| grip_steps(&e.kind, *i)).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Tab: the next step, and after the last one the move again. Nothing is applied.
+    fn next_step(&mut self, s: &mut Session) {
+        let steps = self.steps(s);
+        let next = match self.ask {
+            Ask::Mode => steps.first(),
+            Ask::Action(a) => steps.iter().position(|x| *x == a).and_then(|i| steps.get(i + 1)),
+            _ => return,
+        };
+        if steps.is_empty() {
+            return;
+        }
+        self.stepped = next.is_some();
+        self.ask = next.map_or(Ask::Mode, |a| Ask::Action(*a));
+        s.echo(next.map_or(self.label(), |a| self.title(s, *a)));
+    }
+
+    /// The name of the option asked for: as a step on Tab's way round, else as the menu calls it.
+    fn title(&self, s: &Session, a: GripAction) -> &'static str {
+        match a {
+            GripAction::ToArc if self.stepped => "** BULGE **",
+            GripAction::AddVertex if self.stepped && self.steps(s).contains(&GripAction::ToArc) => "** SPLIT **",
+            GripAction::AddVertex if self.stepped => "** ADD VERTEX AFTER **",
+            _ => a.title(),
+        }
+    }
+
+    /// The hot grip's object is a polyline: its options are previewed in pieces
+    /// ([`Interactive::pick_preview`]).
+    fn in_pieces(&self, s: &Session) -> bool {
+        let kind = self.hot.first().and_then(|(h, _)| s.try_doc()?.entity(*h));
+        kind.is_some_and(|e| matches!(e.kind, EntityKind::LwPolyline(_)))
+    }
+
     /// The object after the multifunctional `action` with the point `to` or value `value`.
     fn acted(&self, s: &Session, action: GripAction, to: Option<Vec2>, value: Option<f64>) -> Option<(Handle, EntityKind)> {
         let &(h, i) = self.hot.first()?;
@@ -312,7 +362,7 @@ impl GripEdit {
     fn mode_input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         match i {
             Input::Keyword(k) => match k.as_str() {
-                "Base point" => {
+                BASE_POINT => {
                     self.ask = Ask::Base;
                     Ok(Step::Continue)
                 }
@@ -351,6 +401,7 @@ impl GripEdit {
                 other_kw => match self.actions(s).into_iter().find(|a| a.keyword() == other_kw) {
                     Some(a) if a.needs_point() => {
                         self.ask = Ask::Action(a);
+                        self.stepped = false;
                         s.echo(a.title());
                         Ok(Step::Continue)
                     }
@@ -444,13 +495,19 @@ impl GripEdit {
             Ask::RefNew(_) => Prompt::new("Specify new length", Accept::POINT_OR_NUMBER).base(base),
             Ask::Action(a) => {
                 let (msg, accept) = match a {
-                    GripAction::AddVertex => ("Specify new vertex point", Accept::POINT),
+                    GripAction::AddVertex | GripAction::AddVertexBefore => ("Specify new vertex point", Accept::POINT),
                     GripAction::ToArc => ("Specify a point on the arc", Accept::POINT),
                     GripAction::Lengthen => ("Specify end point or length change", Accept::POINT_OR_NUMBER),
                     GripAction::Radius => ("Specify radius", Accept::POINT_OR_NUMBER),
-                    GripAction::RemoveVertex | GripAction::ToLine => ("", Accept::POINT),
+                    GripAction::RemoveVertex => ("Click to remove the vertex", Accept::POINT),
+                    GripAction::ToLine => ("", Accept::POINT),
                 };
-                Prompt::new(format!("{} {msg}", a.title()), accept).kw(&["eXit"]).base(base)
+                let p = Prompt::new(format!("{} {msg}", self.title(s, a)), accept).kw(&["eXit"]).base(base);
+                // The grip Tab goes on from ([`Session::grip_step`]).
+                match self.hot.as_slice() {
+                    [g] if !self.steps(s).is_empty() => p.grip(*g),
+                    _ => p,
+                }
             }
             Ask::Mode => {
                 let (msg, accept, kw): (&str, Accept, &[&str]) = match self.mode {
@@ -530,6 +587,10 @@ impl Interactive for GripEdit {
                 _ => Err(other("Requires a point on a grip.")),
             };
         }
+        if matches!(&i, Input::Keyword(k) if k == NEXT_STEP) {
+            self.next_step(s);
+            return Ok(Step::Continue);
+        }
         match self.ask {
             Ask::Mode => self.mode_input(s, i),
             Ask::Base => match i {
@@ -555,6 +616,7 @@ impl Interactive for GripEdit {
             return Vec::new();
         }
         let base = match self.ask {
+            Ask::Action(_) if self.in_pieces(s) => return Vec::new(),
             Ask::Action(a) => {
                 let mut out: Vec<EntityKind> = self.acted(s, a, Some(c), None).map(|(_, k)| k).into_iter().collect();
                 out.push(line(self.base, c));
@@ -591,6 +653,16 @@ impl Interactive for GripEdit {
         out
     }
 
+    /// A polyline's option or step: the segments a click here would remove, and the new ones.
+    fn pick_preview(&self, s: &Session, c: Vec2) -> Option<crate::PickPreview> {
+        let Ask::Action(a) = self.ask else { return None };
+        if self.picking || !self.in_pieces(s) {
+            return None;
+        }
+        let (h, after) = self.acted(s, a, Some(c), None).filter(|(h, _)| !super::curves::is_locked(s, *h))?;
+        Some(change_preview(s, &s.try_doc()?.entity(h)?.kind, &after))
+    }
+
     fn moved(&self, s: &Session, c: Vec2) -> Vec<(Handle, EntityKind)> {
         if self.picking || self.copy {
             return Vec::new();
@@ -621,7 +693,39 @@ impl Interactive for GripEdit {
     }
 }
 
+/// See [`Session::grip_step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GripStep {
+    /// Where the hot grip is.
+    pub at: Vec2,
+    /// At the move step: the grip's dimensions can be typed.
+    pub moving: bool,
+}
+
 impl Session {
+    /// The hot polyline grip whose steps Tab goes through at the prompt on show (LAMB fork patch
+    /// 63, [`grip_steps`]): one hot grip, in STRETCH mode. `None`: Tab has its other uses.
+    pub fn grip_step(&self) -> Option<GripStep> {
+        let p = self.current_prompt()?;
+        let (h, i) = p.grip?;
+        let d = self.doc().ok()?;
+        let e = d.entity(h)?;
+        if grip_steps(&e.kind, i).is_empty() {
+            return None;
+        }
+        let (at, _) = super::gripcmds::shown_grip_location(d, e, i, self.anno_view())?;
+        Some(GripStep { at, moving: p.keywords.iter().any(|k| k == BASE_POINT) })
+    }
+
+    /// Tab with a polyline grip hot: what the click will do goes on to the next step. Nothing in
+    /// the drawing changes.
+    pub fn next_grip_step(&mut self) -> Result<()> {
+        if self.grip_step().is_none() {
+            return Ok(());
+        }
+        self.input(Input::Keyword(NEXT_STEP.into()))
+    }
+
     /// Make grips hot and start editing them (the UI's click on a grip; Shift+click collects
     /// several first). `hot` lists (object, grip index); the first is the base grip. The grip
     /// modes and their options then run at the command line like any prompt. Grips of objects the

@@ -26,6 +26,7 @@ mod viewport;
 mod widgets;
 
 use area_fill::{AreaPreviewCache, area_preview_fill};
+pub(crate) use cursor::tab_candidates;
 use cursor::{crosshair_spot, draw_crosshair, draw_snap_marker, draw_tracking, effective_point, override_cursor};
 pub(crate) use cycle::close_menus;
 use cycle::{CycleList, canvas_menu_open, cycle_badge, cycle_click, cycle_list, over_canvas_menu, shift_space_cycle};

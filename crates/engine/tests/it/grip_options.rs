@@ -214,7 +214,7 @@ fn polyline_vertex_options() {
     s.set_selection(vec![h]);
     let undo = s.state().unwrap().undo.len();
     s.start_grip_edit(&[(h, grip_index(&s, h, 10.0, 0.0))]).unwrap();
-    assert!(s.prompt_text().contains("[Base point/Copy/Undo/Add vertex/Remove vertex/eXit]"), "{}", s.prompt_text());
+    assert!(s.prompt_text().contains("[Base point/Copy/Undo/Add vertex/add vertex beFore/Remove vertex/eXit]"), "{}", s.prompt_text());
     // Add vertex after the hot vertex.
     typed(&mut s, &["A"]);
     assert!(s.prompt_text().contains("** ADD VERTEX ** Specify new vertex point"), "{}", s.prompt_text());
@@ -243,6 +243,14 @@ fn polyline_vertex_options() {
     assert!(s.prompt_text().contains("** STRETCH **"), "{}", s.prompt_text());
     typed(&mut s, &["X"]);
     assert_eq!(vertices(&s, h).len(), 4);
+
+    // Add vertex before, typed; "A" and "B" stay Add vertex and Base point.
+    s.start_grip_edit(&[(h, grip_index(&s, h, 10.0, 10.0))]).unwrap();
+    typed(&mut s, &["F"]);
+    assert!(s.prompt_text().contains("** ADD VERTEX BEFORE ** Specify new vertex point"), "{}", s.prompt_text());
+    typed(&mut s, &["12,8"]);
+    let v: Vec<Vec2> = vertices(&s, h).into_iter().map(|v| v.0).collect();
+    assert!(v.len() == 5 && near(v[3], 12.0, 8.0) && near(v[4], 10.0, 10.0), "{v:?}");
 }
 
 #[test]
@@ -324,4 +332,204 @@ fn grip_option_json_form() {
     ] {
         assert!(s.execute("grip.option", &p).is_err(), "{p}");
     }
+}
+
+// ---------------- LAMB T768: Tab steps through what a polyline grip's click does ----------------
+
+/// A segment as its ends, the smaller first, and whether it is an arc.
+type Piece = ([i64; 2], [i64; 2], bool);
+
+fn piece(a: Vec2, b: Vec2, arc: bool) -> Piece {
+    let r = |p: Vec2| [(p.x * 1e3).round() as i64, (p.y * 1e3).round() as i64];
+    let (a, b) = (r(a), r(b));
+    if a <= b { (a, b, arc) } else { (b, a, arc) }
+}
+
+fn pieces(es: &[cadcraft_engine::doc::Entity]) -> Vec<Piece> {
+    let mut out: Vec<Piece> = es
+        .iter()
+        .map(|e| match &e.kind {
+            EntityKind::Line(l) => piece(l.a.xy(), l.b.xy(), false),
+            EntityKind::Arc(a) => {
+                let g = cadcraft_engine::geom::Arc::new(a.center.xy(), a.radius, a.start, a.end);
+                piece(g.start_point(), g.end_point(), true)
+            }
+            k => panic!("not a segment: {k:?}"),
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The polyline's segments.
+fn segments(s: &Session, h: Handle) -> Vec<Piece> {
+    let EntityKind::LwPolyline(p) = &s.doc().unwrap().entity(h).unwrap().kind else { panic!("not a polyline") };
+    let n = p.vertices.len();
+    let count = if p.closed { n } else { n - 1 };
+    let mut out: Vec<Piece> = (0..count).map(|i| piece(p.vertices[i].p, p.vertices[(i + 1) % n].p, p.vertices[i].bulge != 0.0)).collect();
+    out.sort_unstable();
+    out
+}
+
+fn step_name(s: &Session) -> String {
+    s.prompt_text().split("**").nth(1).unwrap_or_default().trim().to_string()
+}
+
+/// One step of a grip: its name, how many segments it removes and how many it draws.
+type StepCase<'a> = (&'a str, usize, usize);
+
+/// Goes round the steps of the grip of `make`'s polyline at `at`: their order, what each previews
+/// at `to`, and that a click there leaves the segments less the removed ones plus the added ones.
+fn check_steps(make: &dyn Fn(&mut Session) -> Handle, at: [f64; 2], to: [f64; 2], steps: &[StepCase<'_>]) {
+    let to = Vec2::new(to[0], to[1]);
+    for (n, (name, removed, added)) in steps.iter().enumerate() {
+        let mut s = Session::new();
+        let h = make(&mut s);
+        s.set_selection(vec![h]);
+        let before = segments(&s, h);
+        let undo = s.state().unwrap().undo.len();
+        s.start_grip_edit(&[(h, grip_index(&s, h, at[0], at[1]))]).unwrap();
+        assert_eq!(step_name(&s), "STRETCH");
+        assert!(s.pick_preview(to).is_none(), "the move previews as it always did");
+        for _ in 0..=n {
+            s.next_grip_step().unwrap();
+        }
+        assert_eq!(step_name(&s), *name, "step {n} at {at:?}");
+        assert!(!s.grip_step().unwrap().moving);
+        assert!(s.preview(to).is_empty(), "{name}: pieces only");
+        let pp = s.pick_preview(to).unwrap();
+        let (gone, new) = (pieces(&pp.removed), pieces(&pp.added));
+        assert_eq!((gone.len(), new.len()), (*removed, *added), "{name} at {at:?}: {gone:?} {new:?}");
+        assert_eq!(segments(&s, h), before, "Tab alone changes nothing");
+
+        // Another round ends at the move, then comes back to this step.
+        for _ in n..steps.len() {
+            s.next_grip_step().unwrap();
+        }
+        assert_eq!(step_name(&s), "STRETCH", "after the last step the move again");
+        assert!(s.grip_step().unwrap().moving);
+        for _ in 0..=n {
+            s.next_grip_step().unwrap();
+        }
+
+        s.input(cadcraft_engine::Input::Point(to)).unwrap();
+        assert!(s.running.is_none(), "{name}");
+        let mut want: Vec<Piece> = before.clone();
+        for g in &gone {
+            let i = want.iter().position(|w| w == g).unwrap_or_else(|| panic!("{name} removes {g:?}, not a segment"));
+            want.remove(i);
+        }
+        want.extend(new);
+        want.sort_unstable();
+        assert_eq!(segments(&s, h), want, "{name} at {at:?}: the click gives what was previewed");
+        assert_eq!(s.state().unwrap().undo.len(), undo + 1);
+
+        // Esc after the same Tabs leaves the drawing as it was.
+        s.undo().unwrap();
+        s.start_grip_edit(&[(h, grip_index(&s, h, at[0], at[1]))]).unwrap();
+        for _ in 0..=n {
+            s.next_grip_step().unwrap();
+        }
+        s.cancel();
+        assert_eq!(segments(&s, h), before);
+        assert_eq!(s.state().unwrap().undo.len(), undo);
+    }
+}
+
+const SQUARE: [[f64; 2]; 4] = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+
+#[test]
+fn tab_steps_on_an_open_polyline() {
+    let open = |s: &mut Session| pline(s, &SQUARE, false);
+    // A segment's middle.
+    check_steps(&open, [5.0, 0.0], [4.0, -3.0], &[("BULGE", 1, 1), ("SPLIT", 1, 2)]);
+    // A corner between two segments.
+    check_steps(&open, [10.0, 0.0], [14.0, -2.0], &[("ADD VERTEX BEFORE", 1, 2), ("ADD VERTEX AFTER", 1, 2), ("REMOVE VERTEX", 2, 1)]);
+    // The ends: one new segment extends the polyline, and removing one leaves no replacement.
+    check_steps(&open, [0.0, 0.0], [-4.0, 2.0], &[("ADD VERTEX BEFORE", 0, 1), ("ADD VERTEX AFTER", 1, 2), ("REMOVE VERTEX", 1, 0)]);
+    check_steps(&open, [0.0, 10.0], [-4.0, 8.0], &[("ADD VERTEX BEFORE", 1, 2), ("ADD VERTEX AFTER", 0, 1), ("REMOVE VERTEX", 1, 0)]);
+    // Two vertices left: neither goes.
+    let two = |s: &mut Session| pline(s, &SQUARE[..2], false);
+    check_steps(&two, [0.0, 0.0], [-4.0, 2.0], &[("ADD VERTEX BEFORE", 0, 1), ("ADD VERTEX AFTER", 1, 2)]);
+}
+
+#[test]
+fn tab_steps_on_a_closed_polyline() {
+    let closed = |s: &mut Session| pline(s, &SQUARE, true);
+    for (at, to) in [([0.0, 0.0], [-4.0, -2.0]), ([10.0, 10.0], [14.0, 12.0]), ([0.0, 10.0], [-4.0, 13.0])] {
+        check_steps(&closed, at, to, &[("ADD VERTEX BEFORE", 1, 2), ("ADD VERTEX AFTER", 1, 2), ("REMOVE VERTEX", 2, 1)]);
+    }
+    // The closing segment's middle.
+    check_steps(&closed, [0.0, 5.0], [-3.0, 4.0], &[("BULGE", 1, 1), ("SPLIT", 1, 2)]);
+    // A new vertex goes on the side its step names, round the start too.
+    let mut s = Session::new();
+    let h = closed(&mut s);
+    s.set_selection(vec![h]);
+    for (tabs, to, prev, next) in [(1, [-4.0, 1.0], [0.0, 10.0], [0.0, 0.0]), (2, [1.0, -4.0], [0.0, 0.0], [10.0, 0.0])] {
+        s.start_grip_edit(&[(h, grip_index(&s, h, 0.0, 0.0))]).unwrap();
+        for _ in 0..tabs {
+            s.next_grip_step().unwrap();
+        }
+        s.input(cadcraft_engine::Input::Point(Vec2::new(to[0], to[1]))).unwrap();
+        let v = vertices(&s, h);
+        let i = v.iter().position(|v| near(v.0, to[0], to[1])).unwrap();
+        assert!(near(v[(i + v.len() - 1) % v.len()].0, prev[0], prev[1]) && near(v[(i + 1) % v.len()].0, next[0], next[1]), "{v:?}");
+    }
+}
+
+#[test]
+fn tab_steps_on_an_arc_segment() {
+    // The first segment is a half circle below the chord: its middle is at 5,-5.
+    let arc = |s: &mut Session| {
+        let h = pline(s, &SQUARE, false);
+        s.doc_mut()
+            .unwrap()
+            .modify_entity(h, |e| {
+                if let EntityKind::LwPolyline(p) = &mut e.kind {
+                    p.vertices[0].bulge = 1.0;
+                }
+            })
+            .unwrap();
+        h
+    };
+    check_steps(&arc, [5.0, -5.0], [5.0, 2.0], &[("BULGE", 1, 1), ("SPLIT", 1, 2)]);
+    check_steps(&arc, [10.0, 0.0], [14.0, -2.0], &[("ADD VERTEX BEFORE", 1, 2), ("ADD VERTEX AFTER", 1, 2), ("REMOVE VERTEX", 2, 1)]);
+    // The arc goes through the click.
+    let mut s = Session::new();
+    let h = arc(&mut s);
+    s.start_grip_edit(&[(h, grip_index(&s, h, 5.0, -5.0))]).unwrap();
+    s.next_grip_step().unwrap();
+    s.input(cadcraft_engine::Input::Point(Vec2::new(5.0, 2.0))).unwrap();
+    assert!(s.grips_of(h).unwrap().iter().any(|g| near(*g, 5.0, 2.0)));
+}
+
+#[test]
+fn tab_steps_belong_to_one_polyline_grip_in_stretch_mode() {
+    let mut s = Session::new();
+    let h = pline(&mut s, &SQUARE, false);
+    let l = line(&mut s, [0.0, 20.0], [10.0, 20.0]);
+    s.set_selection(vec![h, l]);
+    // A line's grip, two hot grips, and another mode have none.
+    s.start_grip_edit(&[(l, 0)]).unwrap();
+    assert!(s.grip_step().is_none());
+    s.start_grip_edit(&[(h, 0), (h, 2)]).unwrap();
+    assert!(s.grip_step().is_none());
+    s.next_grip_step().unwrap();
+    assert_eq!(step_name(&s), "STRETCH");
+    s.start_grip_edit(&[(h, 0)]).unwrap();
+    s.next_grip_step().unwrap();
+    // Enter goes back to the move, then on to the next mode.
+    typed(&mut s, &[""]);
+    assert_eq!(step_name(&s), "STRETCH");
+    typed(&mut s, &[""]);
+    assert_eq!(step_name(&s), "MOVE");
+    assert!(s.grip_step().is_none());
+    s.cancel();
+    // Nothing to step without a grip edit, and a locked object previews nothing.
+    s.next_grip_step().unwrap();
+    assert!(s.running.is_none());
+    s.execute("layer.set", &json!({ "name": "0", "locked": true })).unwrap();
+    s.start_grip_edit(&[(h, 0)]).unwrap();
+    s.next_grip_step().unwrap();
+    assert!(s.pick_preview(Vec2::new(-5.0, 5.0)).is_none());
 }

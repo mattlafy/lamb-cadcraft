@@ -2511,3 +2511,59 @@ fn a_link_broken_while_carried_gets_no_ctrl_advice() -> R {
     }
     Ok(())
 }
+
+// ---------------- LAMB T768: a polyline grip's Tab steps carry links as its menu's options do ----
+
+/// [`two_circles`] with a corner in both walls, and P0's corner grip hot.
+fn hot_corner() -> Result<Session, Box<dyn std::error::Error>> {
+    let wall: Pts<'_> = &[[5000.0, 0.0], [5000.0, 4000.0], [8000.0, 4000.0]];
+    let mut s = opened(building(
+        &[(1000.0, &[wall]), (4000.0, &[wall])],
+        &[([0.0, 2000.0], [9000.0, 2000.0], &[&[[5000.0, 0.0], [5000.0, 6000.0]]])],
+        &[(("P0", 0, 0, 0.5), ("S0", 0, 0, 1.0 / 6.0)), (("P1", 0, 0, 0.5), ("S0", 0, 0, 4.0 / 6.0))],
+    )?);
+    grab(&mut s, "P0", (5000.0, 4000.0))?;
+    Ok(s)
+}
+
+#[test]
+fn a_corner_changed_through_tab_leaves_its_links_as_the_menu_does() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let to = (5200.0, 2500.0);
+    for carry in [true, false] {
+        for (tabs, option) in [(1, "add vertex beFore"), (2, "Add vertex"), (3, "Remove vertex")] {
+            let run = |tab: bool| -> Result<_, Box<dyn std::error::Error>> {
+                let mut s = hot_corner()?;
+                if tab {
+                    for _ in 0..tabs {
+                        s.next_grip_step()?;
+                    }
+                }
+                if !carry {
+                    s.toggle_grip_links();
+                    assert!(s.prompt_text().contains("(links stay)"), "{}", s.prompt_text());
+                }
+                if !tab {
+                    s.input(cadcraft_engine::Input::Keyword(option.into()))?;
+                }
+                let was = [vertices(&s, "S0", 0)?, vertices(&s, "P1", 0)?];
+                let mut shown = None;
+                if s.running.is_some() {
+                    s.preview(cadcraft_geom::Vec2::new(to.0, to.1));
+                    shown = Some([followers(&s, "S0", 2.0)?, followers(&s, "P1", 2.0)?]);
+                    points(&mut s, &[to])?;
+                }
+                assert!(s.running.is_none());
+                let now = [vertices(&s, "S0", 0)?, vertices(&s, "P1", 0)?];
+                if let Some(shown) = shown {
+                    let moved = was.iter().zip(&now).map(|(w, n)| if w == n { vec![] } else { vec![n.clone()] });
+                    assert_eq!(shown.to_vec(), moved.collect::<Vec<_>>(), "{option}, carry {carry}: the preview is what the pick produces");
+                }
+                let ends: Vec<String> = links(&s)?.iter().map(|l| format!("{:?} {:?} {:?}", l.id, l.a, l.b)).collect();
+                Ok((vertices(&s, "P0", 0)?, now, ends))
+            };
+            assert_eq!(run(true)?, run(false)?, "{option}, carry {carry}");
+        }
+    }
+    Ok(())
+}
