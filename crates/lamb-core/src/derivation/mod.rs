@@ -15,6 +15,7 @@ pub mod proposals;
 pub mod read;
 pub mod reference;
 pub mod resolve;
+pub mod seen_lines;
 pub mod solid_cut_lines;
 pub mod solids;
 pub mod synthesis;

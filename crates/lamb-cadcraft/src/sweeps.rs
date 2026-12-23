@@ -19,10 +19,12 @@
 //!    already had never gains a line here;
 //! 3. lamb-core's `reconcile_solid_cut_lines_once` materialises derived solid cuts, in those
 //!    same new views only and never on a slot already filled (T513);
+//!    3a. lamb-core's `reconcile_seen_lines` does the same for the solid edges those views look at
+//!    (LAMB T778);
 //! 4. ghost upkeep: every unaccepted AI line draws at [`AI_GHOST`] transparency, and an accepted
 //!    one still at it goes back to `ByLayer` (T597; ACCEPT writes the origin directly).
 //!
-//! Both sweeps write through [`DrawingProjectMut`]; minted ids are handles taken from the
+//! The sweeps write through [`DrawingProjectMut`]; minted ids are handles taken from the
 //! drawing's handle seed, which is bumped past the last one afterwards. The sweeps'
 //! `ReconcileResult` is not kept: undo restores the drawing snapshot.
 
@@ -34,6 +36,7 @@ use cadcraft_doc::{Drawing, Handle, Transparency};
 use cadcraft_engine::{Result as EngineResult, Session};
 use lamb_core::derivation::proposals::{ReconcileResult, reconcile_ai_lines};
 use lamb_core::derivation::read::ProjectRead;
+use lamb_core::derivation::seen_lines::reconcile_seen_lines;
 use lamb_core::derivation::solid_cut_lines::reconcile_solid_cut_lines_once;
 use lamb_core::derivation::write::ProjectWrite;
 use lamb_core::geometry::polyline::{ResolvedSegment, resolved_segments};
@@ -73,6 +76,8 @@ pub struct Swept {
     pub changed: bool,
     /// How many lines each view got that was asked to be filled, views with none left out.
     pub inferred: Vec<(Id, usize)>,
+    /// A view that was asked to be filled has too much in view to infer its seen lines.
+    pub too_much: bool,
 }
 
 /// (entity id, proposal id) of every AI line in a view block — every one when `accepted_too`,
@@ -257,13 +262,16 @@ pub fn run_sweeps(before: &Drawing, after: &mut Drawing, now: &str, infer_into: 
         }
         let ai = reconcile_ai_lines(&mut m, now, Some(&create_in), &mut mint).map_err(sweep_error)?;
         let cuts = reconcile_solid_cut_lines_once(&mut m, Some(&create_in), &mut mint).map_err(sweep_error)?;
+        let seen = reconcile_seen_lines(&mut m, &create_in, &mut mint).map_err(sweep_error)?;
         let ghosts = ghost_upkeep(&mut m);
-        let changed = suppressed || ghosts || !is_empty(&ai) || !is_empty(&cuts);
+        let changed = suppressed || ghosts || [&ai, &cuts, &seen.result].iter().any(|r| !is_empty(r));
         if changed {
             m.finish()?;
         }
-        let made = |v: Id| ai.created_entities.iter().chain(&cuts.created_entities).filter(|c| c.view_id == v).count();
-        Swept { changed, inferred: create_in.iter().map(|&v| (v, made(v))).filter(|x| x.1 > 0).collect() }
+        let created = || [&ai, &cuts, &seen.result].into_iter().flat_map(|r| &r.created_entities);
+        let made = |v: Id| created().filter(|c| c.view_id == v).count();
+        let inferred = create_in.iter().map(|&v| (v, made(v))).filter(|x| x.1 > 0).collect();
+        Swept { changed, inferred, too_much: !seen.too_much.is_empty() }
     };
     if next.get() > seed {
         after.bump_handseed(Handle(next.get() - 1));
@@ -297,6 +305,9 @@ pub fn sweep_observer(s: &mut Session, before: &Arc<Drawing>) {
             }
             for (view, n) in swept.inferred {
                 echo_inferred(s, view, n);
+            }
+            if swept.too_much {
+                s.echo("Too much in view to infer seen lines; none added.".to_owned());
             }
         }
         Err(e) => s.echo(format!("LAMB sweeps: {e}")),

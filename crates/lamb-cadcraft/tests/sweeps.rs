@@ -716,3 +716,107 @@ fn a_line_drawn_over_an_ai_polyline_erases_it_whole_and_undo_restores_it() -> R 
     assert!(s.doc()?.entity(Handle(ai.0)).is_some(), "a crossing line erases nothing");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// T778: a new view starts with ghosted seen lines, beside the cut ones
+// ---------------------------------------------------------------------------------------------
+
+/// The pending seen lines of `view`: handle, and its ends rounded, the lower first.
+fn seen(d: &Drawing, view: Id) -> Result<Vec<(Id, [i64; 4])>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for (id, v, o, p) in ai_lines(d)? {
+        if v == view && !o.accepted && o.proposal_id.starts_with("solidseen:") {
+            let end = p.segments.last().ok_or("no segment")?.to;
+            let r = |q: lamb_core::geometry::Point2| [q.x.round() as i64, q.y.round() as i64];
+            let (a, b) = (r(p.start).min(r(end)), r(p.start).max(r(end)));
+            out.push((id, [a[0], a[1], b[0], b[1]]));
+        }
+    }
+    out.sort_by_key(|x| x.1);
+    Ok(out)
+}
+
+fn new_elevation(s: &mut Session, plan: Id, infer: bool) -> Result<Id, Box<dyn std::error::Error>> {
+    let cut =
+        json!({ "name": "E", "hostViewId": plan.0, "cutFrom": { "x": -1000, "y": -1000 }, "cutTo": { "x": 5000, "y": -1000 }, "inferLines": infer });
+    Ok(Id(s.execute("newelevationline", &cut)?["viewId"].as_u64().ok_or("elevation id")?))
+}
+
+#[test]
+fn a_new_elevation_starts_with_ghosted_seen_lines_and_no_other_view_gains_any() -> R {
+    let (mut s, plan, section, rect) = rectangle_session(false)?;
+    let others = (seen(s.doc()?, plan)?, seen(s.doc()?, section)?);
+    assert_eq!(others, (vec![], vec![]), "the section cuts the only solid; the plan was there before");
+    let off = new_elevation(&mut s, plan, false)?;
+    assert!(seen(s.doc()?, off)?.is_empty(), "option off");
+    let elev = new_elevation(&mut s, plan, true)?;
+    let lines = seen(s.doc()?, elev)?;
+    let outline = [[1000, 0, 1000, 2700], [1000, 0, 5000, 0], [1000, 2700, 5000, 2700], [5000, 0, 5000, 2700]];
+    assert_eq!(lines.iter().map(|l| l.1).collect::<Vec<_>>(), outline);
+    assert_eq!((seen(s.doc()?, plan)?, seen(s.doc()?, section)?), others);
+    assert!(seen(s.doc()?, off)?.is_empty(), "a view that exists gains nothing");
+    {
+        let p = DrawingProject::new(s.doc()?)?;
+        for (id, _) in &lines {
+            let e = p.entity(*id).ok_or("gone")?;
+            assert_eq!((e.role, e.layer_id), (lamb_core::model::LineRole::Seen, "WALL-EXT"));
+            assert_eq!(transparency(s.doc()?, *id)?, cadcraft_doc::Transparency::Percent(70));
+        }
+        assert!(p.links().all(|l| lines.iter().all(|x| x.0 != l.a.entity_id && x.0 != l.b.entity_id)), "a ghost does not link");
+    }
+
+    // The wall moves: the same lines follow it.
+    s.execute("editview", &json!({ "viewId": plan.0 }))?;
+    s.execute("move", &json!({ "handles": [Handle(rect[0].0).hex()], "delta": [100, 0] }))?;
+    let moved = seen(s.doc()?, elev)?;
+    assert_eq!(moved.iter().map(|l| l.0).collect::<Vec<_>>(), lines.iter().map(|l| l.0).collect::<Vec<_>>());
+    assert_eq!(moved.iter().map(|l| l.1[0]).collect::<Vec<_>>(), [1100, 1100, 1100, 5100]);
+    s.undo()?;
+
+    // Erased, a line stays away.
+    s.execute("editview", &json!({ "viewId": elev.0 }))?;
+    s.execute("erase", &json!({ "handles": [Handle(lines[2].0.0).hex()] }))?;
+    poke(&mut s, plan, 1)?;
+    assert_eq!(seen(s.doc()?, elev)?.len(), 3);
+
+    // Accepted, the rest are the user's, and link where the elevation marks the wall.
+    s.execute("accept", &json!({ "handles": [Handle(lines[0].0.0).hex()] }))?;
+    poke(&mut s, plan, 2)?;
+    assert!(seen(s.doc()?, elev)?.is_empty());
+    assert!(s.doc()?.entity(Handle(lines[0].0.0)).is_some());
+    let m = lamb_core::derivation::markers::compute_link_markers_for_view(&DrawingProject::new(s.doc()?)?, elev)?
+        .into_iter()
+        .find(|m| m.source_entity_id == rect[0] && m.position.x.round() == 1000.0)
+        .ok_or("the wall has a seen marker")?;
+    let t = {
+        let p = DrawingProject::new(s.doc()?)?;
+        let line = p.entity(lines[0].0).and_then(|e| e.polyline).ok_or("no line")?;
+        let seg = lamb_core::geometry::polyline::resolved_segments(&line)[0];
+        lamb_core::geometry::polyline::closest_point_on_segment(&seg, m.position).t
+    };
+    s.execute(
+        "link",
+        &json!({ "a": { "entityId": lines[0].0.0, "segmentIndex": 0, "segmentParam": t },
+                 "b": { "entityId": rect[0].0, "segmentIndex": m.source_segment_index, "segmentParam": m.source_segment_param } }),
+    )?;
+    poke(&mut s, plan, 3)?;
+    assert!(read_document(s.doc()?)?.links.iter().any(|l| [l.a.entity_id, l.b.entity_id].contains(&lines[0].0)), "the link holds");
+    assert_eq!(seen(s.doc()?, elev)?.len(), 0, "and brings nothing back");
+    Ok(())
+}
+
+#[test]
+fn a_new_plan_sees_the_counter_below_its_cut() -> R {
+    let (mut s, plan, ..) = rectangle_session(false)?;
+    // A plan at 900 gives a counter drawn at 0 its height.
+    s.execute("editview", &json!({ "viewId": plan.0 }))?;
+    s.execute("newoffsetplan", &json!({ "mode": "height", "fromViewId": plan.0, "floorElevationMm": 900, "inferLines": false }))?;
+    s.execute("editview", &json!({ "viewId": plan.0 }))?;
+    s.execute("pline", &json!({ "vertices": [[6000, 0], [8000, 0], [8000, 600], [6000, 600]], "closed": true }))?;
+    let below = json!({ "mode": "height", "fromViewId": plan.0, "floorElevationMm": -100, "cutHeightMm": 1300, "inferLines": true });
+    let new = Id(s.execute("newoffsetplan", &below)?["viewId"].as_u64().ok_or("plan id")?);
+    let lines: Vec<_> = seen(s.doc()?, new)?.into_iter().map(|l| l.1).filter(|l| l[0] >= 6000).collect();
+    assert_eq!(lines, [[6000, 0, 6000, 600], [6000, 0, 8000, 0], [6000, 600, 8000, 600], [8000, 0, 8000, 600]]);
+    assert!(seen(s.doc()?, plan)?.is_empty());
+    Ok(())
+}

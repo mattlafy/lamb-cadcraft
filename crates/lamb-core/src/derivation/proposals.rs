@@ -56,17 +56,20 @@ pub fn ai_proposal_slot_key(source: Id, segment_index: usize, view: Id) -> Strin
 }
 
 /// Rewrites the id parts of a slot key — an AI key `"{source}:{segment_index}:{view}"` or a solid
-/// cut key `"solidcut:{id,id,…}:{view}"` — through `f`, for the migration points where ids change
+/// cut or seen line key `"solidcut:{id,id,…}:{view}"`, `"solidseen:…"` — through `f`, for the migration points where ids change
 /// (a `.lamb` load, an import into a drawing; T355). The segment index is never mapped; a solid
 /// cut's list is re-sorted by the new strings, as [`super::solid_cut_lines::solid_cut_slot_key`]
 /// sorts by display. A token `f` returns `None` for is kept; a key of neither shape is unchanged.
 pub fn remap_slot_key(key: &str, f: impl Fn(&str) -> Option<String>) -> String {
     let map = |s: &str| f(s).unwrap_or_else(|| s.to_owned());
-    if let Some(rest) = key.strip_prefix(super::markers::SOLID_CUT_PROPOSAL_PREFIX) {
+    for prefix in [super::markers::SOLID_CUT_PROPOSAL_PREFIX, super::seen_lines::SEEN_LINE_PROPOSAL_PREFIX] {
+        let Some(rest) = key.strip_prefix(prefix) else { continue };
         let Some((list, view)) = rest.rsplit_once(':') else { return key.to_owned() };
         let mut ids: Vec<String> = list.split(',').map(map).collect();
         ids.sort();
-        return format!("{}{}:{}", super::markers::SOLID_CUT_PROPOSAL_PREFIX, ids.join(","), map(view));
+        // `#{piece}` after the view is no id.
+        let (view, piece) = view.split_at(view.find('#').unwrap_or(view.len()));
+        return format!("{prefix}{}:{}{piece}", ids.join(","), map(view));
     }
     let parts: Vec<&str> = key.split(':').collect();
     match parts.as_slice() {
@@ -240,10 +243,14 @@ pub fn reconcile_ai_lines(
     let mut existing: OrderedMap<(Id, Id)> = OrderedMap::new();
     for &(view, ..) in &view_ids {
         for e in doc.entities(view) {
-            // Solid-cut lines belong to the sibling sweep (`reconcile_solid_cut_lines`); counting
+            // Solid-cut and seen lines belong to the sibling sweeps (`reconcile_solid_cut_lines`,
+            // `reconcile_seen_lines`); counting
             // them here removed every one each command and had it re-minted (T513).
             if let Some(o) = e.ai_origin.filter(|o| {
-                !o.accepted && o.producer != Some(AiProducer::Assistant) && !o.proposal_id.starts_with(super::markers::SOLID_CUT_PROPOSAL_PREFIX)
+                !o.accepted
+                    && o.producer != Some(AiProducer::Assistant)
+                    && !o.proposal_id.starts_with(super::markers::SOLID_CUT_PROPOSAL_PREFIX)
+                    && !o.proposal_id.starts_with(super::seen_lines::SEEN_LINE_PROPOSAL_PREFIX)
             }) {
                 existing.set(o.proposal_id.clone(), (view, e.id));
             }
@@ -465,6 +472,8 @@ mod remap_slot_key_tests {
     fn solid_cut_list_is_mapped_and_resorted_by_the_new_strings() {
         // "a" < "b" before; "100" < "9" after, lexicographically, as display sorting is.
         assert_eq!(remap_slot_key("solidcut:a,b:sec-1", table), "solidcut:100,9:12");
+        assert_eq!(remap_slot_key("solidcut:a,b:sec-1#2", table), "solidcut:100,9:12#2");
+        assert_eq!(remap_slot_key("solidseen:a,b:sec-1#4.1", table), "solidseen:100,9:12#4.1");
     }
 
     #[test]
