@@ -151,12 +151,25 @@ pub(crate) fn highlighted() -> Option<Id> {
 }
 
 /// The selection's travel set, mirrored out of the engine for the overlay provider.
+#[cfg(not(test))]
 static TRAVEL: Mutex<Vec<Id>> = Mutex::new(Vec::new());
+// Unit tests share a process and use the same link ids: each test's thread has a list of its own.
+#[cfg(test)]
+thread_local!(static TRAVEL: Mutex<Vec<Id>> = const { Mutex::new(Vec::new()) });
+
+/// The list of links that travel, locked for `f`.
+fn with_travel<R>(f: impl FnOnce(&mut Vec<Id>) -> R) -> R {
+    let on = |travel: &Mutex<Vec<Id>>| f(&mut travel.lock().unwrap_or_else(PoisonError::into_inner));
+    #[cfg(not(test))]
+    return on(&TRAVEL);
+    #[cfg(test)]
+    TRAVEL.with(on)
+}
 
 /// The engine's travel observer: mirror the set and redraw the overlays. With nothing to travel there
 /// is nothing to preview.
 fn mirror_travel(ids: &[u64]) {
-    *TRAVEL.lock().unwrap_or_else(PoisonError::into_inner) = ids.iter().copied().map(Id).collect();
+    with_travel(|travel| *travel = ids.iter().copied().map(Id).collect());
     if ids.is_empty() {
         let_go();
     }
@@ -165,7 +178,7 @@ fn mirror_travel(ids: &[u64]) {
 
 /// The links whose markers draw a travel ring.
 pub(crate) fn travelling() -> Vec<Id> {
-    TRAVEL.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    with_travel(|travel| travel.clone())
 }
 
 /// The active drawing as it is before the running command.
