@@ -28,7 +28,7 @@ use crate::geometry::polyline::{
 use crate::geometry::tolerance::TOLERANCE;
 use crate::geometry::transform2d::{local_to_world_dir2, world_to_local_dir2};
 use crate::geometry::{Point2, Point3, Polyline2, Transform2D};
-use crate::model::{Id, LinkAnchor, LinkRecord};
+use crate::model::{Id, LineRole, LinkAnchor, LinkRecord};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,8 +209,8 @@ type Segment = (Id, usize);
 /// What became of a face; `normal` is a unit vector.
 #[derive(Clone, Copy)]
 enum Face {
-    /// Displaced by `offset` along `normal`.
-    Slid { normal: Point3, offset: f64 },
+    /// Displaced by `offset` along `normal`, the line stood on rising by `rise` in z.
+    Slid { normal: Point3, offset: f64, rise: f64 },
     /// Now the plane through `at`.
     Turned { normal: Point3, at: Point3 },
 }
@@ -270,12 +270,43 @@ impl<P: ProjectRead> Walker<'_, P> {
         moved_delta_to_global3(self.project, view, tangent_at_param(&seg, a.segment_param)).ok()
     }
 
+    /// Where a link between a `seen` plan line and an upright under that plan's cut plane was made, on
+    /// the upright as `seg` has it (its view's local space): at its top, not at the cut plane (LAMB T796).
+    /// `None` for every other link.
+    fn seat_below(&self, plan: &LinkAnchor, upright: &LinkAnchor, seg: &ResolvedSegment) -> Option<Point2> {
+        let (line, plan_view) = self.entities.get(&plan.entity_id)?;
+        let (_, view) = self.entities.get(&upright.entity_id)?;
+        if plan_view.kind != ViewKind::Plan || view.kind != ViewKind::Vertical || is_arc(seg.bulge) || self.project.role_of(line) != LineRole::Seen {
+            return None;
+        }
+        let top = vertical_local_to_uz(view, seg.from).z.max(vertical_local_to_uz(view, seg.to).z);
+        (top < plan_cut_elevation(plan_view)?).then(|| point_at_param(seg, upright.segment_param))
+    }
+
+    /// `face` as `other`'s segment meets it. A plan line linked to an upright's top goes where that top
+    /// goes: the upright's rise lifts the line and does not slide it along a leaning face.
+    fn met(&self, mine: &LinkAnchor, other: &LinkAnchor, face: Face, now: &ResolvedSegment) -> Face {
+        match face {
+            Face::Slid { normal, offset, rise } if self.seat_below(other, mine, now).is_some() => {
+                Face::Slid { normal, offset: offset - rise * normal.z, rise: 0.0 }
+            }
+            _ => face,
+        }
+    }
+
+    /// `face` as the links of `to`'s segment, which `target` moves, meet it.
+    fn onward(&self, to: Segment, target: Target, face: Face) -> Face {
+        let (Face::Slid { normal, offset, .. }, Target::Shift(shift)) = (face, target) else { return face };
+        let global = self.entities.get(&to.0).and_then(|(_, view)| moved_delta_to_global3(self.project, view, shift).ok());
+        Face::Slid { normal, offset, rise: global.map_or(0.0, |d| d.z) }
+    }
+
     /// The face through both ends of a link whose `mine` end's segment moved by local `delta`.
     fn slid_face(&self, mine: &LinkAnchor, other: &LinkAnchor, delta: Point2) -> Option<Face> {
         let normal = unit_cross(self.direction(mine)?, self.direction(other)?)?;
         let (_, view) = self.entities.get(&mine.entity_id)?;
         let d = moved_delta_to_global3(self.project, view, delta).ok()?;
-        Some(Face::Slid { normal, offset: dot3(normal, d) })
+        Some(Face::Slid { normal, offset: dot3(normal, d), rise: d.z })
     }
 
     /// The face through `mine`'s turned segment holding the direction of `other`'s.
@@ -286,7 +317,12 @@ impl<P: ProjectRead> Walker<'_, P> {
         let at = match view.kind {
             ViewKind::Plan => {
                 let xy = plan_local_to_global_xy(view, from).ok()?;
-                Point3 { x: xy.x, y: xy.y, z: plan_cut_elevation(view)? }
+                let upright = self.segment((other.entity_id, other.segment_index))?;
+                let z = match self.seat_below(mine, other, &upright) {
+                    Some(seat) => vertical_local_to_uz(&self.entities.get(&other.entity_id)?.1, seat).z,
+                    None => plan_cut_elevation(view)?,
+                };
+                Point3 { x: xy.x, y: xy.y, z }
             }
             _ => vertical_local_to_global3(view, &self.project.view(view.host_view_id()?)?, from).ok()?,
         };
@@ -297,7 +333,7 @@ impl<P: ProjectRead> Walker<'_, P> {
     /// this edit leaves it. `None`: the link is not crossed.
     fn target(&self, mine: &LinkAnchor, other: &LinkAnchor, face: Face, now: &ResolvedSegment) -> Option<Target> {
         match face {
-            Face::Slid { normal, offset } => self.shift(mine, other, normal, offset).map(Target::Shift),
+            Face::Slid { normal, offset, .. } => self.shift(mine, other, normal, offset).map(Target::Shift),
             Face::Turned { normal, at } => self.turned_target(mine, other, normal, at, now),
         }
     }
@@ -352,9 +388,10 @@ impl<P: ProjectRead> Walker<'_, P> {
             let global = |p: Point2| plan_local_to_global_xy(from, p).ok();
             let wall = ResolvedSegment { from: global(now.from)?, to: global(now.to)?, ..*now };
             let u = marked_u(to, &basis, &wall)?;
-            // The line's own u at the plan's height; a curve is taken where the link sits on it.
+            // The line's own u at the plan's height; a curve, and an upright under the plan's cut plane,
+            // is taken where the link sits on it.
             let (a, b) = (vertical_local_to_uz(to, seg.from), vertical_local_to_uz(to, seg.to));
-            let was = if is_arc(seg.bulge) || (b.z - a.z).abs() <= TOLERANCE.coincidence_mm {
+            let was = if is_arc(seg.bulge) || (b.z - a.z).abs() <= TOLERANCE.coincidence_mm || self.seat_below(mine, other, &seg).is_some() {
                 vertical_local_to_uz(to, seated).u
             } else {
                 a.u + (b.u - a.u) * (z - a.z) / (b.z - a.z)
@@ -362,8 +399,11 @@ impl<P: ProjectRead> Walker<'_, P> {
             return Some(Target::Shift(world_to_local_dir2(t, Point2 { x: u - was, y: 0.0 })));
         }
 
-        let z = plan_cut_elevation(to)?;
-        // On the plan's plane the face is the line n·p = k.
+        let z = match self.seat_below(other, mine, now) {
+            Some(seat) => vertical_local_to_uz(from, seat).z,
+            None => plan_cut_elevation(to)?,
+        };
+        // On the plan line's plane the face is the line n·p = k.
         let k = dot3(normal, at) - normal.z * z;
         let n = Point2 { x: normal.x, y: normal.y };
         if is_arc(seg.bulge) {
@@ -450,6 +490,7 @@ impl<P: ProjectRead> Walker<'_, P> {
             let Some(before) = self.segment(from) else { continue };
             // A corner's final place is known only once every line of the pass is laid.
             let now = self.laid_segment(from, laid).unwrap_or_else(|| targets.get(&from).map_or(before, |t| placed(&before, *t)));
+            let face = self.met(mine, other, face, &now);
             let Some(target) = self.target(mine, other, face, &now) else { continue };
             if let Some(&known) = targets.get(&to) {
                 if !self.same_target(to, known, target) {
@@ -463,6 +504,7 @@ impl<P: ProjectRead> Walker<'_, P> {
             if matches!(face, Face::Turned { .. }) && self.segment(to).is_none_or(|s| is_arc(s.bulge)) {
                 continue;
             }
+            let face = self.onward(to, target, face);
             queue.extend(self.by_segment.get(&to).into_iter().flatten().filter(|&&next| next != i).map(|&next| (to, next, face)));
         }
         (order.into_iter().filter_map(|k| targets.get(&k).map(|t| (k, *t))).collect(), conflict)
@@ -528,7 +570,8 @@ pub fn travel_faces(project: &impl ProjectRead, moves: &[SegmentMove], carried: 
 /// through it that holds the partner's unchanged 3D direction. A line in a vertical view then shifts
 /// to the new crossing with its heading kept, and stays, with nothing reached through it, where the
 /// wall no longer makes a marker (from another vertical view, to that view's line at the crossing, in
-/// z); a plan line goes onto the face's cut by that plan's plane.
+/// z); a plan line goes onto the face's cut by that plan's plane. A `seen` plan line linked to an upright
+/// under the cut plane is measured at that upright's top instead, both ways (LAMB T796).
 ///
 /// Never entered: an entity the command `changed`, an unaccepted AI line, a line on a locked layer, an
 /// unplaced view.

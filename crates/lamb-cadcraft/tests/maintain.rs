@@ -2765,7 +2765,12 @@ const OPENING: Pts<'_> = &[[1500.0, -500.0], [1900.0, -500.0], [1900.0, 500.0], 
 /// P0 on a floor at 0 and P1 on one at 3000 holding `plan`, each cut 1000 up, and S0 on y = 0 from
 /// x = 1000 holding `section`; every line `seen`, on a layer whose default is `seen`.
 fn stairwell(plan: &[Pts<'_>], section: &[Pts<'_>], turned: bool) -> Result<Session, Box<dyn std::error::Error>> {
-    let project = building_project(&[(1000.0, &[]), (4000.0, plan)], &[([1000.0, 0.0], [4000.0, 0.0], section)], &[])?;
+    stairwell_cut(plan, &[([1000.0, 0.0], [4000.0, 0.0], section)], turned)
+}
+
+/// [`stairwell`] with the sections given.
+fn stairwell_cut(plan: &[Pts<'_>], sections: &[([f64; 2], [f64; 2], &[Pts<'_>])], turned: bool) -> Result<Session, Box<dyn std::error::Error>> {
+    let project = building_project(&[(1000.0, &[]), (4000.0, plan)], sections, &[])?;
     let mut v = serde_json::to_value(&project)?;
     let level = |id: u64, floor: f64| json!({"id": id, "name": "L", "order": id, "floorElevation": {"value": floor, "provenance": {"kind": "defaulted", "sourceDefaultId": "t"}}});
     v["levels"] = json!([level(41, 0.0), level(42, 3000.0)]);
@@ -2911,5 +2916,143 @@ fn a_riser_and_its_plan_line_move_together() -> R {
         assert!(links(&s)?.is_empty());
         assert_eq!(seen_z(&s, line)?, (3000.0, ProvenanceKind::Defaulted));
     }
+    Ok(())
+}
+
+// ----------------------------------- LAMB T796: the upright under the cut plane leans --
+
+/// Just inside the 3 degrees up to which a line is an upright, and both ways.
+const LEANS: [f64; 5] = [0.0, 1.5, -1.5, 2.999, -2.999];
+/// The plan line through the riser's top.
+const NOSING: Pts<'_> = &[[1800.0, -400.0], [1800.0, 400.0]];
+
+/// The middle riser of [`RISER_LINES`], its top in place and its foot `lean` degrees to the left.
+fn leaning(lean: f64) -> [[f64; 2]; 2] {
+    [[800.0 - 150.0 * lean.to_radians().tan(), 2550.0], [800.0, 2700.0]]
+}
+
+/// [`stairwell`] with [`leaning`] and a plan line linked to its top; that line.
+fn leaned_stairwell(lean: f64) -> Result<(Session, Id), Box<dyn std::error::Error>> {
+    let mut s = stairwell(&[OPENING], &[&leaning(lean)], false)?;
+    let upper = view_named(&s, "P1")?;
+    let line = Id(draw_edge(&mut s, upper, NOSING[0], NOSING[1])?.0);
+    every_link_holds(&s, 1)?;
+    Ok((s, line))
+}
+
+/// ROTATE of line `i` of view `name`, its links carried.
+fn rotate_line(s: &mut Session, name: &str, i: usize, base: [f64; 2], angle: f64) -> R {
+    let (view, line) = named(s, name, i)?;
+    s.execute("editview", &json!({"viewId": view.0}))?;
+    s.set_travel(links(s)?.iter().filter(|l| on(l, line)).map(|l| l.id.0).collect());
+    s.execute("rotate", &json!({"handles": [hex(line)], "base": base, "angle": angle}))?;
+    Ok(())
+}
+
+/// Whether two points are the same to a hundredth of a millimetre.
+fn at_point(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01
+}
+
+#[test]
+fn a_rotated_plan_line_keeps_its_link_to_a_leaning_uprights_top() -> R {
+    for lean in LEANS {
+        for angle in [5.0, 30.0] {
+            for base in [[1800.0, -400.0], [1800.0, 0.0]] {
+                let (mut s, line) = leaned_stairwell(lean)?;
+                let state = |s: &Session| -> Result<_, Box<dyn std::error::Error>> { Ok((vertices(s, "P1", 1)?, vertices(s, "S0", 0)?, links(s)?)) };
+                let start = state(&s)?;
+                rotate_line(&mut s, "P1", 1, base, angle)?;
+                let what = format!("lean {lean}, turned {angle} about {base:?}");
+                let now = state(&s)?;
+                assert_eq!(now.2.iter().map(|l| l.id).collect::<Vec<_>>(), [start.2[0].id], "{what}: the same link");
+                every_link_holds(&s, 1)?;
+                // The riser stands under the line's new crossing with y = 0, its lean and height kept.
+                let dx = base[1] * f64::to_radians(angle).tan();
+                for (was, is) in start.1.iter().zip(&now.1) {
+                    assert!(at_point([was[0] + dx, was[1]], *is), "{what}: {:?}", now.1);
+                }
+                let (z, from) = seen_z(&s, line)?;
+                assert!(close(z, 2700.0) && from == ProvenanceKind::Authored, "{what}: {z}");
+                s.undo()?;
+                assert_eq!(state(&s)?, start, "{what}: one undo step");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leaning_upright_moved_or_rotated_carries_the_plan_line_by_its_top() -> R {
+    for lean in LEANS {
+        let turn = if lean > 0.0 { 1.0 } else { -1.0 };
+        for rotate in [false, true] {
+            let (mut s, line) = leaned_stairwell(lean)?;
+            let start = (vertices(&s, "P1", 1)?, vertices(&s, "S0", 0)?, links(&s)?);
+            if rotate {
+                rotate_line(&mut s, "S0", 0, leaning(lean)[0], turn)?;
+            } else {
+                move_lines(&mut s, "S0", &[0], [60.0, 100.0], true)?;
+            }
+            let what = format!("lean {lean}, rotated {rotate}");
+            assert_eq!(links(&s)?.iter().map(|l| l.id).collect::<Vec<_>>(), [start.2[0].id], "{what}: the same link");
+            every_link_holds(&s, 1)?;
+            let top = vertices(&s, "S0", 0)?[1];
+            assert!(top != start.1[1]);
+            for (p, y) in vertices(&s, "P1", 1)?.into_iter().zip([-400.0, 400.0]) {
+                assert!(at_point(p, [1000.0 + top[0], y]), "{what}: {p:?} over {top:?}");
+            }
+            let (z, from) = seen_z(&s, line)?;
+            assert!((z - top[1]).abs() < 0.01 && from == ProvenanceKind::Authored, "{what}: {z}");
+            s.undo()?;
+            assert_eq!((vertices(&s, "P1", 1)?, vertices(&s, "S0", 0)?, links(&s)?), start, "{what}: one undo step");
+        }
+    }
+    Ok(())
+}
+
+/// The edge of the opening itself, turned with the opening: the riser is outside the outline until it follows.
+#[test]
+fn a_rotated_openings_edge_keeps_its_link_to_a_leaning_upright() -> R {
+    let mut s = stairwell(&[OPENING], &[], false)?;
+    let section = view_named(&s, "S0")?;
+    let riser = leaning(2.999).map(|p| [p[0] + 100.0, p[1]]);
+    draw_edge(&mut s, section, riser[0], riser[1])?;
+    every_link_holds(&s, 1)?;
+    rotate_line(&mut s, "P1", 0, [1900.0, -500.0], 5.0)?;
+    every_link_holds(&s, 1)?;
+    let top = vertices(&s, "S0", 0)?[1];
+    assert!(at_point(top, [900.0 - 500.0 * 5f64.to_radians().tan(), 2700.0]), "{top:?}");
+    Ok(())
+}
+
+/// The upright's rise stays its own: what is reached through the plan line shifts by the line's move only.
+#[test]
+fn a_raised_leaning_upright_carries_the_one_in_the_next_section_level() -> R {
+    let riser = leaning(2.999);
+    let cut = |y: f64| [[1000.0, y], [4000.0, y]];
+    let (a, b) = (cut(0.0), cut(200.0));
+    let mut s = stairwell_cut(&[OPENING], &[(a[0], a[1], &[&riser]), (b[0], b[1], &[&riser])], false)?;
+    let upper = view_named(&s, "P1")?;
+    draw_edge(&mut s, upper, NOSING[0], NOSING[1])?;
+    every_link_holds(&s, 2)?;
+    move_lines(&mut s, "S0", &[0], [60.0, 100.0], true)?;
+    every_link_holds(&s, 2)?;
+    assert!(at_point(vertices(&s, "P1", 1)?[0], [1860.0, -400.0]));
+    for (was, is) in riser.iter().zip(vertices(&s, "S1", 0)?) {
+        assert!(at_point([was[0] + 60.0, was[1]], is), "{is:?}");
+    }
+    Ok(())
+}
+
+/// Turned clear of the cut, the line no longer meets the riser anywhere: the link goes and the riser stays.
+#[test]
+fn a_plan_line_turned_off_the_cut_drops_its_link_to_a_leaning_upright() -> R {
+    let (mut s, line) = leaned_stairwell(2.999)?;
+    let riser = vertices(&s, "S0", 0)?;
+    rotate_line(&mut s, "P1", 1, [1800.0, -400.0], 80.0)?;
+    assert!(links(&s)?.is_empty());
+    assert_eq!(vertices(&s, "S0", 0)?, riser);
+    assert_eq!(seen_z(&s, line)?, (3000.0, ProvenanceKind::Defaulted));
     Ok(())
 }
