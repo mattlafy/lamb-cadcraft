@@ -855,3 +855,212 @@ fn enforce_holds_for_lisp_entdel_and_at_the_prompt() {
     }
     assert_eq!(model(&s), before);
 }
+
+// ---------------- HATCHENFORCE: a boundary taken apart, cut or joined (LAMB T779) ----------------
+
+/// Hatch `h` is linked, covers `want`, and every object it lists is in the model.
+fn assert_linked(s: &Session, h: &str, want: f64, sources: &[usize], what: &str) {
+    assert!(present(s, h), "{what}: the hatch is still there");
+    let hh = hatch(s, h);
+    assert!(hh.associative, "{what}");
+    assert!((area(&hh) - want).abs() < 1e-3 * want, "{what}: area {} for {want}", area(&hh));
+    assert_eq!(hh.loops.iter().map(|l| l.sources.len()).collect::<Vec<_>>(), sources, "{what}");
+    let d = s.doc().unwrap();
+    assert!(hh.loops.iter().flat_map(|l| &l.sources).all(|x| d.model.contains(*x)), "{what}");
+}
+
+fn undone(s: &mut Session, before: &[(String, EntityKind)], what: &str) {
+    s.execute("u", &json!({})).unwrap();
+    assert_eq!(model(s), before, "{what}: one Undo");
+}
+
+#[test]
+fn enforce_links_a_hatch_to_the_lines_of_its_exploded_boundary() {
+    let mut s = enforced();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone()] })).unwrap());
+    // Exploded together with a rectangle that crosses it, and with a circle left alone inside.
+    let x = handle(&s.execute("rectang", &json!({ "p1": [5, 5], "p2": [15, 15] })).unwrap());
+    s.execute("circle", &json!({ "center": [3, 3], "radius": 1 })).unwrap();
+    let before = model(&s);
+    let from = s.log.len();
+    s.execute("explode", &json!({ "handles": [r, x] })).unwrap();
+    assert_linked(&s, &h, 100.0, &[4], "explode");
+    assert!(said(&s, from).is_empty());
+    s.execute("stretch", &json!({ "window": [[-1, -1], [1, 11]], "delta": [-5, 0] })).unwrap();
+    assert_linked(&s, &h, 150.0, &[4], "stretch of a piece");
+    s.execute("u", &json!({})).unwrap();
+    undone(&mut s, &before, "explode");
+    // Off: as before.
+    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 0 })).unwrap();
+    let r = hatch(&s, &h).loops[0].sources[0].hex();
+    s.execute("explode", &json!({ "handles": [r] })).unwrap();
+    assert!(!hatch(&s, &h).associative);
+}
+
+#[test]
+fn enforce_keeps_arcs_of_an_exploded_boundary() {
+    let mut s = enforced();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10], "fillet": 2 })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone()] })).unwrap());
+    let (want, n) = (area(&hatch(&s, &h)), hatch(&s, &h).loops[0].vertices.len());
+    s.execute("explode", &json!({ "handles": [r] })).unwrap();
+    assert_linked(&s, &h, want, &[n], "explode");
+    assert_eq!(hatch(&s, &h).loops[0].vertices.iter().filter(|v| v.bulge != 0.0).count(), 4);
+}
+
+#[test]
+fn enforce_keeps_the_link_through_break_join_pedit_fillet_and_chamfer() {
+    let mut s = enforced();
+    let (ls, h) = square_of_lines(&mut s);
+    let start = model(&s);
+    s.execute("breakatpoint", &json!({ "handle": ls[0], "at": [4, 0] })).unwrap();
+    assert_linked(&s, &h, 100.0, &[5], "break");
+    let broken = model(&s);
+    let piece = hatch(&s, &h).loops[0].sources.iter().map(|x| x.hex()).find(|x| !ls.contains(x)).unwrap();
+    s.execute("join", &json!({ "handles": [ls[0], piece] })).unwrap();
+    assert_linked(&s, &h, 100.0, &[4], "join back");
+    undone(&mut s, &broken, "join");
+    undone(&mut s, &start, "break");
+    s.execute("join", &json!({ "handles": [ls[0], ls[1]] })).unwrap();
+    assert_linked(&s, &h, 100.0, &[3], "join of two sides");
+    undone(&mut s, &start, "join of two sides");
+    s.execute("pedit", &json!({ "handle": ls[0], "option": "join", "join": [ls[1], ls[2], ls[3]] })).unwrap();
+    assert_linked(&s, &h, 100.0, &[1], "pedit join");
+    undone(&mut s, &start, "pedit join");
+    let corner = |r: f64| 100.0 - r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    s.execute("fillet", &json!({ "h1": ls[0], "p1": [5, 0], "h2": ls[1], "p2": [10, 5], "radius": 2 })).unwrap();
+    assert_linked(&s, &h, corner(2.0), &[5], "fillet");
+    assert_eq!(hatch(&s, &h).loops[0].vertices.iter().filter(|v| v.bulge != 0.0).count(), 1);
+    undone(&mut s, &start, "fillet");
+    // A gap HPGAPTOL would bridge is where the arc goes.
+    s.execute("setvar", &json!({ "name": "HPGAPTOL", "value": 5 })).unwrap();
+    s.execute("fillet", &json!({ "h1": ls[0], "p1": [5, 0], "h2": ls[1], "p2": [10, 5], "radius": 2 })).unwrap();
+    assert_linked(&s, &h, corner(2.0), &[5], "fillet with HPGAPTOL");
+    s.execute("u", &json!({})).unwrap();
+    s.execute("setvar", &json!({ "name": "HPGAPTOL", "value": 0 })).unwrap();
+    s.execute("chamfer", &json!({ "h1": ls[0], "p1": [5, 0], "h2": ls[1], "p2": [10, 5], "d1": 2, "d2": 2 })).unwrap();
+    assert_linked(&s, &h, 98.0, &[5], "chamfer");
+    undone(&mut s, &start, "chamfer");
+}
+
+#[test]
+fn enforce_keeps_the_link_when_a_closed_polyline_is_broken() {
+    let mut s = enforced();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone()] })).unwrap());
+    let before = model(&s);
+    s.execute("explode", &json!({ "handles": [r] })).unwrap();
+    let ls: Vec<String> = hatch(&s, &h).loops[0].sources.iter().map(|x| x.hex()).collect();
+    s.execute("join", &json!({ "handles": ls })).unwrap();
+    assert_linked(&s, &h, 100.0, &[1], "explode and join");
+    let r = hatch(&s, &h).loops[0].sources[0].hex();
+    s.execute("breakatpoint", &json!({ "handle": r, "at": [5, 0] })).unwrap();
+    assert!(present(&s, &h) && hatch(&s, &h).associative && close(area(&hatch(&s, &h)), 100.0));
+    s.execute("u", &json!({})).unwrap();
+    s.execute("u", &json!({})).unwrap();
+    undone(&mut s, &before, "explode and join");
+}
+
+/// Two 10 x 10 rooms with a 10 wide gap, under one top and one bottom line.
+#[test]
+fn enforce_links_each_hatch_to_its_part_of_a_trimmed_line() {
+    let mut s = enforced();
+    let top = line(&mut s, [0.0, 10.0], [30.0, 10.0]);
+    line(&mut s, [0.0, 0.0], [30.0, 0.0]);
+    let ends: Vec<String> = [0.0, 10.0, 20.0, 30.0].into_iter().map(|x| line(&mut s, [x, 0.0], [x, 10.0])).collect();
+    let a = handle(&s.execute("hatch", &json!({ "points": [[5, 5]] })).unwrap());
+    let b = handle(&s.execute("hatch", &json!({ "points": [[25, 5]] })).unwrap());
+    let before = model(&s);
+    s.execute("trim", &json!({ "handle": top, "pick": [15, 10], "edges": [ends[1], ends[2]] })).unwrap();
+    assert_linked(&s, &a, 100.0, &[4], "left room");
+    assert_linked(&s, &b, 100.0, &[4], "right room");
+    let tops = |h: &str| hatch(&s, h).loops[0].sources.iter().map(|x| x.hex()).filter(|x| *x == top).count();
+    assert_eq!(tops(&a) + tops(&b), 1, "one room has the line, the other the new piece");
+    undone(&mut s, &before, "trim");
+    // Opened with nothing to close it: the hatch goes, and says so.
+    let from = s.log.len();
+    s.execute("trim", &json!({ "handle": top, "pick": [5, 10], "edges": [ends[1]] })).unwrap();
+    assert!(!present(&s, &a));
+    assert_linked(&s, &b, 100.0, &[4], "the other room");
+    assert_eq!(said(&s, from), [format!("Hatch {a}: its boundary is gone, so it was deleted.")]);
+    undone(&mut s, &before, "trim open");
+}
+
+#[test]
+fn enforce_keeps_both_links_when_the_outside_or_the_island_is_exploded() {
+    let mut s = enforced();
+    let o = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [20, 20] })).unwrap());
+    let i = handle(&s.execute("rectang", &json!({ "p1": [8, 8], "p2": [12, 12] })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "points": [[1, 1]] })).unwrap());
+    let before = model(&s);
+    let sizes = |s: &Session| {
+        let hh = hatch(s, &h);
+        hh.loops.iter().map(|l| (l.outer, Bounds2::from_points(outline(l)).width().round(), l.sources.len())).collect::<Vec<_>>()
+    };
+    for (hs, want) in [(vec![&o], (4, 1)), (vec![&i], (1, 4)), (vec![&o, &i], (4, 4))] {
+        s.execute("explode", &json!({ "handles": hs })).unwrap();
+        assert!(present(&s, &h) && hatch(&s, &h).associative);
+        assert_eq!(sizes(&s), [(true, 20.0, want.0), (false, 4.0, want.1)]);
+        undone(&mut s, &before, "explode");
+    }
+    // The island cut to another shape follows its pieces.
+    s.execute("explode", &json!({ "handles": [&i] })).unwrap();
+    let ls: Vec<String> = hatch(&s, &h).loops[1].sources.iter().map(|x| x.hex()).collect();
+    let at = |s: &Session, p: Vec2| {
+        let d = s.doc().unwrap();
+        let on = |x: &&String| matches!(&d.entity(Handle::parse_hex(x).unwrap()).unwrap().kind, EntityKind::Line(l) if l.a.xy().mid(l.b.xy()).dist(p) < 1e-6);
+        ls.iter().find(on).unwrap().clone()
+    };
+    let (low, right) = (at(&s, Vec2::new(10.0, 8.0)), at(&s, Vec2::new(12.0, 10.0)));
+    s.execute("chamfer", &json!({ "h1": low, "p1": [9, 8], "h2": right, "p2": [12, 11], "d1": 1, "d2": 1 })).unwrap();
+    assert_eq!(sizes(&s), [(true, 20.0, 1), (false, 4.0, 5)]);
+    // An erased island is still filled, also when the same routine changes the outside.
+    s.cmdline(&format!(
+        r#"(progn (mapcar '(lambda (x) (entdel (handent x))) (list {})) (command "_.SCALE" (handent "{o}") "" "0,0" "2"))"#,
+        hatch(&s, &h).loops[1].sources.iter().map(|x| format!("\"{}\"", x.hex())).collect::<Vec<_>>().join(" ")
+    ))
+    .unwrap();
+    assert_eq!(sizes(&s), [(true, 40.0, 1)]);
+}
+
+#[test]
+fn enforce_does_not_link_to_an_unrelated_object_the_command_moved() {
+    let mut s = enforced();
+    let (ls, h) = square_of_lines(&mut s);
+    let big = handle(&s.execute("rectang", &json!({ "p1": [-20, -20], "p2": [40, 40] })).unwrap());
+    s.execute("move", &json!({ "handles": [ls[2], big], "delta": [0, 5] })).unwrap();
+    assert!(!present(&s, &h), "the big rectangle was no part of the boundary");
+}
+
+#[test]
+fn enforce_links_a_block_hatch_exploded_in_place_to_the_new_objects() {
+    let mut s = enforced();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone()] })).unwrap());
+    s.execute("block", &json!({ "name": "B", "base": [0, 0], "handles": [r, h], "keep": "delete" })).unwrap();
+    let i = handle(&s.execute("insert", &json!({ "name": "B", "at": [0, 0] })).unwrap());
+    let n = s.doc().unwrap().model.len();
+    s.execute("explode", &json!({ "handles": [i] })).unwrap();
+    assert_eq!(s.doc().unwrap().model.len(), n + 1);
+    let new = s.doc().unwrap().model.iter().find(|e| matches!(e.kind, EntityKind::Hatch(_))).unwrap().handle.hex();
+    assert_linked(&s, &new, 100.0, &[1], "explode of the block");
+}
+
+#[test]
+fn enforce_links_a_long_exploded_polyline() {
+    let mut s = enforced();
+    let pts: Vec<[f64; 2]> = (0..2000)
+        .map(|i| {
+            let (t, r) = (f64::from(i) * std::f64::consts::TAU / 2000.0, if i % 2 == 0 { 1000.0 } else { 990.0 });
+            [r * t.cos(), r * t.sin()]
+        })
+        .collect();
+    let p = handle(&s.execute("pline", &json!({ "points": pts, "closed": true })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [p.clone()] })).unwrap());
+    let want = area(&hatch(&s, &h));
+    let t = std::time::Instant::now();
+    s.execute("explode", &json!({ "handles": [p] })).unwrap();
+    println!("EXPLODE of 2,000 segments with a hatch: {:?}", t.elapsed());
+    assert_linked(&s, &h, want, &[2000], "explode");
+}

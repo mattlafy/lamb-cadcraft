@@ -3,23 +3,26 @@
 //! otherwise stop being associative:
 //!
 //! - moved, reshaped or lifted without its boundary: it goes back to where it was;
-//! - its boundary erased, or no longer closed: it is deleted with it;
+//! - its boundary taken apart, cut or joined: it is linked to the objects the command added or
+//!   changed that close it again ([`Pieces`], LAMB T779), and to no others;
+//! - its boundary erased, or no longer closed, with nothing to take its place: it is deleted with it;
 //! - a new hatch (a copy, a paste, an exploded block) without its boundary: it is linked to the
-//!   objects that arrived with it where they trace its loops ([`link_arrived`]), and otherwise gets
+//!   objects that arrived with it where they trace its loops ([`Pieces::relink`]), and otherwise gets
 //!   a boundary of its own ([`draw_boundaries`]).
 //!
 //! Boundaries are drawn only in model space, the layouts and the block being edited: a hatch in any
 //! other block (an inserted symbol, a block a program generates) is left as it came. So are hatches
 //! that were already unbound before the command.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cadcraft_doc::{Common, Drawing, Entity, EntityKind, Handle, Hatch, HatchLoop, Space, ViewportBounds, entity_bounds};
-use cadcraft_geom::{Bounds2, Vec2, Vec3};
+use cadcraft_doc::{Common, Drawing, Entity, EntityKind, EntityStore, Handle, Hatch, HatchLoop, Space, entity_bounds};
+use cadcraft_geom::{Bounds2, PolyVertex, Vec2, Vec3, point_in_polygon, region, shoelace};
 
-use super::assoc::{changed, detach, on_its_objects, outline_of};
-use super::{object_polys, on_outline, outline_tol};
+use super::assoc::{Curves, MAX_SOURCES, changed, detach, exists, outline_of, same_shape};
+use super::{gap_tolerance, on_outline, outline_tol};
 use crate::cmd::helpers::lwpoly;
 use crate::cmd::props::elevation_of;
 
@@ -28,10 +31,8 @@ pub(crate) const STAYS: &str = "HATCHENFORCE is on: the hatch stays associative.
 
 /// Upper bound on the boundary polylines drawn after one command.
 const MAX_DRAWN: usize = 10_000;
-/// Upper bound on the loop-with-object comparisons made after one command to link new hatches.
-const MAX_COMPARED: usize = 5_000_000;
-/// Upper bound on the objects one loop is linked to here.
-const MAX_LINKED: usize = 4096;
+/// Upper bound on the comparisons of an object with a loop's edge made after one command.
+const MAX_COMPARED: usize = 200_000_000;
 
 /// Why a hatch would stop being associative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,53 +149,176 @@ pub(super) fn lifted(before: &Drawing, after: &Drawing, handle: Handle, h: &Hatc
     })
 }
 
-/// The objects of `space` the command added, with their boxes (hatches never are boundaries).
-fn arrived(before: &Drawing, d: &Drawing, space: &Space) -> Vec<(Handle, Bounds2)> {
-    let Some(store) = d.space(space) else { return Vec::new() };
-    store
-        .iter()
-        .filter(|e| !matches!(e.kind, EntityKind::Hatch(_)) && before.entity(e.handle).is_none())
-        .map(|e| (e.handle, entity_bounds(d, e, 0)))
-        .filter(|(_, b)| !b.is_empty())
-        .collect()
+/// An object the command added or changed.
+struct Piece {
+    handle: Handle,
+    bounds: Bounds2,
+    added: bool,
 }
 
-/// Link the loops of `h` that have no object to the `new` objects lying on them, where those trace
-/// the loop: one closed object, or the lines and arcs it came apart into.
-fn link_arrived(d: &Drawing, h: &mut Hatch, new: &[(Handle, Bounds2)], budget: &mut usize) {
-    for l in h.loops.iter_mut().filter(|l| l.sources.is_empty()) {
-        if *budget < new.len() {
-            return;
-        }
-        *budget -= new.len();
-        let lb = Bounds2::from_points(outline_of(&l.vertices, 1e-3));
-        if lb.is_empty() {
-            continue;
-        }
-        let tol = outline_tol(lb);
-        let outline = outline_of(&l.vertices, tol);
-        let eps = 1e-4 * (1.0 + lb.width() + lb.height());
-        let on = |p: Vec2| on_outline(&outline, p, eps);
-        let mut view = ViewportBounds::new(&[]);
-        let sources: Vec<Handle> = new
+/// The objects of one space the command added or changed: the only ones a loop that lost its
+/// boundary is linked to, so the search costs what the command did.
+pub(super) struct Pieces {
+    /// By the left edge of their boxes.
+    list: Vec<Piece>,
+    /// The widest box.
+    widest: f64,
+    /// The comparisons left for this command.
+    budget: Cell<usize>,
+}
+
+/// [`Pieces`] of a store, listed when they are first asked for.
+pub(super) struct Lazy<'a> {
+    before: &'a Drawing,
+    after: &'a Drawing,
+    store: &'a EntityStore,
+    pieces: OnceCell<Pieces>,
+}
+
+impl<'a> Lazy<'a> {
+    pub(super) fn new(before: &'a Drawing, after: &'a Drawing, store: &'a EntityStore) -> Self {
+        Lazy { before, after, store, pieces: OnceCell::new() }
+    }
+
+    pub(super) fn get(&self) -> &Pieces {
+        self.pieces.get_or_init(|| Pieces::of(self.before, self.after, self.store))
+    }
+
+    /// Whether every object of `l` is in the space of its hatch.
+    pub(super) fn holds(&self, l: &HatchLoop) -> bool {
+        l.sources.iter().all(|s| self.store.contains(*s))
+    }
+}
+
+impl Pieces {
+    fn of(before: &Drawing, d: &Drawing, store: &EntityStore) -> Self {
+        let everywhere = Bounds2 { min: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), max: Vec2::new(f64::INFINITY, f64::INFINITY) };
+        let mut list: Vec<Piece> = store
             .iter()
-            .filter(|(_, b)| b.min.x >= lb.min.x - eps && b.min.y >= lb.min.y - eps && b.max.x <= lb.max.x + eps && b.max.y <= lb.max.y + eps)
-            .filter(|(s, _)| {
-                d.entity(*s).is_some_and(|e| {
-                    let polys = object_polys(d, e, &mut view, tol, lb);
-                    !polys.is_empty() && polys.iter().all(|p| p.iter().all(|q| on(*q)) && p.windows(2).all(|w| matches!(w, [a, b] if on(a.mid(*b)))))
-                })
+            .filter(|e| !matches!(e.kind, EntityKind::Hatch(_) | EntityKind::Text(_) | EntityKind::MText(_) | EntityKind::Dimension(_)))
+            .filter_map(|e| {
+                let added = before.entity(e.handle).is_none();
+                if !added && !changed(before, d, e.handle) || !d.is_visible(e) {
+                    return None;
+                }
+                let bounds = if matches!(e.kind, EntityKind::XLine(_) | EntityKind::Ray(_)) { everywhere } else { entity_bounds(d, e, 0) };
+                (!bounds.is_empty()).then_some(Piece { handle: e.handle, bounds, added })
             })
-            .map(|(s, _)| *s)
-            .take(MAX_LINKED)
             .collect();
-        if sources.is_empty() {
-            continue;
+        list.sort_by(|a, b| a.bounds.min.x.total_cmp(&b.bounds.min.x));
+        let widest = list.iter().fold(0.0, |w: f64, p| w.max(p.bounds.width()));
+        Pieces { list, widest, budget: Cell::new(MAX_COMPARED) }
+    }
+
+    /// Whether the command added any object.
+    pub(super) fn added(&self) -> bool {
+        self.list.iter().any(|p| p.added)
+    }
+
+    fn near(&self, b: Bounds2) -> impl Iterator<Item = &Piece> {
+        let from = self.list.partition_point(|p| p.bounds.min.x < b.min.x - self.widest);
+        self.list.iter().skip(from).take_while(move |p| p.bounds.min.x <= b.max.x).filter(move |p| p.bounds.intersects(&b))
+    }
+
+    /// `l` traced again from the objects it still has and the pieces around it, and linked to
+    /// those that lie on it. The pieces on the loop come first: a boundary taken apart in place
+    /// has the shape it had. Otherwise the loop has the shape they make now. `None` when they
+    /// make none.
+    ///
+    /// `within`: for an island, the area of the outer loop, which the island is smaller than.
+    pub(super) fn relink(&self, d: &Drawing, l: &HatchLoop, within: Option<f64>) -> Option<HatchLoop> {
+        let near = Near::new(self, l, |_| true)?;
+        near.in_place(d).or_else(|| near.trace(d, near.all.iter().map(|p| p.handle), gap_tolerance(d), within, false))
+    }
+
+    /// [`Self::relink`] for a loop that has no object: only to pieces the command added, and only
+    /// where they have the loop's shape.
+    fn link(&self, d: &Drawing, l: &HatchLoop) -> Option<HatchLoop> {
+        let near = Near::new(self, l, |p| p.added)?;
+        near.in_place(d).or_else(|| near.trace(d, near.all.iter().map(|p| p.handle), gap_tolerance(d), None, true))
+    }
+}
+
+/// A loop and the pieces around it.
+struct Near<'a> {
+    pieces: &'a Pieces,
+    l: &'a HatchLoop,
+    outline: Vec<Vec2>,
+    bounds: Bounds2,
+    /// How far from the outline a point still lies on it.
+    eps: f64,
+    /// The pieces in reach that are not among the loop's own objects.
+    all: Vec<&'a Piece>,
+}
+
+impl<'a> Near<'a> {
+    fn new(pieces: &'a Pieces, l: &'a HatchLoop, wanted: impl Fn(&Piece) -> bool) -> Option<Self> {
+        let bounds = Bounds2::from_points(outline_of(&l.vertices, 1e-3));
+        if bounds.is_empty() || pieces.list.is_empty() {
+            return None;
         }
-        let linked = HatchLoop { sources, ..l.clone() };
-        if on_its_objects(d, &linked, &[], &mut HashSet::new()) {
-            *l = linked;
+        let eps = 1e-4 * (1.0 + bounds.width() + bounds.height());
+        let own: HashSet<Handle> = l.sources.iter().copied().collect();
+        let all: Vec<&Piece> = pieces.near(bounds.expand(eps)).filter(|p| wanted(p) && !own.contains(&p.handle)).collect();
+        let outline = outline_of(&l.vertices, outline_tol(bounds));
+        (!all.is_empty()).then_some(Near { pieces, l, outline, bounds, eps, all })
+    }
+
+    /// The loop from the pieces that lie on it, when they close it in the shape it had.
+    fn in_place(&self, d: &Drawing) -> Option<HatchLoop> {
+        let reach = self.bounds.expand(self.eps);
+        let inside: Vec<Handle> = self.all.iter().filter(|p| reach.contains_box(&p.bounds)).map(|p| p.handle).collect();
+        let curves = Curves::of(d, &inside, &[])?;
+        let compared = curves.polys.iter().map(Vec::len).sum::<usize>().saturating_mul(2).saturating_mul(self.outline.len());
+        self.pieces.budget.set(self.pieces.budget.get().checked_sub(compared)?);
+        let on = |p: Vec2| on_outline(&self.outline, p, self.eps);
+        let mut off: HashSet<Handle> = HashSet::new();
+        for (owner, poly) in curves.owners.iter().zip(&curves.polys) {
+            if !off.contains(owner) && !(poly.iter().all(|q| on(*q)) && poly.windows(2).all(|w| matches!(w, [a, b] if on(a.mid(*b))))) {
+                off.insert(*owner);
+            }
         }
+        self.trace(d, inside.into_iter().filter(|h| !off.contains(h)), 0.0, None, true)
+    }
+
+    /// The loop around the old one that `with` and the loop's own objects trace; `same`: only in
+    /// the shape it had.
+    fn trace(&self, d: &Drawing, with: impl Iterator<Item = Handle>, gap: f64, within: Option<f64>, same: bool) -> Option<HatchLoop> {
+        let region = |h: &Handle| d.entity(*h).is_some_and(|e| matches!(e.kind, EntityKind::Region(_)));
+        // A region's outline is all its loops at once, which never traces as one island.
+        let mut pool: Vec<Handle> = self.l.sources.iter().copied().filter(|h| exists(d, *h) && (self.l.outer || !region(h))).collect();
+        let own = pool.len();
+        pool.extend(with);
+        if pool.len() == own || pool.len() > MAX_SOURCES {
+            return None;
+        }
+        let c = Curves::of(d, &pool, &[])?;
+        let q = region::interior_point(&self.outline);
+        let area = shoelace(&self.outline).abs();
+        let fits = |pts: &[Vec2]| within.is_none_or(|w| shoelace(pts).abs() < w * (1.0 - 1e-6));
+        let round = region::outline_edges(&c.polys, c.snap, gap);
+        let face = q.and_then(|q| region::enclosing_loop_edges_gap(&c.polys, q, c.snap, gap));
+        // Of the loops around the old one's inside point, the one nearest to it in size; when a cut
+        // took that point away, the outline of what is left inside it.
+        let off = |pts: &[Vec2]| (shoelace(pts).abs() - area).abs();
+        let around = |pts: &[Vec2]| q.is_some_and(|q| point_in_polygon(pts, q));
+        let left = |pts: &[Vec2]| region::interior_point(pts).is_some_and(|p| point_in_polygon(&self.outline, p));
+        let (pts, edges) = [&face, &round]
+            .into_iter()
+            .flatten()
+            .filter(|(pts, _)| fits(pts) && around(pts))
+            .min_by(|a, b| off(&a.0).total_cmp(&off(&b.0)))
+            .or_else(|| round.as_ref().filter(|(pts, _)| fits(pts) && left(pts)))?;
+        let mut sources: Vec<Handle> = edges.iter().flatten().filter_map(|&i| c.owners.get(i).copied()).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        // An object that was there all along and only changed doesn't take a boundary's place alone.
+        let takes = |h: &Handle| self.l.sources.contains(h) || self.all.iter().any(|p| p.added && p.handle == *h);
+        if !sources.iter().any(takes) {
+            return None;
+        }
+        let vertices: Vec<PolyVertex> = c.with_arcs(pts, edges);
+        (!same || same_shape(&vertices, &self.l.vertices)).then(|| HatchLoop { vertices, sources, ..self.l.clone() })
     }
 }
 
@@ -230,8 +354,8 @@ pub(crate) fn draw_boundaries(d: &mut Drawing, handle: Handle, h: &mut Hatch, ro
 /// in, the one block in which boundaries may be drawn.
 pub(super) fn apply(d: &mut Drawing, before: &Drawing, edited: &Space, fixes: Vec<(Handle, Fix)>) -> Vec<String> {
     let (mut back, mut gone, mut left) = (Vec::new(), Vec::new(), Vec::new());
-    let mut new: HashMap<String, Vec<(Handle, Bounds2)>> = HashMap::new();
-    let (mut compare, mut room) = (MAX_COMPARED, MAX_DRAWN);
+    let mut new: HashMap<String, Option<Pieces>> = HashMap::new();
+    let mut room = MAX_DRAWN;
     for (handle, fix) in fixes {
         match fix {
             Fix::Set(h) => {
@@ -256,8 +380,14 @@ pub(super) fn apply(d: &mut Drawing, before: &Drawing, edited: &Space, fixes: Ve
                     continue;
                 }
                 // Read before any boundary is drawn there, so none of those counts as arrived.
-                let near = new.entry(format!("{space:?}")).or_insert_with(|| arrived(before, d, &space));
-                link_arrived(d, &mut h, near, &mut compare);
+                let near = new.entry(format!("{space:?}")).or_insert_with(|| d.space(&space).map(|st| Pieces::of(before, d, st)));
+                if let Some(near) = near {
+                    for l in h.loops.iter_mut().filter(|l| l.sources.is_empty()) {
+                        if let Some(linked) = near.link(d, l) {
+                            *l = linked;
+                        }
+                    }
+                }
                 if h.loops.iter().all(|l| !l.sources.is_empty()) && !h.loops.is_empty() {
                     h.associative = true;
                 } else if elsewhere {
