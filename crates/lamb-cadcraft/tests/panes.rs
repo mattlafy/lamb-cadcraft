@@ -12,11 +12,12 @@ use cadcraft_doc::Space;
 use cadcraft_engine::panes::PaneMap;
 use cadcraft_engine::{Input, Session, View, register_command_provider};
 use cadcraft_geom::Vec2;
-use lamb_cadcraft::{DrawingProject, commands, panes, project_to_drawing, read_document, register_providers, view_block_name};
-use lamb_core::derivation::projection::{Uz, vertical_local_to_uz, vertical_uz_to_local};
+use lamb_cadcraft::{DrawingProject, commands, panes, project_to_drawing, read_document, register_providers, view_block_name, write_document};
+use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_local_to_uz, vertical_uz_to_local};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::geometry::Point2;
-use lamb_core::model::{AnyView, Id, Project};
+use lamb_core::geometry::transform2d::Transform2D;
+use lamb_core::model::{AnyView, Id, Placement, Project};
 use lamb_core::persistence::files_to_project;
 use serde_json::json;
 
@@ -176,6 +177,61 @@ fn crosshairs_and_centre_on_u_wall() -> R {
     // Plan <-> section are unrelated for rotation the other way round, and Model never rotates.
     assert_eq!(panes::rotation(d, &aspace, &pspace), None);
     assert_eq!(panes::rotation(d, &Space::Model, &aspace), None);
+    Ok(())
+}
+
+/// LAMB T602: a section relates to every placed plan, through its own host's cut line.
+#[test]
+fn a_plan_that_does_not_host_the_section_turns_and_maps_too() -> R {
+    let mut f = open("t76-rotated-section", 2)?;
+    let (sec, a, b) = f.secs[0];
+    let r = f.s.execute("newoffsetplan", &json!({ "mode": "offset", "fromViewId": f.plan.0, "floorToFloorMm": 3000 }))?;
+    let up = Id(r["viewId"].as_u64().ok_or("no upper plan")?);
+    let mut doc = read_document(f.s.doc()?)?;
+    for v in &mut doc.views {
+        if let AnyView::Plan(p) = v
+            && p.id == up
+            && let Some(Placement::Plan { transform, .. }) = &mut p.placement
+        {
+            *transform = Transform2D { origin_x: 1700.0, origin_y: -4300.0, rotation: 0.4 };
+        }
+    }
+    write_document(f.s.doc_mut()?, &doc)?;
+    show(&mut f.s, 0, up)?;
+    show(&mut f.s, 1, sec)?;
+
+    let (host, upper, sect) = (Space::Block(view_block_name(f.plan)), Space::Block(view_block_name(up)), Space::Block(view_block_name(sec)));
+    let d = f.s.doc()?;
+    let turn = panes::rotation(d, &upper, &sect).ok_or("the upper plan does not turn")?;
+    assert!((f.s.tile_rotations()[0] - turn).abs() < EPS);
+    let host_turn = panes::rotation(d, &host, &sect).ok_or("the host does not turn")?;
+    assert!((turn - host_turn).abs() > 0.1, "the two placements differ");
+    assert_eq!(panes::rotation(d, &sect, &upper), None, "a section never turns");
+    assert_eq!(panes::rotation(d, &upper, &host), None, "plans do not turn for each other");
+
+    let dp = DrawingProject::new(d)?;
+    let (vh, vu) = (dp.view(f.plan).ok_or("no host")?, dp.view(up).ok_or("no upper")?);
+    let global = |v, p: Vec2| plan_local_to_global_xy(v, Point2 { x: p.x, y: p.y });
+    let point = |to: &Space, p: Vec2| match panes::map(d, &sect, to, p) {
+        Some(PaneMap::Point(q)) => Ok(q),
+        other => Err(format!("{other:?}")),
+    };
+    // Two section points: the same global XY through either plan, on the cut line.
+    let (u0, u1) = (350.0, 1234.5);
+    let (p0, p1) = (uz_local(&f.s, sec, u0, 678.0)?, uz_local(&f.s, sec, u1, -90.0)?);
+    let (q0, q1) = (point(&upper, p0)?, point(&upper, p1)?);
+    let len = (b.x - a.x).hypot(b.y - a.y);
+    for (u, p, q) in [(u0, p0, q0), (u1, p1, q1)] {
+        let on_cut = global(&vh, Vec2::new(a.x + (b.x - a.x) * u / len, a.y + (b.y - a.y) * u / len))?;
+        let (gh, gu) = (global(&vh, point(&host, p)?)?, global(&vu, q)?);
+        assert!((gu.x - on_cut.x).hypot(gu.y - on_cut.y) < 1e-6, "{gu:?} vs {on_cut:?}");
+        assert!((gh.x - gu.x).hypot(gh.y - gu.y) < 1e-6, "{gh:?} vs {gu:?}");
+    }
+    // The cut's direction in the upper plan's own space is what the tile turns by.
+    assert!(((q1.y - q0.y).atan2(q1.x - q0.x) - turn).abs() < 1e-9, "the cut reads horizontal, u to the right");
+    // And back: that plan point is the vertical line at its u in the section.
+    let Some(PaneMap::Line { through, .. }) = panes::map(d, &upper, &sect, q1) else { return Err("no line".into()) };
+    assert!((uz_of(&f.s, sec, through)?.u - u1).abs() < 1e-6);
     Ok(())
 }
 

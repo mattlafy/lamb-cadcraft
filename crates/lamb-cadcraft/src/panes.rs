@@ -12,7 +12,7 @@
 use cadcraft_doc::{Drawing, Space};
 use cadcraft_engine::panes::{PaneMap, PaneRelations, register_pane_relations};
 use cadcraft_geom::Vec2;
-use lamb_core::derivation::alignment::{compute_alignment_basis, plan_point_to_uv};
+use lamb_core::derivation::alignment::{AlignmentBasis, compute_alignment_basis, plan_point_to_uv};
 use lamb_core::derivation::projection::{Uz, plan_global_to_local_xy, vertical_local_to_uz, vertical_uz_to_local};
 use lamb_core::derivation::read::{ProjectRead, ViewKind, ViewRef};
 use lamb_core::derivation::underlay::map_plan_vertical_center;
@@ -40,20 +40,22 @@ fn with_views<T>(d: &Drawing, a: &Space, b: &Space, f: impl FnOnce(&DrawingProje
     f(&dp, &va, &vb)
 }
 
-/// `vertical` is hosted on `plan`.
-fn hosted_on(vertical: &ViewRef<'_>, plan: &ViewRef<'_>) -> bool {
-    vertical.kind == ViewKind::Vertical && plan.kind == ViewKind::Plan && vertical.host_view_id() == Some(plan.id)
+/// The cut line of `vertical` in global XY, when `vertical` is a placed vertical view and `plan` any
+/// placed plan: always from the vertical view's own host, whichever plan is being shown.
+fn cut_basis(dp: &DrawingProject<'_>, vertical: &ViewRef<'_>, plan: &ViewRef<'_>) -> Option<AlignmentBasis> {
+    if vertical.kind != ViewKind::Vertical || plan.kind != ViewKind::Plan || plan.placement.is_none() {
+        return None;
+    }
+    let host = dp.view(vertical.host_view_id()?).filter(|h| h.placement.is_some())?;
+    compute_alignment_basis(vertical, &host).ok()
 }
 
 /// The rotation (radians) of a pane showing placed plan `pane` so the cut line of `other`, a
-/// vertical view hosted on it, reads horizontal: the cut direction's angle in plan-local.
+/// vertical view placed on any plan, reads horizontal: the cut direction's angle in plan-local.
 pub fn rotation(d: &Drawing, pane: &Space, other: &Space) -> Option<f64> {
-    with_views(d, pane, other, |_, plan, sec| {
-        if !hosted_on(sec, plan) {
-            return None;
-        }
+    with_views(d, pane, other, |dp, plan, sec| {
+        let basis = cut_basis(dp, sec, plan)?;
         let t = plan.transform()?;
-        let basis = compute_alignment_basis(sec, plan).ok()?;
         let local = world_to_local_dir2(t, basis.c_hat);
         Some(local.y.atan2(local.x))
     })
@@ -66,21 +68,19 @@ fn uz_dir(view: &ViewRef<'_>, at: Uz, du: f64, dz: f64) -> Vec2 {
     vec(normalize2(sub2(b, a)))
 }
 
-/// `p` in `from`'s space, in `to`'s: vertical -> its host plan is a point on the cut line; plan ->
-/// a vertical hosted on it is the vertical line at that `u` (a plan point has no z); vertical <->
+/// `p` in `from`'s space, in `to`'s: vertical -> a placed plan is a point on the cut line; plan ->
+/// a placed vertical is the vertical line at that `u` (a plan point has no z); vertical <->
 /// vertical on the same host is the point where the cut lines cross, at `p`'s z (a horizontal line
 /// at that z when they are parallel). Anything else `None`.
 pub fn map(d: &Drawing, from: &Space, to: &Space, p: Vec2) -> Option<PaneMap> {
     with_views(d, from, to, |dp, f, t| {
         let local = pt(p);
-        if hosted_on(f, t) {
-            let basis = compute_alignment_basis(f, t).ok()?;
+        if let Some(basis) = cut_basis(dp, f, t) {
             let u = vertical_local_to_uz(f, local).u;
             let g = add2(basis.origin_xy, scale2(basis.c_hat, u));
             return Some(PaneMap::Point(vec(plan_global_to_local_xy(t, g).ok()?)));
         }
-        if hosted_on(t, f) {
-            let basis = compute_alignment_basis(t, f).ok()?;
+        if let Some(basis) = cut_basis(dp, t, f) {
             let u = plan_point_to_uv(f, &basis, local).ok()?.x;
             let at = Uz { u, z: 0.0 };
             return Some(PaneMap::Line { through: vec(vertical_uz_to_local(t, at)), dir: uz_dir(t, at, 0.0, 1.0) });
