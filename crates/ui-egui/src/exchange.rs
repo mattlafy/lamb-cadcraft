@@ -92,47 +92,47 @@ pub fn pdf_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     };
     let name = std::path::Path::new(&state.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let (mut import, mut cancel) = (false, false);
-    egui::Window::new(crate::tl!("Import PDF")).id(egui::Id::unique("cc_pdf_import")).open(open).collapsible(false).resizable(false).show(
-        ctx,
-        |ui| {
-            ui.label(&name);
-            ui.horizontal(|ui| {
-                let label = ui.label(crate::tl!("Page number"));
-                let page = ui.add(egui::DragValue::new(&mut state.page).range(1..=100_000)).labelled_by(label.id);
-                if state.focus_page {
-                    page.request_focus();
-                    state.focus_page = false;
-                }
-            });
-            ui.horizontal(|ui| {
-                let label = ui.label(crate::tl!("Scale factor"));
-                ui.add(egui::DragValue::new(&mut state.scale).speed(0.1).range(1e-9..=1e9).clamp_existing_to_range(false)).labelled_by(label.id);
-            });
-            ui.horizontal(|ui| {
-                let label = ui.label(crate::tl!("Insertion X"));
-                ui.add(egui::DragValue::new(&mut state.at[0]).speed(1.0).range(-1e9..=1e9).clamp_existing_to_range(false)).labelled_by(label.id);
-                let label = ui.label(crate::tl!("Insertion Y"));
-                ui.add(egui::DragValue::new(&mut state.at[1]).speed(1.0).range(-1e9..=1e9).clamp_existing_to_range(false)).labelled_by(label.id);
-            });
-            ui.horizontal(|ui| {
-                let label = ui.label(crate::tl!("Password"));
-                ui.add(egui::TextEdit::singleline(&mut state.password).password(true)).labelled_by(label.id);
-            });
-            ui.checkbox(&mut state.text, crate::tl!("Import text as TEXT"));
-            ui.checkbox(&mut state.fills, crate::tl!("Import filled shapes as solid hatches"));
-            ui.checkbox(&mut state.lineweights, crate::tl!("Use the PDF's line widths"));
-            if let Some(error) = &state.error {
-                let t = crate::theme::Tokens::get();
-                let shown = ui.label(egui::RichText::new(crate::tf!("Import failed: {error}", error = error)).color(t.warn));
-                // Focus stays on the Import button, so the failure is announced.
-                ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Assertive));
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Import PDF")).id(egui::Id::unique("cc_pdf_import")).open(open).collapsible(false).resizable(false);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        ui.label(&name);
+        ui.horizontal(|ui| {
+            let label = ui.label(crate::tl!("Page number"));
+            let page = ui.add(egui::DragValue::new(&mut state.page).range(1..=100_000)).labelled_by(label.id);
+            if state.focus_page {
+                page.request_focus();
+                state.focus_page = false;
             }
-            ui.horizontal(|ui| {
-                import = ui.button(crate::tl!("Import Page")).clicked();
-                cancel = ui.button(crate::tl!("Cancel")).clicked();
-            });
-        },
-    );
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label(crate::tl!("Scale factor"));
+            ui.add(egui::DragValue::new(&mut state.scale).speed(0.1).range(1e-9..=1e9).clamp_existing_to_range(false)).labelled_by(label.id);
+        });
+        crate::dialogs::row(phone, ui, |ui| {
+            let label = ui.label(crate::tl!("Insertion X"));
+            ui.add(egui::DragValue::new(&mut state.at[0]).speed(1.0).range(-1e9..=1e9).clamp_existing_to_range(false)).labelled_by(label.id);
+            let label = ui.label(crate::tl!("Insertion Y"));
+            ui.add(egui::DragValue::new(&mut state.at[1]).speed(1.0).range(-1e9..=1e9).clamp_existing_to_range(false)).labelled_by(label.id);
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label(crate::tl!("Password"));
+            ui.add(egui::TextEdit::singleline(&mut state.password).password(true)).labelled_by(label.id);
+        });
+        ui.checkbox(&mut state.text, crate::tl!("Import text as TEXT"));
+        ui.checkbox(&mut state.fills, crate::tl!("Import filled shapes as solid hatches"));
+        ui.checkbox(&mut state.lineweights, crate::tl!("Use the PDF's line widths"));
+        if let Some(error) = &state.error {
+            let t = crate::theme::Tokens::get();
+            let shown = ui.label(egui::RichText::new(crate::tf!("Import failed: {error}", error = error)).color(t.warn));
+            // Focus stays on the Import button, so the failure is announced.
+            ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Assertive));
+        }
+        ui.horizontal(|ui| {
+            import = ui.button(crate::tl!("Import Page")).clicked();
+            cancel = ui.button(crate::tl!("Cancel")).clicked();
+        });
+        crate::phone::follow_focus(phone, ui);
+    });
     if crate::framework::escape_pressed(ctx) {
         cancel = true;
     }
@@ -257,12 +257,15 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         }
     };
     let (mut close, mut print) = (false, false);
-    egui::Window::new("Plot Preview").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
+    let phone = app.phone_layout();
+    let window = egui::Window::new("Plot Preview").open(open).collapsible(false).resizable(false);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         match &preview.shown {
             Ok((tex, info)) => {
                 ui.label(info);
                 let size = tex.size_vec2();
-                let k = (760.0 / size.x).min(540.0 / size.y).min(1.0);
+                let width = if phone { ui.available_width().min(760.0) } else { 760.0 };
+                let k = (width / size.x).min(540.0 / size.y).min(1.0);
                 ui.image((tex.id(), size * k));
             }
             Err(e) => {
@@ -274,6 +277,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             print = ui.button("Print...").clicked();
             close = ui.button("Close").clicked();
         });
+        crate::phone::follow_focus(phone, ui);
     });
     if crate::framework::escape_pressed(ctx) {
         close = true;

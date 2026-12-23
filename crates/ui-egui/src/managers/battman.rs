@@ -47,11 +47,46 @@ fn fmt_num(v: f64) -> String {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
+const COLUMNS: [&str; 4] = ["Tag", "Prompt", "Default", "Modes"];
+const COLUMN_GAP: f32 = 16.0;
+
+/// The letters of the modes an attribute has.
+fn modes(r: &Row) -> String {
+    [(r.invisible, "I"), (r.constant, "C")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect()
+}
+
+/// LAMB (fork, T783): how many of [`COLUMNS`] fit beside each other in `ui`, at least the tag. What
+/// is left out is in the fields under the list.
+fn columns_that_fit(ui: &egui::Ui, rows: &[Row]) -> usize {
+    let width =
+        |text: &str| egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x;
+    // A tag is a button: its text has padding.
+    let mut widths = [width("Tag"), width("Prompt"), width("Default"), width("Modes")];
+    for r in rows {
+        let cells = [width(&r.tag), width(&r.prompt), width(&r.default), width(&modes(r))];
+        for (w, cell) in widths.iter_mut().zip(cells) {
+            *w = w.max(cell);
+        }
+    }
+    let mut left = ui.available_width() + COLUMN_GAP - 2.0 * ui.spacing().button_padding.x;
+    let fits = widths.iter().take_while(|w| {
+        left -= **w + COLUMN_GAP;
+        left >= 0.0
+    });
+    fits.count().max(1)
+}
+
 /// Show the dialog; returns the command to run.
 pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Option<(&'static str, Value)> {
     let t = Tokens::get();
+    let phone = app.phone_layout();
     let Ok(d) = app.session.doc() else {
-        egui::Window::new("Block Attribute Manager").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let window = egui::Window::new("Block Attribute Manager").open(open).collapsible(false).resizable(false);
+        crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+            if phone {
+                // The window is as wide as its contents: room for its title.
+                ui.set_min_width(ui.available_width());
+            }
             ui.label("Open a drawing first.");
         });
         return None;
@@ -96,14 +131,17 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Option<
         }
         Some(("battman", p))
     };
-    egui::Window::new("Block Attribute Manager").open(open).default_width(460.0).resizable(false).show(ctx, |ui| {
+    let window = egui::Window::new("Block Attribute Manager").open(open).default_width(460.0).resizable(false);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         if blocks.is_empty() {
             ui.label("This drawing has no blocks with attributes.");
             return;
         }
-        ui.horizontal(|ui| {
+        crate::dialogs::row(phone, ui, |ui| {
             ui.label("Block:");
-            egui::ComboBox::from_id_salt("battman_blocks").selected_text(block.as_str()).width(180.0).show_ui(ui, |ui| {
+            let combo = egui::ComboBox::from_id_salt("battman_blocks").selected_text(block.as_str()).width(180.0);
+            let combo = if phone { combo.truncate() } else { combo };
+            combo.show_ui(ui, |ui| {
                 for b in &blocks {
                     if ui.selectable_label(*b == block, b).clicked() {
                         block = b.clone();
@@ -115,25 +153,32 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Option<
         });
         ui.separator();
         {
-            egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("battman_grid").striped(true).num_columns(4).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
-                    for h in ["Tag", "Prompt", "Default", "Modes"] {
+            let columns = if phone { columns_that_fit(ui, &rows) } else { COLUMNS.len() };
+            let mut list = |ui: &mut egui::Ui| {
+                egui::Grid::new("battman_grid").striped(true).num_columns(columns).spacing(vec2(COLUMN_GAP, 4.0)).show(ui, |ui| {
+                    for h in COLUMNS.into_iter().take(columns) {
                         ui.label(RichText::new(h).strong());
                     }
                     ui.end_row();
                     for r in &rows {
-                        if ui.selectable_label(sel.as_deref() == Some(r.tag.as_str()), &r.tag).clicked() {
+                        let tag = egui::Button::selectable(sel.as_deref() == Some(r.tag.as_str()), &r.tag);
+                        if ui.add(if columns == 1 { tag.truncate() } else { tag }).clicked() {
                             sel = Some(r.tag.clone());
                         }
-                        ui.label(&r.prompt);
-                        ui.label(&r.default);
-                        let modes = [(r.invisible, "I"), (r.constant, "C")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect::<String>();
-                        ui.label(RichText::new(modes).color(t.text_dim));
+                        let cells = [RichText::new(&r.prompt), RichText::new(&r.default), RichText::new(modes(r)).color(t.text_dim)];
+                        for cell in cells.into_iter().take(columns - 1) {
+                            ui.label(cell);
+                        }
                         ui.end_row();
                     }
                 });
-            });
-            ui.horizontal(|ui| {
+            };
+            if phone {
+                list(ui);
+            } else {
+                egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, list);
+            }
+            crate::dialogs::row(phone, ui, |ui| {
                 if ui.button("Sync").on_hover_text("Bring every reference in line with these definitions").clicked() {
                     action = act(json!({ "name": block, "action": "sync" }), true);
                 }
@@ -189,7 +234,9 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Option<
                 }
                 ui.end_row();
                 ui.label("Layer");
-                egui::ComboBox::from_id_salt("battman_layer").selected_text(r.layer.as_str()).show_ui(ui, |ui| {
+                let combo = egui::ComboBox::from_id_salt("battman_layer").selected_text(r.layer.as_str());
+                let combo = if phone { combo.truncate() } else { combo };
+                combo.show_ui(ui, |ui| {
                     for l in &layers {
                         if ui.selectable_label(*l == r.layer, l).clicked() && *l != r.layer {
                             action = act(edit("layer", json!(l)), apply);
@@ -201,6 +248,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Option<
         }
         ui.separator();
         ui.checkbox(&mut apply, "Apply changes to existing references");
+        crate::phone::follow_focus(phone, ui);
     });
     set_temp(ctx, "battman_block", block);
     if let Some(s) = sel {

@@ -99,7 +99,8 @@ pub fn grid(ui: &mut egui::Ui, current: &str, filter: &str, choices: &[PatternCh
     gallery(ui, current, filter, Some(CELL), false, choices)
 }
 
-pub(crate) fn manager(ui: &mut egui::Ui, current: &str, choices: &[PatternChoice]) -> Option<String> {
+/// The gallery with its view and filter, its swatches scrolling in at most `height` points.
+pub(crate) fn manager(ui: &mut egui::Ui, height: f32, current: &str, choices: &[PatternChoice]) -> Option<String> {
     use crate::blocks_palette::View;
     let id = ui.make_persistent_id("hatch-gallery-settings");
     let (mut view, mut filtering, mut filter): (View, bool, String) = ui.data_mut(|data| data.get_temp(id)).unwrap_or_default();
@@ -121,7 +122,7 @@ pub(crate) fn manager(ui: &mut egui::Ui, current: &str, choices: &[PatternChoice
     }
     let chosen = egui::ScrollArea::vertical()
         .id_salt("hatch_swatches")
-        .max_height(220.0)
+        .max_height(height)
         .show(ui, |ui| gallery(ui, current, if filtering { &filter } else { "" }, view.tile(), view == View::Details, choices))
         .inner;
     ui.data_mut(|data| data.insert_temp(id, (view, filtering, filter)));
@@ -175,22 +176,36 @@ pub fn prompt_picker(app: &mut CadApp, ctx: &egui::Context) {
     let mut filter: String = ctx.data_mut(|d| d.get_temp(filter_id)).unwrap_or_default();
     let mut chosen = None;
     let area = ctx.content_rect();
-    egui::Window::new(crate::tl!("Hatch Pattern"))
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Hatch Pattern"))
         .id(egui::Id::unique("Hatch Pattern"))
         .collapsible(true)
         .resizable(true)
         .default_size(vec2(5.0 * (CELL + GAP) + 12.0, 5.0 * (CELL + LABEL_H + GAP) + 40.0))
-        .default_pos(pos2(area.max.x - 5.0 * (CELL + GAP) - 330.0, area.min.y + 120.0))
-        .show(ctx, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::tl!("Search for pattern")).desired_width(f32::INFINITY))
-                .on_hover_text(crate::tl!("Search for pattern"));
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                if let Ok(d) = app.session.doc() {
-                    chosen = grid(ui, &current, &filter, &pattern_choices_in(d));
-                }
-            });
-        });
+        .default_pos(pos2(area.max.x - 5.0 * (CELL + GAP) - 330.0, area.min.y + 120.0));
+    let mut window = crate::phone::fit_window(phone, ctx, window);
+    if phone {
+        // LAMB (fork, T783): HATCH still asks for points, so the drawing keeps the rest of the screen.
+        let height = crate::phone::dialog_height(ctx, &egui::Frame::window(&ctx.global_style()));
+        let height = (height * 0.5).max(height.min(150.0));
+        window = window.min_height(height).max_height(height);
+    }
+    window.show(ctx, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::tl!("Search for pattern")).desired_width(f32::INFINITY))
+            .on_hover_text(crate::tl!("Search for pattern"));
+        ui.add_space(4.0);
+        let mut swatches = |ui: &mut egui::Ui| {
+            if let Ok(d) = app.session.doc() {
+                chosen = grid(ui, &current, &filter, &pattern_choices_in(d));
+            }
+        };
+        if phone {
+            swatches(ui);
+        } else {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, swatches);
+        }
+        crate::phone::follow_focus(phone, ui);
+    });
     ctx.data_mut(|d| d.insert_temp(filter_id, filter));
     if let Some(name) = chosen {
         app.cmd.buffer.clear();

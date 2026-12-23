@@ -709,7 +709,7 @@ fn gallery_filters_by_description_and_selects_the_pattern_in_list_view() {
     session.execute("hatch.patterns", &json!({"text":"*GALLERY_TEST, Quarry sample\n0,0,0,0,1\n"})).unwrap();
     let mut h = Harness::builder().with_size(egui::vec2(360., 420.)).build_ui_state(
         |ui, selected: &mut String| {
-            if let Some(name) = crate::palettes::patterns::manager(ui, selected, &cadcraft_engine::pattern_choices()) {
+            if let Some(name) = crate::palettes::patterns::manager(ui, 220.0, selected, &cadcraft_engine::pattern_choices()) {
                 *selected = name;
             }
         },
