@@ -4,8 +4,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::projection::{vertical_basis, vertical_gaze_dir, vertical_local_to_global3};
-use super::read::ViewRef;
 use super::resolve::ProvenanceKind;
 use crate::geometry::halfspace::{HalfSpace, clip_convex_polyhedron};
 use crate::geometry::point::{add3, cross3, dot3, normalize3, scale3, sub3};
@@ -101,40 +99,6 @@ pub fn prism_with_holes(outer: &[Point3], holes: &[PrismHole], caps: [&[Point3];
     faces.push(lift(bottom_cap, from).into_iter().rev().collect());
     faces.push(lift(top_cap, to));
     faces
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct VerticalPrism {
-    pub faces: Vec<Vec<Point3>>,
-    pub base_loop: Vec<Point3>,
-    pub axis: Point3,
-}
-
-/// A closed shape drawn in a placed vertical view, extruded symmetrically about its cut plane along
-/// the (unflipped) gaze direction. `holes` run the full depth, wound as [`PrismHole`] says, and `cap`
-/// has them all bridged in, both in the view's local space; `cap` is ignored when there are none.
-pub fn vertical_prism(
-    view: &ViewRef<'_>,
-    host_view: &ViewRef<'_>,
-    loop_local: &[Point2],
-    holes: &[Vec<Point2>],
-    cap: &[Point2],
-    depth_mm: f64,
-) -> Result<VerticalPrism, String> {
-    let basis = vertical_basis(view, host_view)?;
-    let gaze = vertical_gaze_dir(basis.c_hat, false);
-    let axis = Point3 { x: gaze.x, y: gaze.y, z: 0.0 };
-    let to3 = |lp: &[Point2]| lp.iter().map(|&p| vertical_local_to_global3(view, host_view, p)).collect::<Result<Vec<_>, _>>();
-    let base_loop = to3(loop_local)?;
-    let faces = if holes.is_empty() {
-        prism_from_loop(&base_loop, axis, -depth_mm / 2.0, depth_mm / 2.0)
-    } else {
-        let (from, to) = (-depth_mm / 2.0, depth_mm / 2.0);
-        let holes3 = holes.iter().map(|h| Ok(PrismHole { base_loop: to3(h)?, from, to })).collect::<Result<Vec<_>, String>>()?;
-        let cap = to3(cap)?;
-        prism_with_holes(&base_loop, &holes3, [&cap, &cap], axis, from, to)
-    };
-    Ok(VerticalPrism { faces, base_loop, axis })
 }
 
 /// Newell's method: a planar loop's normal, robust to collinear vertices.

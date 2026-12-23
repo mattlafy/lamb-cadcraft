@@ -22,16 +22,16 @@
 //! A placed vertical view (section) with an assembly block (LAMB T494) does the same for its laid
 //! straight runs that are not within 1° of vertical — the floors and roofs it cuts; walls cut in
 //! section are left to the plan — each strip and closed repeat copy (joists) extruded along the gaze
-//! over the gaze range of the solid of either face's entity, which is then dropped, else over
-//! `default_surface_depth_mm` centred on the cut plane, `Defaulted`. Its laid arc runs (a barrel
-//! vault, a curved roof) lay as a plan's arc runs do, always, over the same gaze range. Each head and sill detail
-//! placed in a section (LAMB T548) adds, on the run at its end of the opening, strips and closed-chain
-//! prisms by the plan's corner and jamb rule, extruded along the gaze over the host-plan opening the
-//! cut crosses (the one whose crossing is nearest that run), `Authored`, else over the default depth
-//! centred on the cut, `Defaulted`. Each corner detail placed in a section (LAMB T553) adds strips and
-//! closed-chain prisms by the same rule over the junction's arms, extruded along the gaze over the
-//! solid gaze range of the first arm that has one, else the default depth centred on the cut,
-//! `Defaulted`, replacing nothing.
+//! over the gaze range of the plan solid either face is linked into, which is then dropped when its
+//! section outline draws nothing but that run (a slab), and kept when it also draws walls. Its laid arc
+//! runs (a barrel vault, a curved roof) lay as a plan's arc runs do, always, over the same gaze range.
+//! Each head and sill detail placed in a section (LAMB T548) adds, on the run at its end of the
+//! opening, strips and closed-chain prisms by the plan's corner and jamb rule, extruded along the gaze
+//! over the host-plan opening the cut crosses (the one whose crossing is nearest that run),
+//! `Authored`. Each corner detail placed in a section (LAMB T553) adds strips and closed-chain prisms
+//! by the same rule over the junction's arms, extruded along the gaze over the solid gaze range of the
+//! first arm that has one, replacing nothing. With no such range — nothing linked to a plan says how far
+//! it reaches — a section's run or detail stays 2D (LAMB T760).
 //! Each run those views lay or skip (a section's arc and off-vertical straight ones only) also records a construction
 //! state on its two face segments (LAMB T493): laid → resolved, or detail-conflicted with a width
 //! conflict; skipped for conflicting details → detail-conflicted; skipped otherwise → massing. A
@@ -50,6 +50,7 @@ use lamb_core::derivation::solids::{SolidForm, SynthesizedSolid, most_doubtful, 
 use lamb_core::derivation::synthesis::SynthesisResult;
 use lamb_core::derivation::wall_spaces::RunSides;
 use lamb_core::derivation::walls::{RunCurve, WallRun};
+use lamb_core::geometry::polyline::{point_at_param, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::{Point2, Point3};
 use lamb_core::model::Id;
@@ -390,7 +391,6 @@ fn section_strips(d: &Drawing, p: &DrawingProject<'_>, view: &ViewRef<'_>, host:
     let axis = Point3 { x: g.x, y: g.y, z: 0.0 };
     let tol = TOLERANCE.coincidence_mm;
     let sin_vertical = 1f64.to_radians().sin();
-    let depth = p.defaults().default_surface_depth_mm;
     let lift = |ring: &[Point2]| ring.iter().map(|&q| vertical_local_to_global3(view, host, q)).collect::<Result<Vec<_>, _>>().ok();
     for ra in &runs {
         let Some(run) = graph.runs.get(ra.run) else { continue };
@@ -413,8 +413,7 @@ fn section_strips(d: &Drawing, p: &DrawingProject<'_>, view: &ViewRef<'_>, host:
             let Some(loops) = loops else { break 'lay };
             let Some(origin) = lift(&[centreline_start(run)]).and_then(|o| o.first().copied()) else { break 'lay };
             let sources = [run.faces[0].from.entity_id, run.faces[1].from.entity_id];
-            let span = gaze_span(run, result, origin, axis, tol);
-            let (range, provenance) = span.map_or(((-depth / 2.0, depth / 2.0), ProvenanceKind::Defaulted), |(r, k, _)| (r, k));
+            let Some((range, provenance, solid)) = gaze_span(run, result, origin, axis, tol) else { break 'lay };
             let mut emitted = false;
             for (ring, layer) in loops {
                 if let Some(base) = lift(&ring) {
@@ -429,8 +428,8 @@ fn section_strips(d: &Drawing, p: &DrawingProject<'_>, view: &ViewRef<'_>, host:
                     push_extrusion(&base, axis, range, sources, provenance, head.layer.clone(), out);
                 }
             }
-            if let (true, Some((_, _, i))) = (emitted, span) {
-                out.dropped_solids.insert(i);
+            if emitted && draws_only(p, run) {
+                out.dropped_solids.insert(solid);
             }
         }
         out.record(ra, run, first);
@@ -450,17 +449,12 @@ fn section_strips(d: &Drawing, p: &DrawingProject<'_>, view: &ViewRef<'_>, host:
     for c in corner_assembly(d, view.id).unwrap_or_default().iter().filter(|c| c.skipped.is_none()) {
         let Some(j) = graph.junctions.get(c.junction) else { continue };
         let arms: Vec<usize> = j.arms.iter().map(|a| a.run).collect();
-        let faces_of = |i: usize| graph.runs.get(i).map(|r| [r.faces[0].from.entity_id, r.faces[1].from.entity_id]);
         let spanned = arms.iter().find_map(|&i| {
             let run = graph.runs.get(i)?;
             let origin = lift(&[centreline_start(run)])?.first().copied()?;
-            gaze_span(run, result, origin, axis, tol).map(|(r, k, _)| (r, k, i))
+            gaze_span(run, result, origin, axis, tol).map(|(r, k, _)| (r, k, run.faces.each_ref().map(|f| f.from.entity_id)))
         });
-        let (range, provenance, src) = match spanned {
-            Some((r, k, i)) => (r, k, Some(i)),
-            None => ((-depth / 2.0, depth / 2.0), ProvenanceKind::Defaulted, arms.first().copied()),
-        };
-        let Some(sources) = src.and_then(faces_of) else { continue };
+        let Some((range, provenance, sources)) = spanned else { continue };
         let loops = ctx.loops(&c.lines, &arms, j.point);
         let rings = if loops.first.is_some() { loops.rings } else { Vec::new() };
         for (ring, layer) in loops.strips.into_iter().map(|(_, q, l)| (q, l)).chain(rings) {
@@ -477,22 +471,21 @@ fn section_strips(d: &Drawing, p: &DrawingProject<'_>, view: &ViewRef<'_>, host:
         let Some(origin) = lift(&[c0]).and_then(|o| o.first().copied()) else { continue };
         let along = |q: Point2| (q.x - origin.x) * axis.x + (q.y - origin.y) * axis.y;
         let mean_u = (vertical_local_to_uz(view, c0).u + vertical_local_to_uz(view, c1).u) / 2.0;
-        let crossed = bridges
+        let Some(range) = bridges
             .iter()
             .filter_map(|&(f, t)| crossing_u(&basis, f, t).map(|u| ((u - mean_u).abs(), f, t)))
             .min_by(|x, y| x.0.total_cmp(&y.0))
             .map(|(_, f, t)| (along(f).min(along(t)), along(f).max(along(t))))
-            .filter(|r| r.1 - r.0 > tol);
-        let (range, provenance) = match crossed {
-            Some(r) => (r, ProvenanceKind::Authored),
-            None => ((-depth / 2.0, depth / 2.0), ProvenanceKind::Defaulted),
+            .filter(|r| r.1 - r.0 > tol)
+        else {
+            continue;
         };
         let sources = [run.faces[0].from.entity_id, run.faces[1].from.entity_id];
         let loops = ctx.loops(&o.lines, &[i], if at_b { b.to } else { b.from });
         let rings = if loops.first.is_some() { loops.rings } else { Vec::new() };
         for (ring, layer) in loops.strips.into_iter().map(|(_, q, l)| (q, l)).chain(rings) {
             if let Some(base) = lift(&ring) {
-                push_extrusion(&base, axis, range, sources, provenance, layer, out);
+                push_extrusion(&base, axis, range, sources, ProvenanceKind::Authored, layer, out);
             }
         }
     }
@@ -506,6 +499,24 @@ fn centreline_start(run: &WallRun) -> Point2 {
             Point2 { x: center.x + radius * start_angle.cos(), y: center.y + radius * start_angle.sin() }
         }
     }
+}
+
+/// Do `run`'s face entities draw nothing outside its thickness, so that a solid of their shape is the
+/// run alone?
+fn draws_only(p: &DrawingProject<'_>, run: &WallRun) -> bool {
+    let half = run.width / 2.0 + TOLERANCE.coincidence_mm;
+    let offset = |q: Point2| match run.centreline {
+        RunCurve::Line { from, to } => {
+            let (d, v) = (sub(to, from), sub(q, from));
+            (d.x * v.y - d.y * v.x).abs() / d.x.hypot(d.y)
+        }
+        RunCurve::Arc { center, radius, .. } => (sub(q, center).x.hypot(sub(q, center).y) - radius).abs(),
+    };
+    run.faces.iter().all(|f| {
+        p.entity(f.from.entity_id).and_then(|e| e.polyline).is_some_and(|poly| {
+            resolved_segments(&poly).iter().all(|seg| [0.0, 0.5, 1.0].into_iter().all(|t| offset(point_at_param(seg, t)) <= half))
+        })
+    })
 }
 
 /// The gaze range of the solid of either of `run`'s face entities, as distances along `axis` from
@@ -1336,53 +1347,59 @@ pub(crate) mod tests {
         Ok(b.entities.iter().filter(|e| e.common.layer == "FLOOR").map(|e| e.handle).collect())
     }
 
-    #[test]
-    fn a_section_s_laid_floor_shows_as_slabs_and_joists_over_the_default_depth() -> R {
-        let (mut s, sec, _) = crate::assembly::tests::joist_section()?;
-        let floor = crate::assembly::tests::floor_run(s.doc()?, sec)?;
-        let copies = floor.copies.len();
-        assert!(copies > 0);
-        s.execute("assemblyplan", &json!({ "viewId": sec.0 }))?;
-        let sc = scene(s.doc()?)?;
-        let layers: Vec<_> = sc.meshes.iter().filter(|m| m.kind == SceneMeshKind::Layer).collect();
-        let fl = floor_handles(&s, sec)?;
-        assert_eq!(fl.len(), 2);
-        assert!(!layers.is_empty());
-        // Every Layer mesh is the floor's: the cut wall run (z 0..3000) gets none.
-        assert!(layers.iter().all(|m| m.sources.iter().all(|h| fl.contains(h))), "only floor meshes");
-        // The 300 detail in a 250 floor: laid with a width conflict, so every strip is flagged.
-        assert!(floor.conflict.is_some());
-        assert!(layers.iter().all(|m| m.construction == Some(ConstructionState::DetailConflicted)));
-        let (g, at) = (gaze(&s, sec)?, global_of(&s, sec, [300.0, 1000.0])?);
-        let depth = crate::project::DrawingProject::new(s.doc()?)?.defaults().default_surface_depth_mm;
-        for m in &layers {
-            let (lo, hi) = along(&sc, m, g, at);
-            assert!((lo + depth / 2.0).abs() < 0.01 && (hi - depth / 2.0).abs() < 0.01, "{lo}..{hi}");
-            assert_eq!(m.provenance, lamb_core::derivation::resolve::ProvenanceKind::Defaulted);
+    fn plan_of(s: &Session) -> T<Id> {
+        let p = crate::project::DrawingProject::new(s.doc()?)?;
+        Ok(p.views().find(|v| v.kind == lamb_core::derivation::read::ViewKind::Plan).ok_or("no plan")?.id)
+    }
+
+    /// Cuts `plan` at `z`, draws a closed cut outline in it, x over `u` and y -1000..2000, and links its
+    /// right side to param `t` of segment `segment` of section line `to`, where that is at `z`.
+    fn link_outline(s: &mut Session, (plan, z): (Id, f64), u: (f64, f64), to: Handle, segment: usize, t: f64) -> R {
+        let d = s.doc_mut()?;
+        let mut doc = crate::schema::read_document(d)?;
+        for v in &mut doc.views {
+            if let lamb_core::model::AnyView::Plan(v) = v
+                && let Some(lamb_core::model::Placement::Plan { cut_elevation, .. }) = &mut v.placement
+            {
+                *cut_elevation = z;
+            }
         }
-        let mut bands: Vec<(String, f64, f64)> = layers
-            .iter()
-            .filter(|m| m.layer != "STUD")
-            .map(|m| {
-                let z = range(&sc, m, 2);
-                (m.layer.clone(), (z.0 * 100.0).round() / 100.0, (z.1 * 100.0).round() / 100.0)
-            })
-            .collect();
-        bands.sort_by(|a, b| a.1.total_cmp(&b.1));
-        // Exterior face below (z 1000); GYP bands at offsets 50 and 300 toward the floor's top.
-        assert_eq!(bands, [("GYP".to_string(), 1000.0, 1050.0), ("GYP".to_string(), 1050.0, 1300.0)]);
-        // One prism per closed joist copy: 38 along u, z 1050..1200.
-        let joists: Vec<_> = layers.iter().filter(|m| m.layer == "STUD").collect();
-        assert_eq!(joists.len(), copies);
-        for m in &joists {
-            let z = range(&sc, m, 2);
-            assert!((z.0 - 1050.0).abs() < 0.01 && (z.1 - 1200.0).abs() < 0.01, "{z:?}");
+        crate::schema::write_document(d, &doc)?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let h = drawn(s, "pline", json!({ "vertices": [[u.0, -1000], [u.1, -1000], [u.1, 2000], [u.0, 2000]], "closed": true }))?;
+        s.execute("setrole", &json!({ "handles": [h.hex()], "role": "cut" }))?;
+        let end = |h: Handle, i: usize, t: f64| json!({ "entityId": h.hex(), "segmentIndex": i, "segmentParam": t });
+        s.execute("link", &json!({ "a": end(h, 1, 1.0 / 3.0), "b": end(to, segment, t) }))?;
+        Ok(())
+    }
+
+    /// No Layer, Solid or Surface mesh of `sc` comes from `lines`.
+    fn makes_no_3d(sc: &crate::scene::Scene, lines: &[Handle]) -> bool {
+        !sc.meshes.iter().any(|m| m.sources.iter().any(|h| lines.contains(h)))
+    }
+
+    #[test]
+    fn a_section_s_laid_floor_linked_to_no_plan_stays_2d() -> R {
+        let (mut s, sec, _) = crate::assembly::tests::joist_section()?;
+        s.execute("assemblyplan", &json!({ "viewId": sec.0 }))?;
+        let floor = crate::assembly::tests::floor_run(s.doc()?, sec)?;
+        assert!(floor.bands > 0 && !floor.copies.is_empty(), "laid in 2D");
+        assert!(s.doc()?.block(&crate::schema::assembly_block_name(sec)).is_some_and(|b| b.entities.iter().any(|e| e.common.layer == "GYP")));
+        assert!(scene(s.doc()?)?.meshes.is_empty(), "nothing extruded");
+        // The 300 detail in a 250 floor: laid with a width conflict, which its face segments keep.
+        assert!(floor.conflict.is_some());
+        let p = crate::project::DrawingProject::new(s.doc()?)?;
+        let out = super::layered(&p, &lamb_core::derivation::synthesis::synthesize(&p)?);
+        let fl = floor_handles(&s, sec)?;
+        for h in &fl {
+            assert_eq!(out.states.get(&(Id(h.0), 0)), Some(&ConstructionState::DetailConflicted));
         }
         Ok(())
     }
 
-    #[test]
-    fn a_closed_section_floor_s_slabs_take_its_solid_s_gaze_range_and_replace_it() -> R {
+    /// A section with a cut wall and a closed `FLOOR` rectangle (u 300..4000, z 1000..1250), `SD`
+    /// tagged on its underside, with no assembly yet. Returns (session, section, floor).
+    fn closed_floor() -> T<(Session, Id, Handle)> {
         let (mut s, sec) = crate::assembly::tests::section_fixture(150.0, Some((-1000.0, 1500.0)), |s| {
             s.execute("layer.new", &json!({ "name": "WALL-EXT", "current": true }))?;
             s.execute("pline", &json!({ "vertices": [[0, 0], [0, 3000]] }))?;
@@ -1398,52 +1415,89 @@ pub(crate) mod tests {
         };
         s.execute("detailtag", &json!({ "detailViewId": sd.0, "tip": {"x": 2000.0, "y": 1000.0}, "bubble": {"x": 2500.0, "y": 500.0} }))?;
         crate::assembly::tests::without_assembly(&mut s)?;
-        let plan = {
-            let p = crate::project::DrawingProject::new(s.doc()?)?;
-            p.views().find(|v| v.kind == lamb_core::derivation::read::ViewKind::Plan).ok_or("no plan")?.id
-        };
-        place(&mut s, plan)?;
+        let floor = *floor_handles(&s, sec)?.first().ok_or("no floor")?;
+        Ok((s, sec, floor))
+    }
+
+    #[test]
+    fn a_linked_section_floor_s_slabs_and_joists_cross_the_plan_outline_and_replace_its_solid() -> R {
+        let (mut s, sec, floor) = closed_floor()?;
+        let plan = plan_of(&s)?;
+        s.execute("assemblyplan", &json!({ "viewId": sec.0 }))?;
+        assert!(makes_no_3d(&scene(s.doc()?)?, &[floor]), "not linked yet");
+        crate::assembly::tests::without_assembly(&mut s)?;
+
+        link_outline(&mut s, (plan, 1200.0), (300.0, 4000.0), floor, 1, 0.8)?;
         let before = scene(s.doc()?)?;
-        let fl = floor_handles(&s, sec)?;
-        let solid =
-            before.meshes.iter().find(|m| m.kind == SceneMeshKind::Solid && m.sources.iter().any(|h| fl.contains(h))).ok_or("no floor solid")?;
-        let (g, at) = (gaze(&s, sec)?, global_of(&s, sec, [300.0, 1000.0])?);
-        let want = along(&before, solid, g, at);
-        assert!(want.1 - want.0 > 1.0);
+        let solid = before.meshes.iter().find(|m| m.kind == SceneMeshKind::Solid && m.sources.contains(&floor)).ok_or("no floor solid")?;
+        let (z, y) = (range(&before, solid, 2), range(&before, solid, 1));
+        assert!(near(z, (1000.0, 1250.0)) && near(y, (-1000.0, 2000.0)), "{z:?} {y:?}");
 
         s.execute("editview", &json!({ "viewId": sec.0 }))?;
         s.execute("assemblyplan", &json!({ "viewId": sec.0 }))?;
+        let copies = crate::assembly::tests::floor_run(s.doc()?, sec)?.copies.len();
         let sc = scene(s.doc()?)?;
-        let layers: Vec<_> = sc.meshes.iter().filter(|m| m.kind == SceneMeshKind::Layer && m.sources.iter().any(|h| fl.contains(h))).collect();
-        assert!(!layers.is_empty(), "the closed floor is laid");
+        let layers: Vec<_> = sc.meshes.iter().filter(|m| m.kind == SceneMeshKind::Layer).collect();
         for m in &layers {
-            let (lo, hi) = along(&sc, m, g, at);
-            assert!((lo - want.0).abs() < 0.01 && (hi - want.1).abs() < 0.01, "{lo}..{hi} vs {want:?}");
+            assert!(m.sources.iter().all(|h| *h == floor), "only floor meshes: the cut wall run gets none");
+            assert!(near(range(&sc, m, 1), y), "{:?}", range(&sc, m, 1));
+            assert_eq!((m.provenance, m.construction), (solid.provenance, Some(ConstructionState::DetailConflicted)));
         }
-        assert!(!sc.meshes.iter().any(|m| m.kind == SceneMeshKind::Solid && m.sources.iter().any(|h| fl.contains(h))), "the floor solid is gone");
+        let mut bands: Vec<(&str, (f64, f64))> = layers.iter().filter(|m| m.layer != "STUD").map(|m| (m.layer.as_str(), range(&sc, m, 2))).collect();
+        bands.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
+        // Exterior face below (z 1000); GYP bands at offsets 50 and 300 toward the floor's top.
+        assert_eq!(bands.len(), 2, "{bands:?}");
+        assert!(bands.iter().zip([(1000.0, 1050.0), (1050.0, 1300.0)]).all(|(b, z)| b.0 == "GYP" && near(b.1, z)), "{bands:?}");
+        // One prism per closed joist copy: 38 along u, z 1050..1200.
+        let joists: Vec<_> = layers.iter().filter(|m| m.layer == "STUD").collect();
+        assert!(copies > 0 && joists.len() == copies, "{} of {copies}", joists.len());
+        assert!(joists.iter().all(|m| near(range(&sc, m, 2), (1050.0, 1200.0))));
+        assert!(sc.meshes.iter().all(|m| m.kind != SceneMeshKind::Solid), "the floor solid is gone");
+        Ok(())
+    }
+
+    #[test]
+    fn a_floor_laid_in_a_linked_room_section_keeps_the_room_s_walls() -> R {
+        let (mut s, sec) = crate::assembly::tests::section_wall(300.0)?;
+        let plan = plan_of(&s)?;
+        let sd = {
+            let p = crate::project::DrawingProject::new(s.doc()?)?;
+            p.views().find(|v| v.kind == lamb_core::derivation::read::ViewKind::Detail).ok_or("no detail")?.id
+        };
+        s.execute("detailtag", &json!({ "detailViewId": sd.0, "tip": {"x": 2000.0, "y": 0.0}, "bubble": {"x": 2500.0, "y": -500.0} }))?;
+        let outer = wall_handles(&s, sec)?.first().copied().ok_or("no outline")?;
+        link_outline(&mut s, (plan, 1200.0), (0.0, 4000.0), outer, 1, 0.4)?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        s.execute("assemblyplan", &json!({ "viewId": sec.0 }))?;
+        let sc = scene(s.doc()?)?;
+        let floor: Vec<_> = sc.meshes.iter().filter(|m| m.kind == SceneMeshKind::Layer && m.layer == "GYP" && range(&sc, m, 2).1 < 400.0).collect();
+        assert!(!floor.is_empty() && floor.iter().all(|m| near(range(&sc, m, 1), (-1000.0, 2000.0))), "the floor crosses the plan outline");
+        assert!(sc.meshes.iter().any(|m| m.kind == SceneMeshKind::Solid && m.sources.contains(&outer)), "the walls stay");
         Ok(())
     }
 
     /// A section roof of two concentric semicircular arcs on `FLOOR` (radii 2000 and 2250 about
-    /// section-local (2500, 0)), open or (`closed`) joined into one loop by its end caps, tagged at
-    /// (2000, 2000) with the outside point (−1000, 1500); its plan placed, then ASSEMBLYPLAN on it.
+    /// section-local (2500, 0)), open or (`closed`) joined into one loop by 10 mm upright feet, one
+    /// linked to a plan outline, tagged at (2000, 2000) with the outside point (−1000, 1500); then ASSEMBLYPLAN on
+    /// it. Returns the scenes before and after that.
     fn vault_section(closed: bool) -> T<(Session, Id, crate::scene::Scene, crate::scene::Scene)> {
         let (mut s, sec) = crate::assembly::tests::section_fixture(2000.0, Some((-1000.0, 1500.0)), |s| {
             s.execute("layer.new", &json!({ "name": "FLOOR", "current": true }))?;
             let v = |x: f64, bulge: f64| json!({ "p": [x, 0.0], "bulge": bulge });
             if closed {
-                s.execute("pline", &json!({ "vertices": [v(4750.0, 1.0), v(250.0, 0.0), v(500.0, -1.0), v(4500.0, 0.0)], "closed": true }))?;
+                let foot = |x: f64| json!({ "p": [x, -10.0], "bulge": 0.0 });
+                let vs = [v(4750.0, 1.0), v(250.0, 0.0), foot(250.0), foot(500.0), v(500.0, -1.0), v(4500.0, 0.0), foot(4500.0), foot(4750.0)];
+                s.execute("pline", &json!({ "vertices": vs, "closed": true }))?;
             } else {
                 s.execute("pline", &json!({ "vertices": [v(4750.0, 1.0), v(250.0, 0.0)] }))?;
                 s.execute("pline", &json!({ "vertices": [v(4500.0, 1.0), v(500.0, 0.0)] }))?;
             }
             Ok(())
         })?;
-        let plan = {
-            let p = crate::project::DrawingProject::new(s.doc()?)?;
-            p.views().find(|v| v.kind == lamb_core::derivation::read::ViewKind::Plan).ok_or("no plan")?.id
-        };
-        place(&mut s, plan)?;
+        if closed {
+            let (vault, plan) = (*floor_handles(&s, sec)?.first().ok_or("no vault")?, plan_of(&s)?);
+            link_outline(&mut s, (plan, -5.0), (250.0, 4750.0), vault, 7, 0.5)?;
+        }
         let before = scene(s.doc()?)?;
         s.execute("editview", &json!({ "viewId": sec.0 }))?;
         s.execute("assemblyplan", &json!({ "viewId": sec.0 }))?;
@@ -1466,27 +1520,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_section_s_laid_vault_shows_as_curved_layer_slabs_over_the_default_depth() -> R {
+    fn a_section_s_laid_vault_linked_to_no_plan_stays_2d() -> R {
         let (s, sec, _, sc) = vault_section(false)?;
-        let fl = floor_handles(&s, sec)?;
-        assert_eq!(fl.len(), 2);
-        let layers: Vec<_> = sc.meshes.iter().filter(|m| m.kind == SceneMeshKind::Layer && m.sources.iter().all(|h| fl.contains(h))).collect();
-        let mut bands: Vec<(String, f64, f64)> = Vec::new();
-        for m in layers.iter().filter(|m| m.layer != "STUD") {
-            let (lo, hi) = vault_radii(&s, sec, &sc, m)?;
-            bands.push((m.layer.clone(), (lo * 10.0).round() / 10.0, (hi * 10.0).round() / 10.0));
-        }
-        bands.sort_by(|a, b| a.1.total_cmp(&b.1));
-        // Exterior (outer) face r 2250; GYP bands at offsets 50 and 300 toward the centre.
-        assert_eq!(bands, [("GYP".to_string(), 1950.0, 2200.0), ("GYP".to_string(), 2200.0, 2250.0)]);
-        let (g, at) = (gaze(&s, sec)?, global_of(&s, sec, [4750.0, 0.0])?);
-        let depth = crate::project::DrawingProject::new(s.doc()?)?.defaults().default_surface_depth_mm;
-        for m in &layers {
-            let (lo, hi) = along(&sc, m, g, at);
-            assert!((lo + depth / 2.0).abs() < 0.01 && (hi - depth / 2.0).abs() < 0.01, "{lo}..{hi}");
-            assert_eq!(m.provenance, lamb_core::derivation::resolve::ProvenanceKind::Defaulted);
-            assert!(m.construction.is_some());
-        }
+        assert!(crate::assembly::assembly_lines(s.doc()?, sec)?.iter().any(|r| r.bands > 0), "laid in 2D");
+        assert!(makes_no_3d(&sc, &floor_handles(&s, sec)?));
         // The arc run's face segments record a construction state.
         let p = crate::project::DrawingProject::new(s.doc()?)?;
         let result = lamb_core::derivation::synthesis::synthesize(&p)?;
@@ -1514,10 +1551,10 @@ pub(crate) mod tests {
             let (lo, hi) = along(&sc, m, g, at);
             assert!((lo - want.0).abs() < 0.01 && (hi - want.1).abs() < 0.01, "{lo}..{hi} vs {want:?}");
         }
-        for m in layers.iter().filter(|m| m.layer == "GYP") {
-            let (lo, hi) = vault_radii(&s, sec, &sc, m)?;
-            assert!(lo > 1950.0 - 0.1 && hi < 2250.0 + 0.1, "{lo}..{hi}");
-        }
+        // Exterior (outer) face r 2250; GYP bands at offsets 50 and 300 toward the centre.
+        let mut bands = layers.iter().filter(|m| m.layer == "GYP").map(|m| vault_radii(&s, sec, &sc, m)).collect::<T<Vec<_>>>()?;
+        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(near(bands[0], (1950.0, 2200.0)) && near(bands[1], (2200.0, 2250.0)), "{bands:?}");
         assert!(!sc.meshes.iter().any(|m| m.kind == SceneMeshKind::Solid && m.sources.iter().any(|h| fl.contains(h))), "the vault solid is gone");
         Ok(())
     }
@@ -1528,10 +1565,7 @@ pub(crate) mod tests {
     /// on the section. Returns its scene's `(layer, x range, z range, gaze range about (150, 0),
     /// provenance)` per Layer mesh, sorted by z.
     #[allow(clippy::type_complexity)]
-    fn head_sill(
-        opening: bool,
-        sill: bool,
-    ) -> T<(Vec<(String, (f64, f64), (f64, f64), (f64, f64), lamb_core::derivation::resolve::ProvenanceKind)>, f64)> {
+    fn head_sill(opening: bool, sill: bool) -> T<Vec<(String, (f64, f64), (f64, f64), (f64, f64), lamb_core::derivation::resolve::ProvenanceKind)>> {
         let (mut s, sec, st) = crate::assembly::tests::window_section(true)?;
         let plan = {
             let p = crate::project::DrawingProject::new(s.doc()?)?;
@@ -1563,7 +1597,7 @@ pub(crate) mod tests {
             .map(|m| (m.layer.clone(), range(&sc, m, 0), range(&sc, m, 2), along(&sc, m, g, at), m.provenance))
             .collect();
         out.sort_by(|a, b| a.2.0.total_cmp(&b.2.0));
-        Ok((out, crate::project::DrawingProject::new(s.doc()?)?.defaults().default_surface_depth_mm))
+        Ok(out)
     }
 
     fn near(a: (f64, f64), b: (f64, f64)) -> bool {
@@ -1572,23 +1606,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sections_head_and_sill_details_extrude_along_the_gaze() -> R {
-        let (got, depth) = head_sill(false, true)?;
-        assert_eq!(got.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["GYP", "GYP"], "{got:?}");
-        // The sill's GYP band (−50,200)–(0,200) placed at u 200, z 900 down to 850; the head's at z
-        // 2100 up to 2150; each strip from the exterior face (u 0) to u 200.
-        for (m, z) in got.iter().zip([(850.0, 900.0), (2100.0, 2150.0)]) {
-            assert!(near(m.1, (0.0, 200.0)) && near(m.2, z), "{m:?}");
-            assert!(near(m.3, (-depth / 2.0, depth / 2.0)), "{m:?}");
-            assert_eq!(m.4, lamb_core::derivation::resolve::ProvenanceKind::Defaulted);
-        }
+    fn a_sections_head_and_sill_details_crossing_no_plan_opening_stay_2d() -> R {
+        let got = head_sill(false, true)?;
+        assert!(got.is_empty(), "{got:?}");
         Ok(())
     }
 
     #[test]
     fn a_sections_head_and_sill_details_span_the_crossed_plan_openings_width() -> R {
-        let (got, _) = head_sill(true, true)?;
+        let got = head_sill(true, true)?;
         assert_eq!(got.len(), 2, "{got:?}");
+        // The sill's GYP band (−50,200)–(0,200) placed at u 200, z 900 down to 850; the head's at z
+        // 2100 up to 2150; each strip from the exterior face (u 0) to u 200.
         for (m, z) in got.iter().zip([(850.0, 900.0), (2100.0, 2150.0)]) {
             assert!(m.0 == "GYP" && near(m.1, (0.0, 200.0)) && near(m.2, z), "{m:?}");
             assert!(near(m.3, (-500.0, 500.0)), "the bridge's 1000 width: {m:?}");
@@ -1599,40 +1628,35 @@ pub(crate) mod tests {
 
     #[test]
     fn an_untagged_sill_adds_nothing_at_the_sill() -> R {
-        let (got, _) = head_sill(false, false)?;
+        let got = head_sill(true, false)?;
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(got[0].0 == "GYP" && near(got[0].2, (2100.0, 2150.0)), "{got:?}");
         Ok(())
     }
 
-    /// `section_wall(300)` with its plan placed and, with `corner`, a vertical corner detail tagged
-    /// at (0, 0); then ASSEMBLYPLAN on the section. Returns the scene's `CRN-*` Layer meshes as
-    /// `(layer, gaze range about section (0, 0), provenance)`, the default depth, and the
-    /// section-wall solid's gaze range and provenance when it has one.
-    #[allow(clippy::type_complexity)]
-    fn section_corner(
-        corner: bool,
-    ) -> T<(
-        Vec<(String, (f64, f64), lamb_core::derivation::resolve::ProvenanceKind)>,
-        f64,
-        Option<((f64, f64), lamb_core::derivation::resolve::ProvenanceKind)>,
-    )> {
+    fn wall_handles(s: &Session, sec: Id) -> T<Vec<Handle>> {
+        let b = s.doc()?.block(&crate::schema::view_block_name(sec)).ok_or("no view block")?;
+        Ok(b.entities.iter().filter(|e| e.common.layer == "WALL-EXT").map(|e| e.handle).collect())
+    }
+
+    type Span = ((f64, f64), lamb_core::derivation::resolve::ProvenanceKind);
+
+    /// `section_wall(300)`, with `linked` its outline linked to a plan outline and with `corner` a
+    /// vertical corner detail tagged at (0, 0); then ASSEMBLYPLAN on the section. Returns the gaze range
+    /// about section (0, 0) and provenance of each `CRN-*` Layer mesh, with its layer, and of the
+    /// section wall's solid when it has one.
+    fn section_corner(corner: bool, linked: bool) -> T<(Vec<(String, Span)>, Option<Span>)> {
         let (mut s, sec) = crate::assembly::tests::section_wall(300.0)?;
         if corner {
             crate::assembly::tests::corner_detail(&mut s, sec, "exterior_face", true, (0.0, 0.0))?;
         }
-        let plan = {
-            let p = crate::project::DrawingProject::new(s.doc()?)?;
-            p.views().find(|v| v.kind == lamb_core::derivation::read::ViewKind::Plan).ok_or("no plan")?.id
-        };
-        place(&mut s, plan)?;
+        let wall = wall_handles(&s, sec)?;
+        if linked {
+            let plan = plan_of(&s)?;
+            link_outline(&mut s, (plan, 1200.0), (0.0, 4000.0), *wall.first().ok_or("no wall")?, 1, 0.4)?;
+        }
         let (g, at) = (gaze(&s, sec)?, global_of(&s, sec, [0.0, 0.0])?);
         let before = scene(s.doc()?)?;
-        let wall = {
-            let d = s.doc()?;
-            let b = d.block(&crate::schema::view_block_name(sec)).ok_or("no view block")?;
-            b.entities.iter().filter(|e| e.common.layer == "WALL-EXT").map(|e| e.handle).collect::<Vec<_>>()
-        };
         let solid = before
             .meshes
             .iter()
@@ -1645,25 +1669,26 @@ pub(crate) mod tests {
             .meshes
             .iter()
             .filter(|m| m.kind == SceneMeshKind::Layer && m.layer.starts_with("CRN-"))
-            .map(|m| (m.layer.clone(), along(&sc, m, g, at), m.provenance))
+            .map(|m| (m.layer.clone(), (along(&sc, m, g, at), m.provenance)))
             .collect();
-        Ok((got, crate::project::DrawingProject::new(s.doc()?)?.defaults().default_surface_depth_mm, solid))
+        Ok((got, solid))
     }
 
     #[test]
-    fn a_sections_corner_detail_extrudes_along_the_gaze() -> R {
-        let (none, ..) = section_corner(false)?;
+    fn a_sections_corner_detail_extrudes_across_the_linked_plan_solid() -> R {
+        let (none, _) = section_corner(false, true)?;
         assert!(none.is_empty(), "no corner, no corner meshes: {none:?}");
-        let (got, _, solid) = section_corner(true)?;
+        let (none, solid) = section_corner(true, false)?;
+        assert!(none.is_empty() && solid.is_none(), "linked to no plan: {none:?} {solid:?}");
+        let (got, solid) = section_corner(true, true)?;
         // The plan corner rule: CRN-B (parallel to the floor-line arm) is a strip; CRN-A lies on the
         // cut wall's exterior face, so bounds none. One strip per corner the tag resolves to.
         assert!(!got.is_empty() && got.iter().all(|m| m.0 == "CRN-B"), "{got:?}");
-        // The first arm's face entity (the closed section wall) has a solid: its gaze span and
-        // provenance, here a defaulted solid over the default depth.
-        let want = solid.ok_or("the section wall has a solid")?;
-        for m in &got {
-            assert!(near(m.1, want.0), "{m:?} vs {want:?}");
-            assert_eq!(m.2, want.1);
+        let want = solid.ok_or("the section wall is in a solid")?;
+        assert!((want.0.1 - want.0.0 - 3000.0).abs() < 0.01, "the plan outline's depth: {want:?}");
+        for (_, m) in &got {
+            assert!(near(m.0, want.0), "{m:?} vs {want:?}");
+            assert_eq!(m.1, want.1);
         }
         Ok(())
     }
@@ -1671,11 +1696,9 @@ pub(crate) mod tests {
     #[test]
     fn gaze_span_is_the_face_entitys_solid_along_the_gaze() -> R {
         let (mut s, sec) = crate::assembly::tests::section_wall(300.0)?;
-        let plan = {
-            let p = crate::project::DrawingProject::new(s.doc()?)?;
-            p.views().find(|v| v.kind == lamb_core::derivation::read::ViewKind::Plan).ok_or("no plan")?.id
-        };
-        place(&mut s, plan)?;
+        let plan = plan_of(&s)?;
+        let wall = *wall_handles(&s, sec)?.first().ok_or("no wall")?;
+        link_outline(&mut s, (plan, 1200.0), (0.0, 4000.0), wall, 1, 0.4)?;
         let p = crate::project::DrawingProject::new(s.doc()?)?;
         let result = lamb_core::derivation::synthesis::synthesize(&p)?;
         let v = p.view(sec).ok_or("no section")?;
