@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use super::circle_fit::circumcircle;
+use super::intersect::intersect_segments;
 use super::point::{Point2, add2, cross2, dist2, dot2, lerp2, normalize2, scale2, sub2};
 use super::tolerance::TOLERANCE;
 
@@ -584,13 +585,12 @@ const TURN_PARALLEL_DEG: f64 = 1.0;
 /// direction). Each corner lands where the final lines of its two segments meet, a neighbour without
 /// a new line keeping its own; an open end goes to the closest point on the new line. A segment is
 /// held when it, or a neighbour, is an arc, or a neighbour's final line is within
-/// [`TURN_PARALLEL_DEG`] of its new one. `corner_at_to` tags are left untouched.
+/// [`TURN_PARALLEL_DEG`] of its new one, or when its new line would flip a neighbour that keeps its
+/// own (T781) or make the polyline cross itself anew. `corner_at_to` tags are left untouched.
 pub fn set_segment_lines(poly: &Polyline2, lines: &[(usize, Point2, Point2)]) -> SegmentLinesResult {
     let resolved = resolved_segments(poly);
     let n = resolved.len();
     let wrap = poly.closed && n >= 2;
-    let before = |i: usize| if i > 0 { Some(i - 1) } else { wrap.then(|| n - 1) };
-    let after = |i: usize| if i + 1 < n { Some(i + 1) } else { wrap.then_some(0) };
     let is_straight = |i: usize| resolved.get(i).is_some_and(|s| !is_arc(s.bulge));
 
     let mut new_lines: BTreeMap<usize, (Point2, Point2)> = lines.iter().filter(|(i, ..)| *i < n).map(|&(i, at, dir)| (i, (at, dir))).collect();
@@ -600,35 +600,51 @@ pub fn set_segment_lines(poly: &Polyline2, lines: &[(usize, Point2, Point2)]) ->
     let least_cross = TURN_PARALLEL_DEG.to_radians().sin();
     let mut held: Vec<usize> = Vec::new();
     // A held segment goes back to its own line, which a turned neighbour may not be able to meet.
-    loop {
+    let out = loop {
         let stuck: Vec<usize> = new_lines
             .iter()
             .filter(|&(&i, &(_, dir))| {
                 !is_straight(i)
-                    || [before(i), after(i)]
+                    || neighbours(i, n, wrap)
                         .into_iter()
                         .flatten()
                         .any(|j| !is_straight(j) || line_of(&new_lines, j).is_none_or(|(_, other)| cross2(dir, other).abs() < least_cross))
             })
             .map(|(&i, _)| i)
             .collect();
-        if stuck.is_empty() {
-            break;
+        if !stuck.is_empty() {
+            new_lines.retain(|i, _| !stuck.contains(i));
+            held.extend(stuck);
+            continue;
         }
-        new_lines.retain(|i, _| !stuck.contains(i));
-        held.extend(stuck);
-    }
+        let placed = place_corners(poly, &new_lines, line_of);
+        let now = resolved_segments(&placed);
+        let Some(i) = flipping_turn(&resolved, &now, &new_lines, wrap).or_else(|| crossing_turn(&resolved, &now, &new_lines, wrap)) else {
+            break placed;
+        };
+        new_lines.remove(&i);
+        held.push(i);
+    };
     held.sort_unstable();
+    SegmentLinesResult { poly: out, held }
+}
 
+type NewLines = BTreeMap<usize, (Point2, Point2)>;
+
+/// `poly` with every corner of a segment in `new_lines` where the lines of its two segments meet.
+fn place_corners(poly: &Polyline2, new_lines: &NewLines, line_of: impl Fn(&NewLines, usize) -> Option<(Point2, Point2)>) -> Polyline2 {
+    let n = poly.segments.len();
+    let wrap = poly.closed && n >= 2;
     let mut out = poly.clone();
     // Vertex `v` starts segment `v` and ends the one before it.
     for v in 0..=n {
-        let (ending, starting) = (if v == n { n.checked_sub(1) } else { before(v) }, if v == n { wrap.then_some(0) } else { Some(v) });
+        let ending = if v == 0 { wrap.then(|| n - 1) } else { Some(v - 1) };
+        let starting = if v == n { wrap.then_some(0) } else { Some(v) };
         if ![ending, starting].into_iter().flatten().any(|i| new_lines.contains_key(&i)) {
             continue;
         }
         let old = if v == 0 { Some(poly.start) } else { poly.segments.get(v - 1).map(|s| s.to) };
-        let line = |i: Option<usize>| i.and_then(|i| line_of(&new_lines, i));
+        let line = |i: Option<usize>| i.and_then(|i| line_of(new_lines, i));
         let point = match (line(ending), line(starting), old) {
             (Some((a, da)), Some((b, db)), _) => intersect_rays(a, da, b, db),
             (Some((a, d)), None, Some(p)) | (None, Some((a, d)), Some(p)) => Some(closest_point_on_infinite_line(a, d, p)),
@@ -641,7 +657,72 @@ pub fn set_segment_lines(poly: &Polyline2, lines: &[(usize, Point2, Point2)]) ->
             s.to = point;
         }
     }
-    SegmentLinesResult { poly: out, held }
+    out
+}
+
+/// The segments before and after segment `i` of `n`, `wrap` joining the last to the first.
+fn neighbours(i: usize, n: usize, wrap: bool) -> [Option<usize>; 2] {
+    [if i > 0 { Some(i - 1) } else { wrap.then(|| n - 1) }, if i + 1 < n { Some(i + 1) } else { wrap.then_some(0) }]
+}
+
+/// The turned neighbour of segment `j`, which keeps its line, whose corner moved further along it.
+fn further_turn(was: &ResolvedSegment, now: &ResolvedSegment, turned: &NewLines, [before, after]: [Option<usize>; 2]) -> Option<usize> {
+    let before = before.filter(|i| turned.contains_key(i));
+    let after = after.filter(|i| turned.contains_key(i));
+    if before.is_some() && (after.is_none() || dist2(was.from, now.from) >= dist2(was.to, now.to)) { before } else { after }
+}
+
+/// The turned segment to hold because a neighbour keeping its own line now runs the other way or has
+/// no length left.
+fn flipping_turn(was: &[ResolvedSegment], now: &[ResolvedSegment], turned: &NewLines, wrap: bool) -> Option<usize> {
+    was.iter().zip(now).enumerate().filter(|(j, _)| !turned.contains_key(j)).find_map(|(j, (w, s))| {
+        let turn = further_turn(w, s, turned, neighbours(j, was.len(), wrap))?;
+        let along = dot2(sub2(s.to, s.from), normalize2(sub2(w.to, w.from)));
+        (along < TOLERANCE.coincidence_mm).then_some(turn)
+    })
+}
+
+/// The turned segment to hold because it, or a neighbour it lengthened, meets a segment more deeply
+/// than before. Only the segments the turns changed are compared with the rest.
+fn crossing_turn(was: &[ResolvedSegment], now: &[ResolvedSegment], turned: &NewLines, wrap: bool) -> Option<usize> {
+    let n = was.len();
+    let changed = (0..n).filter(|i| turned.contains_key(i) || neighbours(*i, n, wrap).into_iter().flatten().any(|j| turned.contains_key(&j)));
+    for c in changed {
+        let near = neighbours(c, n, wrap);
+        for o in (0..n).filter(|&o| o != c) {
+            let (Some(was_c), Some(now_c), Some(was_o), Some(now_o)) = (was.get(c), now.get(c), was.get(o), now.get(o)) else { continue };
+            let adjacent = near.contains(&Some(o));
+            if meeting(now_c, now_o, adjacent) > meeting(was_c, was_o, adjacent) {
+                return [c, o].into_iter().find(|i| turned.contains_key(i)).or_else(|| further_turn(was_c, now_c, turned, near));
+            }
+        }
+    }
+    None
+}
+
+/// How two segments of a polyline meet, their shared corner aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Meeting {
+    Apart,
+    /// At an end of one of them. A line through a far corner meets both segments there this way.
+    Touching,
+    Crossing,
+}
+
+fn meeting(a: &ResolvedSegment, b: &ResolvedSegment, adjacent: bool) -> Meeting {
+    // Two straight neighbours only ever meet at their corner.
+    if adjacent && !is_arc(a.bulge) && !is_arc(b.bulge) {
+        return Meeting::Apart;
+    }
+    let tol = TOLERANCE.coincidence_mm;
+    let near = |p: Point2, q: Point2| dist2(p, q) <= tol;
+    let eps = tol / segment_length(a).min(segment_length(b)).max(tol);
+    let hits = intersect_segments(a, b, eps).into_iter().map(|h| h.point);
+    hits.filter(|&p| [a, b].into_iter().all(|s| near(closest_point_on_segment(s, p).point, p)))
+        .filter(|&p| !adjacent || !((near(a.to, b.from) && near(p, a.to)) || (near(b.to, a.from) && near(p, a.from))))
+        .map(|p| if [a.from, a.to, b.from, b.to].into_iter().any(|q| near(p, q)) { Meeting::Touching } else { Meeting::Crossing })
+        .max()
+        .unwrap_or(Meeting::Apart)
 }
 
 /// The bulge that makes an arc from `from` to `to` pass through `through`. Returns 0 (a straight
