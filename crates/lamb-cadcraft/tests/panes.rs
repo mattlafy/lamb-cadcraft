@@ -488,3 +488,124 @@ fn direct_distance_runs_along_the_rotated_cut() -> R {
     assert!(g.iter().any(|p| (*p - end).len() < 1e-6), "{g:?} vs {end:?}");
     Ok(())
 }
+
+/// The corners of the rectangle RECTANG just drew in `space`, given the handles there before.
+fn new_rectangle(s: &Session, before: &[cadcraft_doc::Handle]) -> Result<Vec<Vec2>, Box<dyn std::error::Error>> {
+    let new: Vec<_> = s.doc()?.space(&s.space()).ok_or("no block")?.iter().filter(|e| !before.contains(&e.handle)).collect();
+    assert_eq!(new.len(), 1);
+    match &new[0].kind {
+        cadcraft_doc::EntityKind::LwPolyline(p) => Ok(p.vertices.iter().map(|v| v.p).collect()),
+        other => Err(format!("not a rectangle: {other:?}").into()),
+    }
+}
+
+/// Runs RECTANG on typed tokens and gives the rectangle's corners.
+fn rectangle(s: &mut Session, tokens: &[&str]) -> Result<Vec<Vec2>, Box<dyn std::error::Error>> {
+    let before: Vec<_> = s.doc()?.space(&s.space()).ok_or("no block")?.iter().map(|e| e.handle).collect();
+    s.start("rectang")?;
+    for t in tokens {
+        s.cmdline(t)?;
+    }
+    assert!(s.current_prompt().is_none(), "RECTANG ended");
+    new_rectangle(s, &before)
+}
+
+/// Four corners from `first`, `w` along `rot` and `h` across it.
+fn assert_rectangle(got: &[Vec2], first: Vec2, (w, h): (f64, f64), rot: f64) {
+    let want = [Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)].map(|v| first + v.rotate(rot));
+    assert_eq!(got.len(), 4);
+    for q in want {
+        assert!(got.iter().any(|p| (*p - q).len() < 1e-6), "{got:?} vs {want:?}");
+    }
+}
+
+#[test]
+fn rectang_is_square_to_the_rotated_plan_tile() -> R {
+    let mut f = open("t76-rotated-section", 2)?;
+    let (sec, a, b) = f.secs[0];
+    show(&mut f.s, 1, sec)?;
+    show(&mut f.s, 0, f.plan)?;
+    let turn = (b.y - a.y).atan2(b.x - a.x);
+    assert!(turn.sin().abs() > 0.1 && turn.cos().abs() > 0.1, "the cut is oblique");
+    f.s.settings.osmode = 0;
+    let first = Vec2::new(100.0, 200.0);
+    let at = |v: Vec2| first + v.rotate(turn);
+
+    // Two picks: both are corners, and the rubber band is the rectangle drawn.
+    let before: Vec<_> = f.s.doc()?.space(&f.s.space()).ok_or("no block")?.iter().map(|e| e.handle).collect();
+    let picked = at(Vec2::new(-700.0, 500.0));
+    f.s.start("rectang")?;
+    f.s.input(Input::Point(first))?;
+    let ghost = f.s.preview(picked);
+    f.s.input(Input::Point(picked))?;
+    let got = new_rectangle(&f.s, &before)?;
+    assert_rectangle(&got, first, (-700.0, 500.0), turn);
+    match ghost.iter().map(|e| &e.kind).collect::<Vec<_>>()[..] {
+        [cadcraft_doc::EntityKind::LwPolyline(p)] => assert_eq!(p.vertices.iter().map(|v| v.p).collect::<Vec<_>>(), got),
+        ref other => panic!("one ghost rectangle: {other:?}"),
+    }
+
+    // A typed size, bare or relative, runs along the tile; `#` stays a drawing point.
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", "4000,3000"])?, first, (4000.0, 3000.0), turn);
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", "@4000,-3000"])?, first, (4000.0, -3000.0), turn);
+    let far = at(Vec2::new(600.0, 400.0));
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", &format!("#{},{}", far.x, far.y)])?, first, (600.0, 400.0), turn);
+    // Area, Dimensions and Center.
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", "A", "200000", "L", "500"])?, first, (500.0, 400.0), turn);
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", "D", "500", "300", "1,1"])?, first, (500.0, 300.0), turn);
+    let low = at(Vec2::new(-400.0, -300.0));
+    assert_rectangle(&rectangle(&mut f.s, &["CE", "100,200", "400,300"])?, low, (800.0, 600.0), turn);
+
+    // The Rotation option adds to the tile's; only it is remembered. A picked angle is the side's.
+    let own = 20f64.to_radians();
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", "R", "20", "D", "500", "300", "1,100"])?, first, (500.0, 300.0), turn + own);
+    assert!((f.s.last_used.rectang.rotation - own).abs() < EPS);
+    let before: Vec<_> = f.s.doc()?.space(&f.s.space()).ok_or("no block")?.iter().map(|e| e.handle).collect();
+    f.s.start("rectang")?;
+    f.s.input(Input::Point(first))?;
+    f.s.input(Input::Keyword("Rotation".into()))?;
+    f.s.input(Input::Point(first + Vec2::from_angle(turn + 2.0 * own) * 50.0))?;
+    assert!((f.s.last_used.rectang.rotation - 2.0 * own).abs() < EPS);
+    f.s.input(Input::Point(first + Vec2::new(500.0, 300.0).rotate(turn + 2.0 * own)))?;
+    assert_rectangle(&new_rectangle(&f.s, &before)?, first, (500.0, 300.0), turn + 2.0 * own);
+    f.s.last_used.rectang.rotation = 0.0;
+
+    // The parameter form's rotation is absolute.
+    let before: Vec<_> = f.s.doc()?.space(&f.s.space()).ok_or("no block")?.iter().map(|e| e.handle).collect();
+    f.s.execute("rectang", &json!({"p1": [100, 200], "p2": [500, 600]}))?;
+    assert_rectangle(&new_rectangle(&f.s, &before)?, first, (400.0, 400.0), 0.0);
+
+    // The section's tile is not turned: square to its X/Y, and a bare `x,y` is a drawing point.
+    f.s.activate_tile(1)?;
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", "4000,3000"])?, first, (3900.0, 2800.0), 0.0);
+
+    // UCS align off in the turned tile: the same.
+    f.s.activate_tile(0)?;
+    f.s.execute("ucsalign", &json!({"on": false}))?;
+    assert_rectangle(&rectangle(&mut f.s, &["100,200", "4000,3000"])?, first, (3900.0, 2800.0), 0.0);
+    Ok(())
+}
+
+#[test]
+fn typed_corner_sizes_leave_scripts_and_other_prompts_alone() -> R {
+    let mut f = open("t76-rotated-section", 2)?;
+    let (sec, a, b) = f.secs[0];
+    show(&mut f.s, 1, sec)?;
+    show(&mut f.s, 0, f.plan)?;
+    let turn = (b.y - a.y).atan2(b.x - a.x);
+    let space = f.s.space();
+    let before: Vec<_> = f.s.doc()?.space(&space).ok_or("no block")?.iter().map(|e| e.handle).collect();
+    // LINE's second point is a drawing point, typed as ever.
+    f.s.cmdline("line 100,200")?;
+    f.s.cmdline("4000,3000")?;
+    f.s.cmdline("")?;
+    let d = f.s.doc()?;
+    let line = d.space(&space).ok_or("no block")?.iter().find(|e| !before.contains(&e.handle)).ok_or("no line")?;
+    assert!(line.kind.grips().iter().any(|p| (*p - Vec2::new(4000.0, 3000.0)).len() < 1e-6));
+    // A script's corner is the drawing point it names.
+    let before: Vec<_> = d.space(&space).ok_or("no block")?.iter().map(|e| e.handle).collect();
+    f.s.script("rectang 100,200 4000,3000")?;
+    let size = Vec2::new(3900.0, 2800.0).rotate(-turn);
+    assert_rectangle(&new_rectangle(&f.s, &before)?, Vec2::new(100.0, 200.0), (size.x, size.y), turn);
+    Ok(())
+}

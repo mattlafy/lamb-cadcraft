@@ -168,7 +168,7 @@ impl Session {
         }
         if prompt.accept.point {
             self.note_tilted_ucs();
-            if let Some(p) = self.parse_typed_point3(tt, self.last_point3()) {
+            if let Some(p) = self.typed_corner(&prompt, tt).or_else(|| self.parse_typed_point3(tt, self.last_point3())) {
                 self.last_polar = prompt::parse_polar_text(tt, &self.angle_settings());
                 self.point_z = p.z;
                 let r = self.input(Input::Point(p.xy()));
@@ -196,6 +196,27 @@ impl Session {
             }
         }
         self.input(Input::Text(tt.to_string()))
+    }
+
+    /// LAMB fork: `x,y` or `@x,y` a person types at an opposite-corner prompt in a tile turned to a
+    /// section ([`Session::ortho_rotation`]), read as the size along the tile's axes: from the first
+    /// corner, or from the last point with `@`. `None` leaves the text to the usual reading: an
+    /// unturned tile, any other prompt, `#`, `*` and polar forms, and a script's or routine's input.
+    fn typed_corner(&self, prompt: &prompt::Prompt, text: &str) -> Option<Vec3> {
+        let base = prompt.base.filter(|_| prompt.corner && self.person_input())?;
+        let turn = self.ortho_rotation();
+        if turn == 0.0 || text.contains(['#', '*', '<']) {
+            return None;
+        }
+        let (from, size) = match text.strip_prefix('@') {
+            Some(size) => (self.last_point3(), size.trim()),
+            None => (base.to3(0.0), text),
+        };
+        if size.is_empty() {
+            return None;
+        }
+        let axes = crate::ucs::UcsFrame::WORLD.rotated_z(turn);
+        prompt::parse_point3_in(&format!("@{size}"), from, &self.angle_settings(), &axes)
     }
 
     /// Answer the running command's prompt with the value of a LISP expression typed at it.
