@@ -7,7 +7,8 @@
 //!
 //! Left out, because they say nothing about a slice: elevations (they draw what is beyond their
 //! plane), detail and unplaced views, open polylines, unaccepted AI lines, outlines that became
-//! surfaces instead of a solid, and outlines left flat because nothing gives them a height. A solid the view draws no outline of, and none linked to, is
+//! surfaces instead of a solid, outlines left flat because nothing gives them a height, and section
+//! outlines linked to no plan solid. A solid the view draws no outline of, and none linked to, is
 //! unfinished work and never a mismatch.
 
 use std::collections::HashSet;
@@ -93,14 +94,14 @@ impl Slice<'_> {
 struct Regions<'a> {
     /// Each drawn outline with its holes, nested as synthesis nests them.
     drawn: Vec<Vec<Loop>>,
-    /// Drawn outlines with no height: whatever the 3D has there is accepted.
-    flat: Vec<Vec<Loop>>,
+    /// Drawn outlines that are not judged: whatever the 3D has there is accepted.
+    open: Vec<Vec<Loop>>,
     slices: Vec<Slice<'a>>,
 }
 
 impl Regions<'_> {
     fn disagree_at(&self, p: Point2) -> bool {
-        if self.flat.iter().any(|shape| in_loops(shape, p)) {
+        if self.open.iter().any(|shape| in_loops(shape, p)) {
             return false;
         }
         let differs = if self.drawn.iter().any(|shape| in_loops(shape, p)) {
@@ -140,25 +141,22 @@ pub fn view_mismatches(doc: &impl ProjectRead, synthesis: &SynthesisResult) -> R
     // A closed `cut` outline is a path only when it has no height.
     let flat_ids: HashSet<Id> = synthesis.paths.iter().map(|p| p.entity_id).collect();
 
+    let plan_ids: HashSet<Id> =
+        doc.views().filter(|v| v.kind == ViewKind::Plan).flat_map(|v| doc.entities(v.id).map(|e| e.id).collect::<Vec<_>>()).collect();
+    // What the solids are made from, and what is linked to a plan's part in one.
+    let sources: HashSet<Id> = synthesis.solids.iter().flat_map(|s| s.entity_ids.iter().copied()).collect();
+    let partners = linked.iter().filter(|(a, _)| plan_ids.contains(a) && sources.contains(a)).map(|(_, b)| *b);
+    let coordinated: HashSet<Id> = sources.iter().copied().chain(partners).collect();
+
     let mut out = Vec::new();
     for view in doc.views().filter(|v| !v.elevation) {
         let Some((plane, to_local)) = cut_plane_for_view(doc, view)? else { continue };
-        let own: HashSet<Id> = doc.entities(view.id).map(|e| e.id).collect();
         let section = |solid: &SynthesizedSolid, by: f64| -> Result<Vec<Loop>, String> {
             let at = HalfSpace { d: plane.d + by, ..plane };
             section_polyhedron(&solid.faces, at).into_iter().map(|lp| lp.into_iter().map(|p| to_local.map(p)).collect()).collect()
         };
-        // A section outline that is linked to a solid but only extruded by itself would reproduce
-        // its own view whatever the plan says, so it is no evidence there.
-        let circular = |i: usize, solid: &SynthesizedSolid| {
-            view.kind == ViewKind::Vertical
-                && solid.entity_ids.iter().all(|id| own.contains(id))
-                && synthesis
-                    .solids
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| i != j && other.entity_ids.iter().any(|o| solid.entity_ids.iter().any(|id| linked.contains(&(*id, *o)))))
-        };
+        // An outline that says nothing about the 3D: no height, or a section's linked to no plan solid.
+        let unjudged = |id: Id| flat_ids.contains(&id) || (view.kind == ViewKind::Vertical && !coordinated.contains(&id));
 
         let mut by_layer: Vec<(&str, Vec<ClosedLoop<'_>>)> = Vec::new();
         for lp in closed_loops(doc, view.id).into_iter().filter(|l| !proposed.contains(&l.entity.id)) {
@@ -173,9 +171,12 @@ pub fn view_mismatches(doc: &impl ProjectRead, synthesis: &SynthesisResult) -> R
         for (layer, loops) in &by_layer {
             let mut slices = Vec::new();
             for (index, solid) in synthesis.solids.iter().enumerate() {
-                let outlines: Vec<Id> =
-                    loops.iter().map(|l| l.entity.id).filter(|id| solid.entity_ids.iter().any(|s| s == id || linked.contains(&(*s, *id)))).collect();
-                if (solid.layer_id != *layer && outlines.is_empty()) || circular(index, solid) {
+                let outlines: Vec<Id> = loops
+                    .iter()
+                    .map(|l| l.entity.id)
+                    .filter(|id| !unjudged(*id) && solid.entity_ids.iter().any(|s| s == id || linked.contains(&(*s, *id))))
+                    .collect();
+                if solid.layer_id != *layer && outlines.is_empty() {
                     continue;
                 }
                 let beside = 2.0 * TOLERANCE.coincidence_mm;
@@ -188,15 +189,15 @@ pub fn view_mismatches(doc: &impl ProjectRead, synthesis: &SynthesisResult) -> R
                     proposed: solid.entity_ids.iter().any(|id| proposed.contains(id)),
                 });
             }
-            let (mut drawn, mut flat) = (Vec::new(), Vec::new());
+            let (mut drawn, mut open) = (Vec::new(), Vec::new());
             for (outer, holes) in solids_with_holes(loops) {
                 let shape = std::iter::once(outer).chain(holes).filter_map(|i| loops.get(i)).map(|l| l.loop2.clone()).collect();
-                let is_flat = loops.get(outer).is_some_and(|l| flat_ids.contains(&l.entity.id));
-                if is_flat { flat.push(shape) } else { drawn.push(shape) }
+                let is_open = loops.get(outer).is_some_and(|l| unjudged(l.entity.id));
+                if is_open { open.push(shape) } else { drawn.push(shape) }
             }
-            let regions = Regions { drawn, flat, slices };
+            let regions = Regions { drawn, open, slices };
 
-            for lp in loops.iter().filter(|l| !surfaced.contains(&l.entity.id) && !flat_ids.contains(&l.entity.id)) {
+            for lp in loops.iter().filter(|l| !surfaced.contains(&l.entity.id) && !unjudged(l.entity.id)) {
                 if let Some(location) = regions.first_bad_edge(&lp.loop2) {
                     out.push(Mismatch { view_id: view.id, location, entity_ids: vec![lp.entity.id], missing: true });
                 }
@@ -417,6 +418,19 @@ pub(super) mod tests {
             producer: None,
         });
         assert_eq!(check(&p), vec![]);
+    }
+
+    #[test]
+    fn a_section_outline_linked_to_no_plan_solid_is_not_judged() {
+        let stray = || rect(12, SECTION, (5000.0, 500.0), (7000.0, 900.0));
+        assert_eq!(check(&project(vec![plan(PLAN, 1000.0, vec![]), section(VerticalIntent::Section, vec![stray()])])), vec![]);
+        // Beside a linked one, which is still judged.
+        for (right, found) in [(5000.0, 0), (5500.0, 2)] {
+            let mut p = linked_box(right);
+            let Some(AnyView::Vertical(v)) = p.views.get_mut(1) else { panic!("no section") };
+            v.entities.push(stray());
+            assert_eq!(check(&p).len(), found, "{right}");
+        }
     }
 
     #[test]

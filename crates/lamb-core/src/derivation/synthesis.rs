@@ -6,10 +6,10 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::markers::SOLID_CUT_PROPOSAL_PREFIX;
-use super::projection::plan_local_to_global_xy;
+use super::projection::{plan_local_to_global_xy, vertical_basis, vertical_gaze_dir, vertical_local_to_global3};
 use super::read::{EntityRef, ProjectRead, ViewKind, ViewRef};
 use super::resolve::{ProvenanceKind, ResolvedSpan, VerticalExtent, resolve_cut_segment, resolve_cut_segment_inherited, resolve_seen_z};
-use super::solids::{PrismHole, SolidForm, SynthesizedSolid, intersect_solids, most_doubtful, prism_half_spaces, prism_with_holes, vertical_prism};
+use super::solids::{PrismHole, SolidForm, SynthesizedSolid, intersect_solids, most_doubtful, prism_half_spaces, prism_with_holes};
 use crate::geometry::polyline::{is_arc, point_at_param, resolved_segments, tangent_at_param};
 use crate::geometry::tolerance::{TOLERANCE, deg_to_rad};
 use crate::geometry::triangulate::{bridge_holes, is_convex_loop, point_in_loop, polygon_area_signed};
@@ -136,16 +136,16 @@ fn flat_points(view: &ViewRef<'_>, seg: &ResolvedSegment, z: f64) -> Result<Vec<
 }
 
 /// Surfaces from `cut` lines and paths from `seen` lines in every placed plan view, plus solids
-/// from closed `cut` loops in placed plan and vertical views. A `cut` segment with no height, drawn
-/// or from the levels, is a flat path at its plan's floor.
+/// from closed `cut` loops in placed plan views, shaped by the vertical views' loops linked to them.
+/// A `cut` segment with no height, drawn or from the levels, is a flat path at its plan's floor. A
+/// vertical view's own lines make nothing: a loop linked to no plan solid is left out.
 pub fn synthesize(doc: &impl ProjectRead) -> Result<SynthesisResult, String> {
     let mut surfaces = Vec::new();
     let mut paths = Vec::new();
 
     // Solids first: an entity that closes into one emits no ribbons.
     let PlanSolids { records: plan_solids, conflicted, flat } = plan_solid_records(doc)?;
-    let vertical_solids = vertical_solid_records(doc)?;
-    let solids = pair_solids(doc, &plan_solids, &vertical_solids);
+    let solids = pair_solids(doc, &plan_solids, &section_outlines(doc)?);
     // Solids that survived pairing, not merely entities whose plan loop closed.
     let surviving_ids: HashSet<Id> = solids.iter().flat_map(|s| s.entity_ids.iter().copied()).collect();
     let closed_entity_ids: HashSet<Id> =
@@ -209,21 +209,33 @@ pub fn synthesize(doc: &impl ProjectRead) -> Result<SynthesisResult, String> {
 
 // ------------------------------------------------------- closed loops -> solids --
 
+/// A closed `cut` loop of a placed plan with a height.
 struct SolidRecord {
     solid: SynthesizedSolid,
     /// The outline's entity.
     entity_id: Id,
-    /// Entities of the loops subtracted from it (odd nesting depth, this outline their smallest
-    /// container).
-    hole_ids: Vec<Id>,
+    /// Is any loop subtracted from it?
+    holed: bool,
     /// Every entity drawing the outline (`entity_id` first, then the same outline in other plans)
     /// with its segment count: what a link's `segment_index` indexes.
     outlines: Vec<(Id, usize)>,
-    /// The outline in 2D (a plan's in global XY, a vertical view's in its own space): what `is_convex_loop` is asked about.
+    /// The outline in global XY.
     loop2: Vec<Point2>,
+}
+
+/// A closed `cut` loop of a placed vertical view: a constraint on the plan solids linked to it, never
+/// a solid.
+struct SectionOutline {
+    entity_id: Id,
+    segment_count: usize,
+    /// Entities of the loops nested inside it (odd depth, this outline their smallest container).
+    hole_ids: Vec<Id>,
+    /// In the view's own space.
+    loop2: Vec<Point2>,
+    /// The same loop on the cut plane, project-global.
     base_loop: Vec<Point3>,
+    /// The gaze direction.
     axis: Point3,
-    layer_id: String,
 }
 
 /// A closed polyline as a vertex loop, first vertex not repeated: a straight segment gives its
@@ -668,67 +680,47 @@ fn plan_solid_records(doc: &impl ProjectRead) -> Result<PlanSolids, String> {
             continue;
         }
 
-        let hole_ids: Vec<Id> = holes.iter().flat_map(|h| h.ids()).collect();
+        let hole_ids = holes.iter().flat_map(|h| h.ids());
         out.push(SolidRecord {
             solid: SynthesizedSolid {
-                entity_ids: std::iter::once(entity_id).chain(hole_ids.iter().copied()).chain(outline.ids().skip(1)).collect(),
+                entity_ids: std::iter::once(entity_id).chain(hole_ids).chain(outline.ids().skip(1)).collect(),
                 provenance: most_doubtful(&kinds),
                 faces,
                 form: SolidForm::Shell,
                 layer_id: outline.layer_id.clone(),
             },
             entity_id,
-            hole_ids,
+            holed: !holes.is_empty(),
             outlines: outline.drawn_by.clone(),
             loop2: outline.lp.clone(),
-            base_loop,
-            axis,
-            layer_id: outline.layer_id.clone(),
         });
     }
     Ok(PlanSolids { records: out, conflicted, flat })
 }
 
-/// Closed `cut` loops in placed vertical views, extruded along the gaze direction, minus the loops
-/// nested inside them by even/odd parity. Always `Defaulted`: nothing authored the depth.
-fn vertical_solid_records(doc: &impl ProjectRead) -> Result<Vec<SolidRecord>, String> {
+/// Closed `cut` loops in placed vertical views, each with the loops nested inside it by even/odd
+/// parity.
+fn section_outlines(doc: &impl ProjectRead) -> Result<Vec<SectionOutline>, String> {
     let mut out = Vec::new();
-    for view in doc.views() {
-        if view.kind != ViewKind::Vertical {
-            continue;
-        }
-        let Some(host_id) = view.host_view_id() else { continue };
-        let Some(host_view) = doc.view(host_id) else { continue };
+    for view in doc.views().filter(|v| v.kind == ViewKind::Vertical) {
+        let Some(host_view) = view.host_view_id().and_then(|id| doc.view(id)) else { continue };
         if host_view.kind == ViewKind::Plan && host_view.placement.is_none() {
             continue; // basis would throw
         }
         let loops = closed_loops(doc, view.id);
-
-        for (oi, hole_idx) in solids_with_holes(&loops) {
-            let outline = &loops[oi];
-            let hole2: Vec<&[Point2]> = hole_idx.iter().map(|&hi| loops[hi].loop2.as_slice()).collect();
-            let (holes, cap) = holed_loops(&outline.loop2, &hole2);
-            let prism = vertical_prism(&view, &host_view, &outline.loop2, &holes, &cap, doc.defaults().default_surface_depth_mm)?;
-            if prism.faces.is_empty() {
-                continue;
-            }
-            let entity = &outline.entity;
-            let hole_ids: Vec<Id> = hole_idx.iter().map(|&hi| loops[hi].entity.id).collect();
-            out.push(SolidRecord {
-                solid: SynthesizedSolid {
-                    entity_ids: std::iter::once(entity.id).chain(hole_ids.iter().copied()).collect(),
-                    provenance: ProvenanceKind::Defaulted,
-                    faces: prism.faces,
-                    form: SolidForm::Shell,
-                    layer_id: entity.layer_id.to_string(),
-                },
-                entity_id: entity.id,
-                hole_ids,
-                outlines: vec![(entity.id, outline.segs.len())],
+        if loops.is_empty() {
+            continue;
+        }
+        let gaze = vertical_gaze_dir(vertical_basis(&view, &host_view)?.c_hat, false);
+        for (outer, holes) in solids_with_holes(&loops) {
+            let Some(outline) = loops.get(outer) else { continue };
+            out.push(SectionOutline {
+                entity_id: outline.entity.id,
+                segment_count: outline.segs.len(),
+                hole_ids: holes.into_iter().filter_map(|h| loops.get(h)).map(|l| l.entity.id).collect(),
                 loop2: outline.loop2.clone(),
-                base_loop: prism.base_loop,
-                axis: prism.axis,
-                layer_id: entity.layer_id.to_string(),
+                base_loop: outline.loop2.iter().map(|&p| vertical_local_to_global3(&view, &host_view, p)).collect::<Result<_, _>>()?,
+                axis: Point3 { x: gaze.x, y: gaze.y, z: 0.0 },
             });
         }
     }
@@ -740,75 +732,42 @@ fn entities_are_linked(doc: &impl ProjectRead, entity_id: Id, segment_count: usi
     (0..segment_count).any(|i| doc.links_for_segment(entity_id, i).iter().any(|l| l.other.entity_id == other_entity_id))
 }
 
-/// A plan solid linked to one or more convex vertical solids resolves to their intersection. Any
-/// other section outline linked to a plan solid, by its outline or a void of it, is a view of that
-/// solid: it adds its entities and makes no solid of its own. Unlinked shapes that merely overlap keep
-/// their own solids.
-fn pair_solids(doc: &impl ProjectRead, plan_solids: &[SolidRecord], vertical_solids: &[SolidRecord]) -> Vec<SynthesizedSolid> {
-    let mut consumed: HashSet<usize> = HashSet::new();
+/// The plan solids as the section outlines linked to them shape them: a convex solid is cut to every
+/// convex outline linked to its own outline. Any other section outline linked to a plan solid, by its
+/// outline or a void of it, is a view of that solid and only adds its entities. A section outline linked
+/// to no plan solid is left out.
+fn pair_solids(doc: &impl ProjectRead, plan_solids: &[SolidRecord], sections: &[SectionOutline]) -> Vec<SynthesizedSolid> {
+    let mut paired: HashSet<Id> = HashSet::new();
     let mut out: Vec<SynthesizedSolid> = Vec::new();
-    let mut standing = Vec::new();
-
-    let linked = |plan: &SolidRecord, vert: &SolidRecord| plan.outlines.iter().any(|&(id, n)| entities_are_linked(doc, id, n, vert.entity_id));
 
     for plan in plan_solids {
-        let mut current: Option<SynthesizedSolid> = None;
-        let mut partners: Vec<usize> = Vec::new();
-
-        for (vi, vert) in vertical_solids.iter().enumerate() {
-            if !linked(plan, vert) {
-                continue;
+        let mut solid = plan.solid.clone();
+        // Convex only: a concave or holed loop's half-space set is not the shape.
+        if is_convex_loop(&plan.loop2) && !plan.holed {
+            for section in sections.iter().filter(|s| s.hole_ids.is_empty() && is_convex_loop(&s.loop2)) {
+                if !plan.outlines.iter().any(|&(id, n)| entities_are_linked(doc, id, n, section.entity_id)) {
+                    continue;
+                }
+                // Unbounded along the gaze: the plan gives the depth.
+                let Some(clipped) = intersect_solids(&solid, &prism_half_spaces(&section.base_loop, section.axis, None)) else {
+                    continue; // no overlap in space
+                };
+                solid = clipped;
+                solid.entity_ids.push(section.entity_id);
+                paired.insert(section.entity_id);
             }
-            // Convex only: a concave or holed loop's half-space set is not the shape.
-            if !is_convex_loop(&plan.loop2) || !is_convex_loop(&vert.loop2) || !plan.hole_ids.is_empty() || !vert.hole_ids.is_empty() {
-                continue;
-            }
-            // The vertical prism contributes no depth caps.
-            let Some(clipped) = intersect_solids(current.as_ref().unwrap_or(&plan.solid), &prism_half_spaces(&vert.base_loop, vert.axis, None))
-            else {
-                continue; // no overlap in space
-            };
-            current = Some(clipped);
-            partners.push(vi);
         }
-
-        let Some(current) = current.filter(|_| !partners.is_empty()) else {
-            out.push(plan.solid.clone());
-            continue;
-        };
-        consumed.extend(partners.iter().copied());
-        let partner_records: Vec<&SolidRecord> = partners.iter().filter_map(|&i| vertical_solids.get(i)).collect();
-        let mut entity_ids = plan.solid.entity_ids.clone();
-        entity_ids.extend(partner_records.iter().map(|p| p.entity_id));
-        let mut kinds = vec![plan.solid.provenance];
-        kinds.extend(partner_records.iter().map(|p| p.solid.provenance));
-        out.push(SynthesizedSolid {
-            entity_ids,
-            provenance: most_doubtful(&kinds),
-            faces: current.faces,
-            form: SolidForm::Shell,
-            layer_id: plan.layer_id.clone(),
-        });
+        out.push(solid);
     }
 
-    for (vi, vert) in vertical_solids.iter().enumerate() {
-        if consumed.contains(&vi) {
-            continue;
-        }
-        let mut is_view = false;
-        // `out` holds one solid per plan record so far, in order.
+    for section in sections.iter().filter(|s| !paired.contains(&s.entity_id)) {
         for (plan, solid) in plan_solids.iter().zip(out.iter_mut()) {
-            let segments = vert.outlines.iter().map(|&(_, n)| n).sum();
-            if plan.solid.entity_ids.iter().any(|&id| entities_are_linked(doc, vert.entity_id, segments, id)) {
-                is_view = true;
-                solid.entity_ids.extend(vert.solid.entity_ids.iter().copied());
+            if plan.solid.entity_ids.iter().any(|&id| entities_are_linked(doc, section.entity_id, section.segment_count, id)) {
+                solid.entity_ids.push(section.entity_id);
+                solid.entity_ids.extend(&section.hole_ids);
             }
         }
-        if !is_view {
-            standing.push(vert.solid.clone());
-        }
     }
-    out.extend(standing);
     out
 }
 
@@ -952,31 +911,6 @@ mod nested_loop_tests {
     #[test]
     fn a_ring_emits_no_ribbons() {
         assert!(synthesize(&concentric(2)).expect("synth").surfaces.is_empty());
-    }
-
-    #[test]
-    fn a_section_with_nested_loops_makes_one_holed_vertical_solid() {
-        let mut p = plan_project(Vec::new());
-        let cut_line = Polyline2 {
-            start: Point2 { x: 0.0, y: 0.0 },
-            segments: vec![PolySegment { to: Point2 { x: 20000.0, y: 0.0 }, bulge: 0.0, corner_at_to: None }],
-            closed: false,
-        };
-        p.views.push(AnyView::Vertical(VerticalView {
-            id: SECTION,
-            name: "section".into(),
-            intent: VerticalIntent::Section,
-            entities: vec![
-                ent(11, SECTION, "layer-0", closed_rect(4000.0, 3000.0, 5000.0, 1500.0)),
-                ent(12, SECTION, "layer-0", closed_rect(3000.0, 2000.0, 5000.0, 1500.0)),
-            ],
-            placement: Some(Placement::Vertical { cut_line, host_view_id: PLAN, transform: IDENTITY_TRANSFORM, flipped: None }),
-        }));
-        let solids = synthesize(&p).expect("synth").solids;
-        assert_eq!(solids.len(), 1);
-        assert_eq!(solids[0].entity_ids, vec![Id(11), Id(12)]);
-        // 4 outer walls + 4 hole walls + 2 caps.
-        assert_eq!(solids[0].faces.len(), 10);
     }
 
     /// Signed volume enclosed by the faces, positive when they face outward.
@@ -1198,10 +1132,36 @@ mod nested_loop_tests {
     }
 
     #[test]
-    fn an_unlinked_section_outline_still_extrudes() {
+    fn a_section_outline_linked_to_no_plan_makes_nothing() {
         let mut p = two_voids();
-        p.links.retain(|l| l.b.entity_id != Id(11));
+        p.links.clear();
+        for v in &mut p.views {
+            if let AnyView::Plan(v) = v {
+                v.entities.clear();
+            }
+        }
+        let r = synthesize(&p).expect("synth");
+        assert_eq!((r.solids.len(), r.surfaces.len(), r.paths.len()), (0, 0, 0));
+        assert_eq!(crate::derivation::consistency::view_mismatches(&p, &r).expect("check"), vec![]);
+    }
+
+    #[test]
+    fn a_linked_section_rectangle_shapes_the_plan_solid_whose_provenance_stays() {
+        let section = |p: &mut Project| {
+            let Some(AnyView::Vertical(v)) = p.views.last_mut() else { panic!("no section") };
+            // Around the upright `with_drawn_height` links: its right side, 600 to 2400.
+            v.entities[0] = ent(11, SECTION, "layer-0", closed_rect(5000.0, 1800.0, 0.0, 1500.0));
+        };
+        let mut p = with_drawn_height(two_storeys(), 0.0, 2400.0);
+        section(&mut p);
+        let upright = p.links.last_mut().expect("link");
+        upright.b.segment_index = 1;
         let solids = synthesize(&p).expect("synth").solids;
-        assert_eq!(solids.last().expect("solids").entity_ids, [11, 12, 13].map(Id));
+        assert_eq!(solids.len(), 1);
+        assert_eq!((solids[0].entity_ids.clone(), z_range(&solids[0])), (vec![Id(1), Id(11)], (600.0, 2400.0)));
+        assert_eq!(solids[0].provenance, plan_solid_records(&p).expect("plans").records[0].solid.provenance);
+        p.links.clear();
+        let solids = synthesize(&p).expect("synth").solids;
+        assert_eq!((solids.len(), solids[0].entity_ids.clone(), z_range(&solids[0])), (1, vec![Id(1)], (0.0, 2600.0)));
     }
 }

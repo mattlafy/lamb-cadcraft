@@ -166,7 +166,7 @@ pub struct ProjectDefaults {
     pub default_floor_to_floor_mm: f64,
     /// Read by nothing (LAMB T758: heights come from sections and levels); kept so files still open.
     pub default_surface_height_mm: f64,
-    /// Placeholder extrusion depth for a closed shape drawn in a vertical view (display only).
+    /// Read by nothing (LAMB T760: a section makes no 3D of its own); kept so files still open.
     pub default_surface_depth_mm: f64,
     /// Plot scale denominator: 50 means 1:50.
     pub plot_scale: f64,

@@ -635,6 +635,7 @@ struct ExportStats {
 /// two T89 fixtures give one solid.
 /// LAMB T758: an unlinked wall is as high as the next placed plan above, never 2700 mm; these projects
 /// have one plan, so it stays flat and makes no solid, surface or cut line.
+/// LAMB T760: a section outline linked to no plan makes no 3D, so T88's has no solid.
 const RULED_DIVERGENCES: &[(&str, &str)] = &[
     ("derivation-engine/synthesis#synthesize", "T57 — a closed plan loop closes into a capped prism > falls back to ribbons when any span is tilted"),
     (
@@ -644,6 +645,10 @@ const RULED_DIVERGENCES: &[(&str, &str)] = &[
     (
         "derivation-engine/synthesis#synthesize",
         "T89 — linked plan and section shapes resolve to their intersection > leaves both alone when linked shapes do not overlap in space",
+    ),
+    (
+        "derivation-engine/synthesis#synthesize",
+        "T88 — a section's own closed shape extrudes along its gaze > extrudes symmetrically about the cut plane, ghosted",
     ),
     ("derivation-engine/markers#computeSolidCutsForView", "computeSolidCutsForView > derives a section's outline from a solid the section crosses"),
     (
