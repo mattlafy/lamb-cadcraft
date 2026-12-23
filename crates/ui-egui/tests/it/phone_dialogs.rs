@@ -732,7 +732,13 @@ fn the_last_text_box_of_a_long_dialog_stays_in_view_as_the_keyboard_opens() {
         h.run_steps(20);
         let r = area(&h, id);
         assert!(h.ctx.content_rect().contains_rect(r), "{dialog}: {r:?}");
-        let f = h.ctx.read_response(field).unwrap().rect;
+        let boxes: Vec<Rect> = h.query_all_by_role(Role::TextInput).map(|n| n.rect()).collect();
+        let now = h.ctx.memory(|m| m.focused());
+        let f = h
+            .ctx
+            .read_response(field)
+            .unwrap_or_else(|| panic!("{dialog}: box {field:?} is gone, focus on {now:?}, was at {last:?}, boxes {boxes:?} in {r:?}"))
+            .rect;
         assert!(r.contains_rect(f), "{dialog}: {f:?} in {r:?}");
     }
 }
