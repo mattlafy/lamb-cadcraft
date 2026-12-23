@@ -14,8 +14,9 @@
 //!   associative. COPY, MIRROR, ROTATE and SCALE that copy a hatch together with all of its
 //!   objects point the copy at the copied objects first ([`remap_sources`]), so it follows them.
 //!
-//! With HATCHENFORCE on, a hatch never stops being associative this way: [`super::enforce`] says
-//! what happens to it instead.
+//! With HATCHENFORCE on, a hatch never stops being associative this way: a loop whose objects were
+//! exploded, cut or joined is linked to what took their place ([`enforce::Pieces`]), and
+//! [`super::enforce`] says what happens to a hatch that has nothing to link to.
 //!
 //! Only hatches whose own objects changed are traced again, so a command costs a scan of the
 //! hatches plus the work on the ones it touched.
@@ -30,7 +31,7 @@ use super::enforce::{self, Fix, Why};
 use super::{closed_loop, gap_tolerance, object_polys};
 
 /// Upper bound on the source objects of one loop that are traced (hostile files).
-const MAX_SOURCES: usize = 4096;
+pub(super) const MAX_SOURCES: usize = 4096;
 /// Upper bound on new associative hatches checked against their objects in one command (bulk
 /// paste); the ones beyond it stop being associative.
 pub(crate) const MAX_NEW_CHECKED: usize = 1000;
@@ -81,7 +82,7 @@ pub(super) fn changed(before: &Drawing, after: &Drawing, h: Handle) -> bool {
 }
 
 /// A boundary object that is still there (hatches never are boundaries).
-fn exists(d: &Drawing, h: Handle) -> bool {
+pub(super) fn exists(d: &Drawing, h: Handle) -> bool {
     d.entity(h).is_some_and(|e| !matches!(e.kind, EntityKind::Hatch(_)))
 }
 
@@ -113,6 +114,44 @@ pub(crate) fn retrace_copy(before: &Drawing, after: &Drawing, l: &mut HatchLoop,
     };
     l.vertices = vertices;
     true
+}
+
+/// Boundary objects flattened for tracing.
+pub(super) struct Curves {
+    pub(super) polys: Vec<Vec<Vec2>>,
+    /// The object each polyline came from.
+    pub(super) owners: Vec<Handle>,
+    pieces: Vec<Option<super::arcs::Piece>>,
+    /// The tolerance they were flattened with.
+    tol: f64,
+    /// How close points must be to meet.
+    pub(super) snap: f64,
+}
+
+impl Curves {
+    /// The curves of `hs`, without block parts on the layers `frozen`; `None` when they have no extents.
+    pub(super) fn of(d: &Drawing, hs: &[Handle], frozen: &[String]) -> Option<Self> {
+        let nb = bounds_of(d, hs, frozen);
+        if nb.is_empty() {
+            return None;
+        }
+        let tol = super::outline_tol(nb);
+        let snap = ((nb.width() + nb.height()) * 1e-9).max(1e-9);
+        let (mut polys, mut owners, mut pieces) = (Vec::new(), Vec::new(), Vec::new());
+        let mut view = ViewportBounds::new(frozen);
+        for e in hs.iter().filter_map(|h| d.entity(*h)) {
+            let ps = object_polys(d, e, &mut view, tol, nb);
+            owners.extend(std::iter::repeat_n(e.handle, ps.len()));
+            pieces.extend(super::arcs::pieces_of(e, ps.len()));
+            polys.extend(ps);
+        }
+        Some(Curves { polys: region::snap_ends(&polys, tol, snap), owners, pieces, tol, snap })
+    }
+
+    /// The loop traced from the flattened curves with its circular runs as arcs again (#1167).
+    pub(super) fn with_arcs(&self, pts: &[Vec2], edges: &[Option<usize>]) -> Vec<PolyVertex> {
+        super::arcs::with_arcs(pts, edges, &self.pieces, self.tol)
+    }
 }
 
 /// The loop traced again from its objects in `after`; `before` places the point the loop is
@@ -147,20 +186,8 @@ fn refill(
         return Refill::Loop(vs);
     }
     let nb = bounds_of(after, &live, trace.frozen);
-    if nb.is_empty() {
-        return Refill::Open;
-    }
-    let tol = super::outline_tol(nb);
-    let mut polys: Vec<Vec<Vec2>> = Vec::new();
-    let mut pieces = Vec::new();
-    let mut view = ViewportBounds::new(trace.frozen);
-    for e in live.iter().filter_map(|h| after.entity(*h)) {
-        let ps = object_polys(after, e, &mut view, tol, nb);
-        pieces.extend(super::arcs::pieces_of(e, ps.len()));
-        polys.extend(ps);
-    }
-    let snap = ((nb.width() + nb.height()) * 1e-9).max(1e-9);
-    let polys = region::snap_ends(&polys, tol, snap);
+    let Some(curves) = Curves::of(after, &live, trace.frozen) else { return Refill::Open };
+    let (polys, snap) = (&curves.polys, curves.snap);
     let gap = gap_tolerance(after);
     let found = if l.outer {
         // The face around a point inside the old loop, carried along with the objects.
@@ -169,14 +196,13 @@ fn refill(
         let ref_l = prev_l.unwrap_or(l);
         let old = outline_of(&ref_l.vertices, (ob.width() + ob.height()).max(1e-9) / 20000.0);
         region::interior_point(&old)
-            .and_then(|q| region::enclosing_loop_edges_gap(&polys, trace.transform.map_or_else(|| map_point(q, &ob, &nb), |m| m.apply(q)), snap, gap))
-            .or_else(|| region::outline_edges(&polys, snap, gap))
+            .and_then(|q| region::enclosing_loop_edges_gap(polys, trace.transform.map_or_else(|| map_point(q, &ob, &nb), |m| m.apply(q)), snap, gap))
+            .or_else(|| region::outline_edges(polys, snap, gap))
     } else {
-        region::outline_edges(&polys, snap, gap)
+        region::outline_edges(polys, snap, gap)
     };
     match found {
-        // Traced again from flattened curves: circular runs become arcs again (#1167).
-        Some((pts, edges)) => Refill::Loop(super::arcs::with_arcs(&pts, &edges, &pieces, tol)),
+        Some((pts, edges)) => Refill::Loop(curves.with_arcs(&pts, &edges)),
         None => Refill::Open,
     }
 }
@@ -376,8 +402,19 @@ fn valid_loop_edit(prev: &Hatch, h: &Hatch, after: &Drawing, frozen: &[String]) 
     })
 }
 
-/// What happens to one associative hatch after a command; `None` when nothing changes.
-fn follow(before: &Drawing, after: &Drawing, handle: Handle, h: &Hatch, erased_source: bool, checked: &mut usize, pass: Pass) -> Option<Followed> {
+/// What happens to one associative hatch after a command; `None` when nothing changes. `pieces`:
+/// HATCHENFORCE is on, and what the command added or changed in the hatch's space.
+#[expect(clippy::too_many_arguments, reason = "One hatch, the command's two drawings and what the pass knows about it.")]
+fn follow(
+    before: &Drawing,
+    after: &Drawing,
+    handle: Handle,
+    h: &Hatch,
+    erased_source: bool,
+    checked: &mut usize,
+    pass: Pass,
+    pieces: Option<&enforce::Lazy>,
+) -> Option<Followed> {
     let prev = match before.entity(handle).map(|e| &e.kind) {
         Some(EntityKind::Hatch(p)) => Some(p),
         _ => None,
@@ -401,7 +438,9 @@ fn follow(before: &Drawing, after: &Drawing, handle: Handle, h: &Hatch, erased_s
                 let mut order: Vec<usize> = (0..h.loops.len()).collect();
                 order.sort_by_key(|&i| !h.loops[i].outer);
                 let mut used = HashSet::new();
+                // An exploded block's hatch can still name the objects in the block's definition.
                 let fits = *checked <= MAX_NEW_CHECKED
+                    && pieces.is_none_or(|p| h.loops.iter().all(|l| p.holds(l)))
                     && order
                         .into_iter()
                         .all(|i| h.loops.get(i).is_some_and(|l| l.sources.is_empty() || on_its_objects(after, l, pass.frozen, &mut used)));
@@ -432,7 +471,23 @@ fn follow(before: &Drawing, after: &Drawing, handle: Handle, h: &Hatch, erased_s
         }
         let from = if prev.is_some() { before } else { after };
         let prev_l = prev.filter(|p| p.loops.len() == h.loops.len()).and_then(|p| p.loops.get(i));
-        match refill(from, after, l, prev_l, hatch_changed, &mut used, Trace { transform: matrix_for(l), frozen: &[] }) {
+        let refilled = refill(from, after, l, prev_l, hatch_changed, &mut used, Trace { transform: matrix_for(l), frozen: &[] });
+        // Taken apart, cut or joined: what the command put in its place closes it again. A gap
+        // HPGAPTOL would bridge may be where a new piece goes.
+        if let Some(pieces) = pieces
+            && (matches!(refilled, Refill::Open)
+                || l.sources.iter().any(|s| !exists(after, *s))
+                || (gap_tolerance(after) > 0.0 && l.sources.iter().any(|s| changed(before, after, *s)) && pieces.get().added()))
+        {
+            let area = |l: &HatchLoop| shoelace(&outline_of(&l.vertices, 1e-3)).abs();
+            let within = (!l.outer).then(|| out.iter().flatten().filter(|o| o.outer).map(area).fold(0.0, f64::max)).filter(|a| *a > 0.0);
+            let moved = prev_l.filter(|p| p.vertices != l.vertices).map(|p| HatchLoop { vertices: p.vertices.clone(), ..l.clone() });
+            if let Some(linked) = std::iter::once(l).chain(&moved).find_map(|l| pieces.get().relink(after, l, within)) {
+                out[i] = Some(linked);
+                continue;
+            }
+        }
+        match refilled {
             Refill::Loop(vertices) => {
                 let sources = l.sources.iter().copied().filter(|s| exists(after, *s)).take(MAX_SOURCES).collect();
                 out[i] = Some(HatchLoop { vertices, outer: l.outer, boundary_flags: l.boundary_flags, sources });
@@ -493,6 +548,7 @@ fn update_hatches(after: &mut Arc<Drawing>, before: &Drawing, erased: Option<&dy
         // changed something.
         let same: HashSet<u64> = pass.enforce.map(|_| crate::assoc::assoc_stores(before).map(|st| st.content_token()).collect()).unwrap_or_default();
         for store in crate::assoc::assoc_stores(d) {
+            let pieces = pass.enforce.map(|_| enforce::Lazy::new(before, d, store));
             let look = pass.enforce.is_some() && erased.is_none() && !same.contains(&store.content_token());
             for e in store.iter() {
                 let EntityKind::Hatch(h) = &e.kind else { continue };
@@ -527,7 +583,7 @@ fn update_hatches(after: &mut Arc<Drawing>, before: &Drawing, erased: Option<&dy
                     Some(sc) if h.loops.iter().flat_map(|l| &l.sources).any(|s| sc.sources.contains_key(s)) => &sc.before,
                     _ => before,
                 };
-                let followed = follow(from, d, e.handle, h, erased_source, &mut checked, pass);
+                let followed = follow(from, d, e.handle, h, erased_source, &mut checked, pass, pieces.as_ref());
                 if pass.enforce.is_some() {
                     let fix = match followed {
                         Some(Followed::Unbound(why)) => enforce::fix(before, d, e.handle, h, why),
