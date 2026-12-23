@@ -81,7 +81,10 @@ pub fn entry_frame(app: &CadApp) -> Option<crate::dyninput::Frame> {
     }
     let p = app.session.current_prompt().filter(cadcraft_engine::pointmod::accepts)?;
     let ucs = app.session.input_ucs();
-    Some(crate::dyninput::Frame { base: p.base, cartesian: st.dynpi_cartesian || p.xy, absolute: st.dynpi_absolute, ucs })
+    // LAMB fork: where the engine reads a typed corner along the turned tile's axes
+    // (`Session::typed_corner`, for a person's input only), the boxes do too.
+    let corner_turn = if p.corner && p.base.is_some() && app.session.person_input() { app.session.ortho_rotation() } else { 0.0 };
+    Some(crate::dyninput::Frame { base: p.base, cartesian: st.dynpi_cartesian || p.xy, absolute: st.dynpi_absolute, ucs, corner_turn })
 }
 
 /// Whether the prompt on screen shows Dynamic Input's scale factor box
