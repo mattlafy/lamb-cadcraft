@@ -7,6 +7,7 @@ use serde_json::json;
 
 #[test]
 fn menu_items_open_their_dialogs() {
+    let _plot = crate::software_gpu::plot_turn();
     let mut app = CadApp::new(Session::new(), Services::default());
     let ctx = egui::Context::default();
     cadcraft_ui_egui::framework::install_headless(&ctx);

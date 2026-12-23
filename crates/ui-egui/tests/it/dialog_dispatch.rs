@@ -124,6 +124,7 @@ fn typed_json_form_runs_the_command() {
 
 #[test]
 fn print_opens_the_plot_dialog_but_json_plot_never_does() {
+    let _plot = crate::software_gpu::plot_turn();
     let (mut app, picks) = app();
     menus::activate(&mut app, "plot");
     assert_eq!(app.ui.dialog.as_deref(), Some("plot"));

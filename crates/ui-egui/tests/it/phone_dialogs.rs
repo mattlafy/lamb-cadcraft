@@ -474,6 +474,7 @@ fn misfit(size: Vec2, dialog: &str, last: &str) -> Option<String> {
 
 #[test]
 fn dialogs_fit_the_phone_and_their_last_button_is_reached() {
+    let _plot = crate::software_gpu::plot_turn();
     let mut wrong = Vec::new();
     for size in [PORTRAIT, SHORT] {
         for (dialog, last) in DIALOGS {
@@ -642,6 +643,7 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 46]); 3] = [
 
 #[test]
 fn dialogs_keep_their_size_off_the_phone_layout() {
+    let _plot = crate::software_gpu::plot_turn();
     let mut wrong = Vec::new();
     for (size, sizes) in DESKTOP_SIZES {
         for ((dialog, _), (width, height)) in DIALOGS.into_iter().zip(sizes) {
@@ -702,6 +704,7 @@ fn the_focused_text_box_stays_in_view_as_the_keyboard_opens() {
 
 #[test]
 fn the_last_text_box_of_a_long_dialog_stays_in_view_as_the_keyboard_opens() {
+    let _plot = crate::software_gpu::plot_turn();
     for (dialog, tick) in [
         ("wblock", None),
         ("attedit", None),

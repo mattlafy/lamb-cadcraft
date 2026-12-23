@@ -31,6 +31,14 @@ pub fn font_turn() -> MutexGuard<'static, ()> {
     FONTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Wait for this process's Plot dialog turn, and keep it until the guard is dropped. PLOT and PRINT
+/// start the dialog afresh in the whole process, so a test that opens it by command and one that
+/// works in it over several frames each hold the turn.
+pub fn plot_turn() -> MutexGuard<'static, ()> {
+    static PLOT: Mutex<()> = Mutex::new(());
+    PLOT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Wait for the turn, then make the device.
 pub fn render_state() -> SoftwareGpu {
     static TURN: Mutex<()> = Mutex::new(());
