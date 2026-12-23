@@ -945,3 +945,20 @@ fn a_text_edited_in_place_at_the_bottom_of_the_screen_shows_its_caret_as_the_key
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// LAMB T795. Nothing in this binary registers a view list source; tests/phone_panels.rs does.
+#[test]
+fn without_a_view_list_the_phone_has_no_views_button() {
+    let mut h = harness(PORTRAIT, true);
+    let in_row = |h: &App, label: &str| {
+        let line = h.query_all_by_role_and_label(Role::Button, "Canvas").next().unwrap().rect().center().y;
+        h.query_all_by_label(label).any(|n| (n.rect().center().y - line).abs() < 2.0)
+    };
+    assert!(in_row(&h, "Blocks") && in_row(&h, "Plot Style Manager"));
+    assert!(!in_row(&h, "Views"));
+    let canvas = h.state().canvas.rect;
+    h.state_mut().run("ui.panel.views", json!({})).unwrap();
+    h.run_steps(8);
+    assert!(!in_row(&h, "Views") && h.query_by_label("No views").is_none(), "nor an empty panel");
+    assert_eq!(h.state().canvas.rect, canvas);
+}

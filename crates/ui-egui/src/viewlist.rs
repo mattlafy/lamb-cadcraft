@@ -21,6 +21,8 @@ use crate::theme::Tokens;
 const COL_W: f32 = 56.0;
 /// The width of one text column.
 const TEXT_COL_W: f32 = 72.0;
+/// LAMB (fork, T795): the least width of a row's label on a phone.
+const PHONE_LABEL_W: f32 = 140.0;
 /// The height of one row.
 const ROW_H: f32 = 20.0;
 
@@ -68,6 +70,11 @@ static SOURCE: OnceLock<RowSource> = OnceLock::new();
 /// Register the row source. Once per process; a second call is an error.
 pub fn register_row_source(f: RowSource) -> Result<(), &'static str> {
     SOURCE.set(f).map_err(|_| "view list row source already registered")
+}
+
+/// Whether a row source is registered (LAMB T795): the phone layout has no Views button without one.
+pub(crate) fn has_source() -> bool {
+    SOURCE.get().is_some()
 }
 
 static TABS: OnceLock<&'static [Tab]> = OnceLock::new();
@@ -150,14 +157,14 @@ fn tab_strip(ui: &mut egui::Ui, tabs: &[Tab], id: egui::Id, current: usize) {
 }
 
 /// The header row: `Name`, the tab's text-column names, then its icon-column names.
-fn header(ui: &mut egui::Ui, tab: &Tab, fields_w: f32, cells_w: f32) {
+fn header(ui: &mut egui::Ui, tab: &Tab, min_label_w: f32, fields_w: f32, cells_w: f32) {
     if tab.text_columns.is_empty() && tab.icon_columns.is_empty() {
         return;
     }
     let t = Tokens::get();
     ui.horizontal(|ui| {
         ui.add_space(8.0);
-        let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 10.0).max(fields_w + cells_w), 18.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 10.0).max(min_label_w + fields_w + cells_w), 18.0), Sense::hover());
         let dim = |x: f32, align, name: &str| {
             ui.painter().text(egui::pos2(x, r.center().y), align, crate::i18n::t(name), crate::theme::body(), t.text_dim);
         };
@@ -187,13 +194,25 @@ fn show_tabs(app: &mut CadApp, ui: &mut egui::Ui, tabs: &[Tab], rows: Vec<Row>) 
         });
         return;
     }
-    let tab = tabs.get(current);
+    // LAMB (fork, T795): on a phone the columns scroll sideways by themselves.
+    if app.phone_layout() {
+        egui::ScrollArea::horizontal().id_salt("viewlist-table").auto_shrink([false, true]).show(ui, |ui| table(app, ui, tabs.get(current), &rows));
+    } else {
+        table(app, ui, tabs.get(current), &rows);
+    }
+}
+
+/// The header and the rows of one tab.
+fn table(app: &mut CadApp, ui: &mut egui::Ui, tab: Option<&Tab>, rows: &[Row]) {
+    let t = Tokens::get();
+    // A phone has no hover to show a cut name in full, so it gets more room there.
+    let min_label_w = if app.phone_layout() { PHONE_LABEL_W } else { 40.0 };
     let text_cols = tab.map_or(0, |t| t.text_columns.len()).max(rows.iter().map(|r| r.fields.len()).max().unwrap_or(0));
     let cols = tab.map_or(0, |t| t.icon_columns.len()).max(rows.iter().map(|r| r.cells.len()).max().unwrap_or(0));
     let fields_w = text_cols as f32 * TEXT_COL_W;
     let cells_w = cols as f32 * COL_W;
     if let Some(tab) = tab {
-        header(ui, tab, fields_w, cells_w);
+        header(ui, tab, if app.phone_layout() { min_label_w } else { 0.0 }, fields_w, cells_w);
     }
     let mut clicked = None;
     let mut cell_clicked = None;
@@ -201,7 +220,7 @@ fn show_tabs(app: &mut CadApp, ui: &mut egui::Ui, tabs: &[Tab], rows: Vec<Row>) 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(8.0);
-            let label_w = (ui.available_width() - 10.0 - cells_w - fields_w).max(40.0);
+            let label_w = (ui.available_width() - 10.0 - cells_w - fields_w).max(min_label_w);
             if row.heading {
                 let (r, _) = ui.allocate_exact_size(vec2(label_w + fields_w, ROW_H), Sense::hover());
                 ui.painter().text(egui::pos2(r.left() + 2.0, r.center().y), egui::Align2::LEFT_CENTER, &row.label, crate::theme::body(), t.text_dim);

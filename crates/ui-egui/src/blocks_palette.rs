@@ -850,7 +850,7 @@ pub fn section(app: &mut CadApp, ui: &mut egui::Ui) {
         }
     });
     if st.tab == Tab::Libraries {
-        libraries_bar(ui, &mut st, &mut act);
+        libraries_bar(app.phone_layout(), ui, &mut st, &mut act);
     }
     ui.horizontal(|ui| {
         ui.add_space(8.0);
@@ -899,7 +899,8 @@ pub fn section(app: &mut CadApp, ui: &mut egui::Ui) {
     // The panel scrolls when it is shorter than the gallery and the options together.
     let room = ui.available_height();
     let gallery_h = if room.is_finite() { (room - options_h).clamp(150.0, 600.0) } else { 260.0 };
-    egui::ScrollArea::vertical().id_salt("blocks-gallery").max_height(gallery_h).auto_shrink([false, false]).show(ui, |ui| {
+    let gallery_scroll = egui::ScrollArea::vertical().id_salt("blocks-gallery").max_height(gallery_h).auto_shrink([false, false]);
+    crate::phone::part(app.phone_layout(), ui, gallery_scroll, |ui| {
         if items.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(8.0);
@@ -1034,7 +1035,7 @@ fn short(path: &str) -> &str {
 }
 
 /// The library list with what manages it: add (picked or typed), refresh, remove.
-fn libraries_bar(ui: &mut egui::Ui, st: &mut State, act: &mut Option<Act>) {
+fn libraries_bar(phone: bool, ui: &mut egui::Ui, st: &mut State, act: &mut Option<Act>) {
     let t = crate::theme::Tokens::get();
     ui.horizontal(|ui| {
         ui.add_space(8.0);
@@ -1067,7 +1068,8 @@ fn libraries_bar(ui: &mut egui::Ui, st: &mut State, act: &mut Option<Act>) {
     if libs.is_empty() {
         return;
     }
-    egui::ScrollArea::vertical().id_salt("blocks-libraries").max_height(88.0).auto_shrink([false, true]).show(ui, |ui| {
+    let scroll = egui::ScrollArea::vertical().id_salt("blocks-libraries").max_height(88.0).auto_shrink([false, true]);
+    crate::phone::part(phone, ui, scroll, |ui| {
         for path in &libs {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);

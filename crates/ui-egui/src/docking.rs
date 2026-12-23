@@ -490,6 +490,28 @@ fn publish_visibility(app: &mut crate::CadApp, workspace: &Workspace) {
 
 pub fn command(app: &mut crate::CadApp, reset: bool, params: &Value) -> Result<Value, String> {
     let mut workspace = app.ui.docking.clone();
+    // LAMB (fork, T795): the phone layout shows the panel a command opens in place of the last one.
+    let phone = if reset { None } else { phone_request(app, params) };
+    if matches!(phone, Some((_, Panel::QuickCalc))) {
+        let message = crate::tl!("The calculator is not available in the phone layout.").to_string();
+        app.session.echo(message.clone());
+        return Err(message);
+    }
+    match phone {
+        Some((true, Panel::Canvas)) => app.dock.phone = None,
+        Some((true, panel)) if PHONE_PANELS.contains(&panel) => {
+            app.dock.phone = Some(panel);
+            app.dock.phone_reveal = true;
+        }
+        Some((false, panel)) if phone_shows(app, panel) => {
+            app.dock.phone = None;
+            // Opened from the row, it may have no place in the docks.
+            if !workspace.layout().contains(&panel) {
+                return Ok(json!({"docking": app.ui.docking}));
+            }
+        }
+        _ => {}
+    }
     if reset {
         workspace.replace(default_workspace());
     } else {
@@ -523,6 +545,10 @@ pub struct LiveDock {
     specs: Tracked<DockSpecs>,
     /// A panel opened from a menu or command, whose floating window comes to the front on the next frame.
     raise: Option<Panel>,
+    /// LAMB (fork, T795): the panel the phone layout shows over the drawing.
+    phone: Option<Panel>,
+    /// LAMB (fork, T795): a command opened it, so the phone's row scrolls to its button on the next frame.
+    phone_reveal: bool,
 }
 
 impl LiveDock {
@@ -701,6 +727,81 @@ pub fn show(app: &mut crate::CadApp, ui: &mut egui::Ui) {
     }
 }
 
+/// LAMB (fork, T795): the panels the phone's row opens, one at a time. The first three are the row's
+/// first buttons, before Canvas and Pan.
+const PHONE_PANELS: [Panel; 7] =
+    [Panel::ToolSets, Panel::Layers, Panel::Properties, Panel::Views, Panel::Blocks, Panel::ExternalRefs, Panel::PlotStyles];
+/// How tall the phone's panel gets.
+const PHONE_PANEL_H: f32 = 190.0;
+/// What it leaves of the drawing on a phone held sideways, with the line between them.
+const PHONE_CANVAS_H: f32 = 48.0;
+
+/// LAMB (fork, T795): whether the phone layout's panel is `panel`.
+pub(crate) fn phone_shows(app: &crate::CadApp, panel: Panel) -> bool {
+    app.dock.phone == Some(panel)
+}
+
+/// LAMB (fork, T795): what `ui.dock` parameters ask of the phone layout: a panel to open (`true`) or
+/// to close. `None` off the phone layout and for every other operation.
+fn phone_request(app: &crate::CadApp, params: &Value) -> Option<(bool, Panel)> {
+    if !app.phone_layout() {
+        return None;
+    }
+    let open = match params.get("operation")?.as_str()? {
+        "open" | "activate" => true,
+        "close" => false,
+        _ => return None,
+    };
+    Some((open, serde_json::from_value(params.get("panel")?.clone()).ok()?))
+}
+
+/// The phone layout's row of buttons over the drawing: it scrolls sideways where the screen is narrower.
+fn phone_row(app: &mut crate::CadApp, ui: &mut egui::Ui) {
+    let reveal = std::mem::take(&mut app.dock.phone_reveal);
+    let panel_button = |app: &mut crate::CadApp, ui: &mut egui::Ui, panel: Panel| {
+        // An app without a view list has no Views.
+        if panel == Panel::Views && !crate::viewlist::has_source() {
+            return;
+        }
+        let on = phone_shows(app, panel);
+        let label = if panel == Panel::ToolSets { crate::tl!("Tools") } else { crate::i18n::t(panel.label()) };
+        let button = ui.selectable_label(on, label);
+        if on && reveal {
+            button.scroll_to_me(None);
+        }
+        if button.clicked() {
+            // Tap an active category again to close it.
+            app.dock.phone = (!on).then_some(panel);
+        }
+    };
+    let (first, more) = PHONE_PANELS.split_at(3);
+    egui::ScrollArea::horizontal().id_salt("cadcraft-mobile-row").auto_shrink([false, true]).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for panel in first {
+                panel_button(app, ui, *panel);
+            }
+
+            if ui.button(crate::tl!("Canvas")).clicked() {
+                app.dock.phone = None;
+            }
+
+            // CADCRAFT_MOBILE_PAN_MODE
+            let pan_id = egui::Id::unique("cadcraft-mobile-pan-enabled");
+            let mut pan_enabled = ui.ctx().data(|d| d.get_temp::<bool>(pan_id).unwrap_or(false));
+
+            if ui.selectable_label(pan_enabled, crate::tl!("Pan")).clicked() {
+                pan_enabled = !pan_enabled;
+            }
+
+            ui.ctx().data_mut(|d| d.insert_temp(pan_id, pan_enabled));
+
+            for panel in more {
+                panel_button(app, ui, *panel);
+            }
+        });
+    });
+}
+
 /// Compact layout for phones, shown on any host when [`crate::CadApp::phone_layout`] is on.
 ///
 /// The desktop docking layout is kept intact. Mobile panels appear
@@ -708,54 +809,40 @@ pub fn show(app: &mut crate::CadApp, ui: &mut egui::Ui) {
 /// of the persisted desktop workspace.
 pub fn show_mobile(app: &mut crate::CadApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get();
-    let panel_id = egui::Id::unique("cadcraft-mobile-active-panel");
-
-    // 0 = canvas, 1 = tools, 2 = layers, 3 = properties.
-    let mut active = ui.ctx().data(|d| d.get_temp::<u8>(panel_id).unwrap_or(0));
     // LAMB (fork, T746): a cramped layout shows neither the row nor its panel; both come back with the room.
     let cramped = crate::phone::cramped(app, ui.ctx());
 
     if !cramped {
-        ui.horizontal(|ui| {
-            for (id, label) in [(1u8, "Tools"), (2u8, "Layers"), (3u8, "Properties")] {
-                if ui.selectable_label(active == id, label).clicked() {
-                    // Tap an active category again to close it.
-                    active = if active == id { 0 } else { id };
-                }
-            }
-
-            if ui.button("Canvas").clicked() {
-                active = 0;
-            }
-
-            // CADCRAFT_MOBILE_PAN_MODE
-            let pan_id = egui::Id::unique("cadcraft-mobile-pan-enabled");
-            let mut pan_enabled = ui.ctx().data(|d| d.get_temp::<bool>(pan_id).unwrap_or(false));
-
-            if ui.selectable_label(pan_enabled, "Pan").clicked() {
-                pan_enabled = !pan_enabled;
-            }
-
-            ui.ctx().data_mut(|d| d.insert_temp(pan_id, pan_enabled));
-        });
+        phone_row(app, ui);
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(panel_id, active));
-
-    if active != 0 && !cramped {
+    let active = app.dock.phone.filter(|panel| *panel != Panel::Views || crate::viewlist::has_source());
+    if let Some(panel) = active
+        && !cramped
+    {
         ui.separator();
 
-        egui::ScrollArea::vertical().id_salt("cadcraft-mobile-panel-scroll").max_height(190.0).auto_shrink([false, true]).show(
-            ui,
-            |ui| match active {
-                1 => crate::palettes::toolsets(app, ui),
-                2 => crate::palettes::layers_section(app, ui),
-                3 => {
-                    crate::shortcut_menus::palette(app, ui, crate::palettes::properties_section, crate::shortcut_menus::properties_entries);
+        // The panel is the only thing that scrolls down in it, so a finger anywhere on it reaches its end.
+        egui::ScrollArea::vertical()
+            .id_salt(("cadcraft-mobile-panel-scroll", panel))
+            .max_height(PHONE_PANEL_H.min(ui.available_height() - PHONE_CANVAS_H).max(0.0))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                match panel {
+                    Panel::ToolSets => crate::palettes::toolsets(app, ui),
+                    Panel::Layers => crate::palettes::layers_section(app, ui),
+                    Panel::Properties => {
+                        crate::shortcut_menus::palette(app, ui, crate::palettes::properties_section, crate::shortcut_menus::properties_entries);
+                    }
+                    Panel::Views => crate::viewlist::show(app, ui),
+                    Panel::Blocks => crate::blocks_palette::section(app, ui),
+                    Panel::ExternalRefs => crate::xrefs::section(app, ui),
+                    Panel::PlotStyles => crate::plotstyles::panel(app, ui),
+                    Panel::Canvas | Panel::QuickCalc | Panel::Scene3d | Panel::Assistant => {}
                 }
-                _ => {}
-            },
-        );
+                crate::phone::follow_focus(true, ui);
+            });
 
         ui.separator();
     }
