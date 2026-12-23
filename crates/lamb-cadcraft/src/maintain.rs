@@ -65,10 +65,11 @@
 //! [`install`] registers [`link_observer`] on a `Session`, so all of this lands in the command's own
 //! undo step. Out of scope: Tier 2 declarations.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use cadcraft_doc::{Drawing, EntityKind, Handle};
+use cadcraft_doc::{Drawing, Entity, EntityKind, Handle};
 use cadcraft_engine::Session;
 use cadcraft_engine::travel::SelBox;
 use cadcraft_geom::Vec2;
@@ -76,18 +77,17 @@ use lamb_core::derivation::linking::{find_auto_links, find_link_for_marker, link
 use lamb_core::derivation::markers::{
     Marker, MarkerShape, compute_link_markers_for_view, compute_markers_for_view, compute_seen_markers_for_vertical_view,
 };
-use lamb_core::derivation::read::ProjectRead;
-use lamb_core::derivation::read::{EntityRef, ViewKind};
+use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewKind, ViewRef, view_ref};
 use lamb_core::derivation::travel::{FaceTravel, SegmentMove, index_past_connectors, travel_segment_move, travel_turned_faces};
 use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, point_at_param, resolved_segments, virtual_corner_entries};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::{Point2, Polyline2};
-use lamb_core::model::{Actor, AnyView, Id, LineRole, LinkAnchor, LinkRecord, resolve_entity_role};
+use lamb_core::model::{Actor, AiOrigin, AnyView, DrawingLayer, Id, Level, LineRole, LinkAnchor, LinkRecord, ProjectDefaults, resolve_entity_role};
 
-use crate::convert::from_polyline;
+use crate::convert::{apply_corners, from_polyline, to_polyline};
 use crate::overlays::{marker_radius_at, semi_axes, view_of};
 use crate::project::DrawingProject;
-use crate::schema::{SchemaError, UnlinkedPair, read_document, read_entity_data, set_entity_data, write_document};
+use crate::schema::{LambDocument, SchemaError, UnlinkedPair, read_document, read_entity_data, set_entity_data, write_document};
 
 /// What [`maintain_links`] changed, as link ids.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -325,53 +325,12 @@ fn travel(before_entities: &EntityMap, after: &mut Drawing, travel_set: &[Id], r
     let travels = {
         let p = DrawingProject::new(after)?;
         let after_entities = entity_map(&p);
-        let pair = |id: &Id| match (before_entities.get(id), after_entities.get(id)) {
+        let pair = |id: Id| match (before_entities.get(&id), after_entities.get(&id)) {
             (Some((bv, Some(bp))), Some((av, Some(ap)))) if bv == av => Some((bp, ap)),
             _ => None,
         };
-        let changed = |id: Id| pair(&id).is_none_or(|(b, a)| b != a);
-        let mut moves: Vec<SegmentMove> = Vec::new();
-        let mut turned: Vec<(Id, usize)> = Vec::new();
-        let mut arcs: Vec<(&LinkRecord, &LinkAnchor, &LinkAnchor, Point2)> = Vec::new();
-        for link in p.document().links.iter().filter(|l| travel_set.contains(&l.id)) {
-            for (mine, other) in [(&link.a, &link.b), (&link.b, &link.a)] {
-                let Some((bp, ap)) = pair(&mine.entity_id).filter(|(b, a)| b != a && !is_reordered(b, a)) else { continue };
-                let at = (mine.entity_id, mine.segment_index);
-                let translated = is_translation(bp, ap, mine.segment_index);
-                if !translated && relined(bp, ap, mine.segment_index) {
-                    if !turned.contains(&at) {
-                        turned.push(at);
-                    }
-                    continue;
-                }
-                let Some(delta) = similarity_delta(bp, ap, mine.segment_index, mine.segment_param) else { continue };
-                if !translated {
-                    if ap.segments.get(mine.segment_index).is_some_and(|s| is_arc(s.bulge)) {
-                        arcs.push((link, mine, other, delta));
-                    }
-                } else if !moves.iter().any(|m| (m.entity_id, m.segment_index) == at) {
-                    moves.push(SegmentMove { entity_id: mine.entity_id, segment_index: mine.segment_index, delta });
-                }
-            }
-        }
-        let walk = travel_turned_faces(&p, &moves, &turned, |id| travel_set.contains(&id), changed);
-        report.held = walk.held.len();
-        let mut travels = walk.moved;
-        for (link, mine, other, delta) in arcs {
-            // An unaccepted AI line is the sweep's to move (`crate::sweeps`); travelling it would
-            // read as a user edit and accept it by divergence.
-            if changed(other.entity_id)
-                || travels.iter().any(|t| t.entity_id == other.entity_id)
-                || p.entity(other.entity_id).is_some_and(|e| is_proposal(&e))
-            {
-                continue;
-            }
-            let Some(view_id) = p.entity_view_id(other.entity_id) else { continue };
-            let Some(t) = travel_segment_move(&p, link, mine, delta).map_err(derivation_error)? else { continue };
-            let lines = usize::from(pair(&t.entity_id).is_some_and(|(_, now)| *now != t.geometry));
-            let unreachable = t.unreachable.into_iter().collect();
-            travels.push(FaceTravel { entity_id: t.entity_id, view_id, geometry: t.geometry, lines, unreachable, inserted: t.inserted });
-        }
+        let (travels, held) = travels_of(&p, &pair, travel_set)?;
+        report.held = held;
         travels
     };
     for t in &travels {
@@ -385,20 +344,212 @@ fn travel(before_entities: &EntityMap, after: &mut Drawing, travel_set: &[Id], r
     apply_travels(after, &travels)
 }
 
-/// The lines that travel when `moved` (each object as the command would leave it) is applied to `d`:
-/// their views and new geometry, by the same steps as the command's own maintenance up to step 0.
-pub(crate) fn preview_travel(d: &Drawing, moved: &[(Handle, EntityKind)], travel_set: &[Id]) -> Result<Vec<(Id, Polyline2)>, SchemaError> {
-    let before = entity_map(&DrawingProject::new(d)?);
-    let mut after = d.clone();
-    for (h, kind) in moved {
-        after.modify_entity(*h, |e| e.kind = kind.clone()).map_err(|e| derivation_error(e.to_string()))?;
+/// What [`travel`] moves in `p`, the project after the command, and how many segments it held. `pair`
+/// is an entity's polyline before and after the command: `None` when it has none on either side, or
+/// is in another view.
+fn travels_of<'x>(
+    p: &impl ProjectRead,
+    pair: &impl Fn(Id) -> Option<(&'x Polyline2, &'x Polyline2)>,
+    travel_set: &[Id],
+) -> Result<(Vec<FaceTravel>, usize), SchemaError> {
+    let travel_set: BTreeSet<Id> = travel_set.iter().copied().collect();
+    let changed = |id: Id| pair(id).is_none_or(|(b, a)| b != a);
+    let mut moves: Vec<SegmentMove> = Vec::new();
+    let mut turned: Vec<(Id, usize)> = Vec::new();
+    let mut arcs: Vec<(&LinkRecord, &LinkAnchor, &LinkAnchor, Point2)> = Vec::new();
+    for link in p.links().filter(|l| travel_set.contains(&l.id)) {
+        for (mine, other) in [(&link.a, &link.b), (&link.b, &link.a)] {
+            let Some((bp, ap)) = pair(mine.entity_id).filter(|(b, a)| b != a && !is_reordered(b, a)) else { continue };
+            let at = (mine.entity_id, mine.segment_index);
+            let translated = is_translation(bp, ap, mine.segment_index);
+            if !translated && relined(bp, ap, mine.segment_index) {
+                if !turned.contains(&at) {
+                    turned.push(at);
+                }
+                continue;
+            }
+            let Some(delta) = similarity_delta(bp, ap, mine.segment_index, mine.segment_param) else { continue };
+            if !translated {
+                if ap.segments.get(mine.segment_index).is_some_and(|s| is_arc(s.bulge)) {
+                    arcs.push((link, mine, other, delta));
+                }
+            } else if !moves.iter().any(|m| (m.entity_id, m.segment_index) == at) {
+                moves.push(SegmentMove { entity_id: mine.entity_id, segment_index: mine.segment_index, delta });
+            }
+        }
     }
-    crate::corners::maintain_corners(d, &mut after)?;
-    let mut report = MaintenanceReport::default();
-    travel(&before, &mut after, travel_set, &mut report)?;
-    let p = DrawingProject::new(&after)?;
-    let line = |id: &Id| Some((p.entity_view_id(*id)?, p.entity(*id)?.polyline?.into_owned()));
-    Ok(report.travelled.iter().filter_map(line).collect())
+    let walk = travel_turned_faces(p, &moves, &turned, |id| travel_set.contains(&id), changed);
+    let held = walk.held.len();
+    let mut travels = walk.moved;
+    for (link, mine, other, delta) in arcs {
+        // An unaccepted AI line is the sweep's to move (`crate::sweeps`); travelling it would
+        // read as a user edit and accept it by divergence.
+        if changed(other.entity_id)
+            || travels.iter().any(|t| t.entity_id == other.entity_id)
+            || p.entity(other.entity_id).is_some_and(|e| is_proposal(&e))
+        {
+            continue;
+        }
+        let Some(view_id) = p.entity_view_id(other.entity_id) else { continue };
+        let Some(t) = travel_segment_move(p, link, mine, delta).map_err(derivation_error)? else { continue };
+        let lines = usize::from(pair(t.entity_id).is_some_and(|(_, now)| *now != t.geometry));
+        let unreachable = t.unreachable.into_iter().collect();
+        travels.push(FaceTravel { entity_id: t.entity_id, view_id, geometry: t.geometry, lines, unreachable, inserted: t.inserted });
+    }
+    Ok((travels, held))
+}
+
+/// A drawing as it is before the running command, parsed once and kept from one cursor move to the
+/// next (LAMB T782).
+pub(crate) struct Before {
+    uid: u64,
+    revision: u64,
+    /// While this is held no other drawing takes the address, and an edit of this one leaves it.
+    drawing: Weak<Drawing>,
+    doc: LambDocument,
+    layers: Vec<DrawingLayer>,
+    /// Each view's entities, in the document's order.
+    views: Vec<(Id, Vec<Kept>)>,
+    /// Entity id -> its place in `views`.
+    at: BTreeMap<Id, (usize, usize)>,
+}
+
+/// An [`EntityRef`] that owns what it names.
+struct Kept {
+    id: Id,
+    role: LineRole,
+    layer: String,
+    polyline: Option<Polyline2>,
+    ai_origin: Option<AiOrigin>,
+}
+
+impl Before {
+    pub(crate) fn new(uid: u64, revision: u64, drawing: &Arc<Drawing>) -> Result<Self, SchemaError> {
+        let p = DrawingProject::new(drawing)?;
+        let keep = |e: EntityRef<'_>| Kept {
+            id: e.id,
+            role: e.role,
+            layer: e.layer_id.to_owned(),
+            polyline: e.polyline.map(Cow::into_owned),
+            ai_origin: e.ai_origin.cloned(),
+        };
+        let views: Vec<(Id, Vec<Kept>)> = p.views().map(|v| (v.id, p.entities(v.id).map(keep).collect())).collect();
+        let places = views.iter().enumerate().flat_map(|(v, (_, es))| es.iter().enumerate().map(move |(i, e)| (e.id, (v, i))));
+        let at = places.collect();
+        let (doc, layers) = (p.document().clone(), p.layers().to_vec());
+        Ok(Before { uid, revision, drawing: Arc::downgrade(drawing), doc, layers, views, at })
+    }
+
+    /// It was read from this state of this drawing.
+    pub(crate) fn is_of(&self, uid: u64, revision: u64, drawing: &Arc<Drawing>) -> bool {
+        self.uid == uid && self.revision == revision && std::ptr::eq(self.drawing.as_ptr(), Arc::as_ptr(drawing))
+    }
+
+    fn polyline(&self, id: Id) -> Option<&Polyline2> {
+        let (view, i) = *self.at.get(&id)?;
+        self.views.get(view)?.1.get(i)?.polyline.as_ref()
+    }
+}
+
+/// [`Before`] with the polylines a pick at the cursor would change.
+struct Moved<'a> {
+    before: &'a Before,
+    changed: BTreeMap<Id, Option<Polyline2>>,
+}
+
+impl ProjectRead for Moved<'_> {
+    fn views(&self) -> impl Iterator<Item = ViewRef<'_>> {
+        self.before.doc.views.iter().map(view_ref)
+    }
+
+    fn entities(&self, view: Id) -> impl Iterator<Item = EntityRef<'_>> {
+        self.before.views.iter().filter(move |(id, _)| *id == view).flat_map(|(_, es)| es).map(move |e| EntityRef {
+            id: e.id,
+            view_id: view,
+            role: e.role,
+            layer_id: &e.layer,
+            polyline: self.changed.get(&e.id).unwrap_or(&e.polyline).as_ref().map(Cow::Borrowed),
+            ai_origin: e.ai_origin.as_ref(),
+        })
+    }
+
+    fn links(&self) -> impl Iterator<Item = &LinkRecord> {
+        self.before.doc.links.iter()
+    }
+
+    fn layers(&self) -> &[DrawingLayer] {
+        &self.before.layers
+    }
+
+    fn level(&self, id: Id) -> Option<&Level> {
+        self.before.doc.levels.iter().find(|l| l.id == id)
+    }
+
+    fn defaults(&self) -> &ProjectDefaults {
+        &self.before.doc.defaults
+    }
+
+    fn suppressed_proposals(&self) -> &[String] {
+        &self.before.doc.suppressed_proposals
+    }
+}
+
+/// `e`'s polyline as [`DrawingProject`] reads it.
+fn polyline_of(e: &Entity) -> Result<Option<Polyline2>, SchemaError> {
+    let corners = read_entity_data(&e.common)?.corners;
+    Ok(to_polyline(e).ok().map(|c| {
+        let mut p = c.polyline;
+        apply_corners(&mut p, &corners);
+        p
+    }))
+}
+
+/// Object `h` of `d` as the command would leave it, its virtual corners kept on their vertices.
+fn as_moved(d: &Drawing, h: Handle, kind: &EntityKind) -> Result<Entity, SchemaError> {
+    let missing = || derivation_error(format!("no object {}", h.hex()));
+    let was = d.entity(h).ok_or_else(missing)?;
+    let mut now = Entity::clone(was);
+    now.kind = kind.clone();
+    if read_entity_data(&was.common)?.corners.is_empty() {
+        return Ok(now);
+    }
+    let alone = |e: &Entity| {
+        let mut d = Drawing::new_metric();
+        d.model.push(e.clone());
+        d
+    };
+    let mut after = alone(&now);
+    crate::corners::maintain_corners(&alone(was), &mut after)?;
+    Ok(Entity::clone(after.entity(h).ok_or_else(missing)?))
+}
+
+/// The lines that travel when `moved` (each object as the command would leave it) is applied to `d`,
+/// which `before` was read from: their views and new geometry, by the same steps as the command's own
+/// maintenance up to step 0.
+pub(crate) fn preview_travel(
+    before: &Before,
+    d: &Drawing,
+    moved: &[(Handle, EntityKind)],
+    travel_set: &[Id],
+) -> Result<Vec<(Id, Polyline2)>, SchemaError> {
+    let mut after = Moved { before, changed: BTreeMap::new() };
+    for (h, kind) in moved {
+        after.changed.insert(Id(h.0), polyline_of(&as_moved(d, *h, kind)?)?);
+    }
+    let pair = |id: Id| {
+        let was = before.polyline(id)?;
+        Some((was, after.changed.get(&id).map_or(Some(was), Option::as_ref)?))
+    };
+    let (travels, _) = travels_of(&after, &pair, travel_set)?;
+    let mut lines = Vec::new();
+    for t in travels.iter().filter(|t| t.lines > 0) {
+        // Read back as written, so the preview is the line the pick stores.
+        let Some(e) = d.entity(Handle(t.entity_id.0)) else { continue };
+        let mut e = Entity::clone(e);
+        redraw(&mut e, &t.geometry)?;
+        lines.extend(polyline_of(&e)?.map(|p| (t.view_id, p)));
+    }
+    Ok(lines)
 }
 
 /// Writes every travelled entity's geometry and keeps the links on them true: ends past an inserted
@@ -488,28 +639,23 @@ fn shift_past_connectors(after: &mut Drawing, shifts: &[(Id, Vec<usize>)]) -> Re
     Ok(())
 }
 
-/// Writes each travelled partner's new geometry into `after`, keeping the entity's handle, layer
-/// and `ext`; an LWPOLYLINE's corner tags are re-derived from the new geometry.
+/// Gives `e` a travelled geometry, keeping its handle, layer and `ext`; an LWPOLYLINE's corner tags
+/// are re-derived with it, so `ext` never disagrees with what was written.
+fn redraw(e: &mut Entity, geometry: &Polyline2) -> Result<(), SchemaError> {
+    let (kind, _) = from_polyline(geometry);
+    let corners = if matches!(kind, EntityKind::LwPolyline(_)) { virtual_corner_entries(geometry) } else { Vec::new() };
+    e.kind = kind;
+    let mut data = read_entity_data(&e.common)?;
+    data.corners = corners;
+    set_entity_data(&mut e.common, &data)
+}
+
+/// Writes each travelled partner's new geometry into `after` ([`redraw`]).
 fn write_travelled(after: &mut Drawing, writes: &[(Id, Polyline2)]) -> Result<(), SchemaError> {
     for (id, geometry) in writes {
-        let (kind, _) = from_polyline(geometry);
-        // The corner tags go with the geometry, so `ext` never disagrees with what was written.
-        let corners = if matches!(kind, EntityKind::LwPolyline(_)) { virtual_corner_entries(geometry) } else { Vec::new() };
-        let mut err = None;
-        after
-            .modify_entity(Handle(id.0), |e| {
-                e.kind = kind;
-                err = read_entity_data(&e.common)
-                    .and_then(|mut data| {
-                        data.corners = corners;
-                        set_entity_data(&mut e.common, &data)
-                    })
-                    .err();
-            })
-            .map_err(|e| derivation_error(e.to_string()))?;
-        if let Some(e) = err {
-            return Err(e);
-        }
+        let mut done = Ok(());
+        after.modify_entity(Handle(id.0), |e| done = redraw(e, geometry)).map_err(|e| derivation_error(e.to_string()))?;
+        done?;
     }
     Ok(())
 }
@@ -973,7 +1119,11 @@ pub fn travel_box_observer(s: &mut Session, handles: &[Handle], bx: Option<SelBo
             }
         }
     }
+    let any = !travel.is_empty();
     s.set_travel(travel);
+    if any {
+        crate::viewpick::prepare(s);
+    }
 }
 
 /// Whether `bx` takes marker `m` drawn at radius `r`: a crossing box that touches it (its outline or

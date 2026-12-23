@@ -17,9 +17,10 @@
 //!
 //! While a linked line is being placed, the engine's moved observer mirrors the lines that would
 //! travel with it into [`following`], and the overlay provider draws each in its own view
-//! (LAMB T756).
+//! (LAMB T756). What does not depend on the cursor is worked out once, as the circles are picked
+//! ([`prepare`]), and let go when the command ends (LAMB T782).
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cadcraft_doc::{EntityKind, Handle, Space};
 use cadcraft_engine::Session;
@@ -31,7 +32,7 @@ use lamb_core::geometry::Polyline2;
 use lamb_core::geometry::point::Point2;
 use lamb_core::model::Id;
 
-use crate::maintain::{marker_measure, preview_travel};
+use crate::maintain::{Before, marker_measure, preview_travel};
 use crate::overlays::{marker_radius_at, view_id, view_of};
 use crate::schema::view_block_name;
 
@@ -104,7 +105,11 @@ fn toggle_travel_link(s: &mut Session, p: Vec2, aperture: f64) -> bool {
         travel.push(link.0);
         "Link travels"
     };
+    let any = !travel.is_empty();
     s.set_travel(travel);
+    if any {
+        prepare(s);
+    }
     s.echo(msg.to_string());
     true
 }
@@ -148,9 +153,13 @@ pub(crate) fn highlighted() -> Option<Id> {
 /// The selection's travel set, mirrored out of the engine for the overlay provider.
 static TRAVEL: Mutex<Vec<Id>> = Mutex::new(Vec::new());
 
-/// The engine's travel observer: mirror the set and redraw the overlays.
+/// The engine's travel observer: mirror the set and redraw the overlays. With nothing to travel there
+/// is nothing to preview.
 fn mirror_travel(ids: &[u64]) {
     *TRAVEL.lock().unwrap_or_else(PoisonError::into_inner) = ids.iter().copied().map(Id).collect();
+    if ids.is_empty() {
+        let_go();
+    }
     cadcraft_render::bump_overlays();
 }
 
@@ -159,24 +168,57 @@ pub(crate) fn travelling() -> Vec<Id> {
     TRAVEL.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The active drawing as it is before the running command.
+static BEFORE: Mutex<Option<Arc<Before>>> = Mutex::new(None);
+
+/// The active drawing read for the preview: the kept reading while the drawing is the same.
+fn before(s: &Session) -> Option<Arc<Before>> {
+    let st = s.state().ok()?;
+    let mut kept = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(b) = kept.as_ref().filter(|b| b.is_of(st.uid, st.revision, &st.doc)) {
+        return Some(b.clone());
+    }
+    *kept = Before::new(st.uid, st.revision, &st.doc).ok().map(Arc::new);
+    crate::overlays::keep_base(Arc::downgrade(&st.doc));
+    kept.clone()
+}
+
+/// Get ready to preview what travels, so the first cursor move costs no more than the next.
+pub(crate) fn prepare(s: &Session) {
+    before(s);
+}
+
+fn let_go() {
+    *BEFORE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    crate::overlays::drop_base();
+}
+
 /// The lines that would travel with what the running command moves, each with its view, mirrored out
 /// of the engine for the overlay provider.
-static FOLLOWING: Mutex<Vec<(Id, Polyline2)>> = Mutex::new(Vec::new());
+struct Following {
+    lines: Vec<(Id, Polyline2)>,
+    /// How many of [`cadcraft_render::overlays_generation`]'s bumps were for these lines alone.
+    bumps: u64,
+}
+
+static FOLLOWING: Mutex<Following> = Mutex::new(Following { lines: Vec::new(), bumps: 0 });
 
 /// The engine's moved observer: work out what travels, and redraw the overlays when that changed. A
 /// failure previews nothing; the command's own maintenance reports it.
 fn mirror_moved(s: &Session, moved: &[(Handle, EntityKind)]) {
-    let lines = match s.doc() {
-        Ok(d) if !moved.is_empty() => {
-            let travel: Vec<Id> = s.travel().into_iter().map(Id).collect();
-            preview_travel(d, moved, &travel).unwrap_or_default()
-        }
-        _ => Vec::new(),
+    let lines = if moved.is_empty() {
+        let_go();
+        Vec::new()
+    } else {
+        let travel: Vec<Id> = s.travel().into_iter().map(Id).collect();
+        let read = before(s).zip(s.doc().ok());
+        read.and_then(|(b, d)| preview_travel(&b, d, moved, &travel).ok()).unwrap_or_default()
     };
     let mut following = FOLLOWING.lock().unwrap_or_else(PoisonError::into_inner);
-    if *following != lines {
-        *following = lines;
-        drop(following);
+    if following.lines != lines {
+        following.lines = lines;
+        following.bumps = following.bumps.wrapping_add(1);
+        // Under the lock: [`base_generation`] sees both counts move or neither.
         cadcraft_render::bump_overlays();
     }
 }
@@ -184,7 +226,14 @@ fn mirror_moved(s: &Session, moved: &[(Handle, EntityKind)]) {
 /// The lines of `view` that would travel with what the running command moves, as they would end up.
 pub(crate) fn following(view: Id) -> Vec<Polyline2> {
     let all = FOLLOWING.lock().unwrap_or_else(PoisonError::into_inner);
-    all.iter().filter(|(v, _)| *v == view).map(|(_, line)| line.clone()).collect()
+    all.lines.iter().filter(|(v, _)| *v == view).map(|(_, line)| line.clone()).collect()
+}
+
+/// [`cadcraft_render::overlays_generation`] without the bumps the following lines made: it moves when
+/// anything else an overlay shows may have changed.
+pub(crate) fn base_generation() -> u64 {
+    let following = FOLLOWING.lock().unwrap_or_else(PoisonError::into_inner);
+    cadcraft_render::overlays_generation().wrapping_sub(following.bumps)
 }
 
 /// Register [`idle_pick`] as the engine's idle-pick hook, [`mirror_pick`] as its picked-object

@@ -6,7 +6,7 @@
 //! ([`crate::asmview::draw`]: what the assembly plan does not lay, in grey). Any other space, and
 //! any error reading the LAMB slots or deriving, gives nothing.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError, Weak};
 
 use cadcraft_color::Rgb;
 use cadcraft_doc::{Drawing, Entity, Handle, Space};
@@ -113,7 +113,7 @@ fn crossing_span(d: &Drawing, dp: &DrawingProject<'_>, space: &Space, id: Id, f:
 }
 
 /// The arrows and names of a section crossing this one, as its cut symbol has in a plan, at both
-/// ends of `span`; the line itself is [`lamb_overlay`]'s.
+/// ends of `span`; the line itself is [`base`]'s.
 fn crossing_ends(d: &Drawing, c: &VerticalCutLineOverlay, span: (f64, f64), color: Rgb, f: f64, opts: &Options) -> DisplayList {
     let end = |y: f64| Vec3::new(c.local_x, y, 0.0);
     let half_name = 0.5 * CUT_TEXT_MM * f * c.name.chars().count() as f64;
@@ -136,7 +136,112 @@ fn crossing_ends(d: &Drawing, c: &VerticalCutLineOverlay, span: (f64, f64), colo
     list
 }
 
-/// The overlay provider: the edited view's underlay ([`underlay`], drawn first, pale), its layer
+/// Everything LAMB draws over a view: its [`base`] and, on screen, last, the lines that would follow
+/// the one being placed ([`follow_list`]).
+pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
+    let mut list = base(d, space, opts);
+    if opts.min_dash > 0.0 {
+        append_list(&mut list, follow_list(d, space, opts));
+    }
+    list
+}
+
+/// The lines that would follow the one being placed ([`crate::viewpick::following`]). A provider of its
+/// own, since only these change with the cursor. Registered providers are never plotted, so it asks
+/// nothing of `opts`.
+fn follow_list(_: &Drawing, space: &Space, _: &Options) -> DisplayList {
+    let mut list = DisplayList::default();
+    let Some(id) = view_id(space) else { return list };
+    for line in crate::viewpick::following(id) {
+        let pts = crate::layerhatch::flattened(&line);
+        for p in &pts {
+            list.bounds.add(*p);
+        }
+        push(&mut list, Handle(0), MARKER_COLOR, Kind::Polyline, &pts);
+    }
+    list
+}
+
+/// The [`base`] lists of the drawing a preview runs in (LAMB T782).
+struct KeptBase {
+    /// While this is held no other drawing takes the address, and an edit of this one leaves it.
+    drawing: Weak<Drawing>,
+    /// [`crate::viewpick::base_generation`] the lists were built at.
+    generation: u64,
+    lists: Vec<(Space, Options, DisplayList)>,
+}
+
+static KEPT_BASE: Mutex<Option<KeptBase>> = Mutex::new(None);
+
+/// More than this many view heights and spaces in one command: the oldest goes.
+const MAX_KEPT: usize = 16;
+
+/// Keep the base lists of `drawing` from now on, until [`drop_base`].
+pub(crate) fn keep_base(drawing: Weak<Drawing>) {
+    let mut kept = KEPT_BASE.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.as_ref().is_none_or(|k| !k.drawing.ptr_eq(&drawing)) {
+        *kept = Some(KeptBase { drawing, generation: 0, lists: Vec::new() });
+    }
+}
+
+pub(crate) fn drop_base() {
+    *KEPT_BASE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The two ask for the same list. One with a plot style table or a cancel flag is never the same.
+fn same_options(a: &Options, b: &Options) -> bool {
+    // Every field named: a new one has to be decided on here.
+    let Options {
+        tolerance,
+        min_dash,
+        text,
+        linetypes,
+        fill,
+        lineweights,
+        view_height,
+        plot_style_table,
+        view,
+        skip_viewport,
+        transparency,
+        on_screen,
+        cancel,
+    } = a;
+    let plain = plot_style_table.is_none() && b.plot_style_table.is_none() && cancel.is_none() && b.cancel.is_none();
+    plain
+        && (*tolerance, *min_dash, *view_height) == (b.tolerance, b.min_dash, b.view_height)
+        && (*text, *linetypes, *fill, *lineweights) == (b.text, b.linetypes, b.fill, b.lineweights)
+        && (*transparency, *on_screen) == (b.transparency, b.on_screen)
+        && *view == b.view
+        && *skip_viewport == b.skip_viewport
+}
+
+/// The provider of [`base`]: the kept list where a preview runs and nothing it shows has changed.
+fn kept_base(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
+    let generation = crate::viewpick::base_generation();
+    let of_d = |k: &KeptBase| std::ptr::eq(k.drawing.as_ptr(), d);
+    {
+        let kept = KEPT_BASE.lock().unwrap_or_else(PoisonError::into_inner);
+        let hit = kept.as_ref().filter(|k| of_d(k) && k.generation == generation);
+        if let Some((_, _, list)) = hit.and_then(|k| k.lists.iter().find(|(s, o, _)| s == space && same_options(o, opts))) {
+            return list.clone();
+        }
+    }
+    let list = base(d, space, opts);
+    let mut kept = KEPT_BASE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(k) = kept.as_mut().filter(|k| of_d(k)) {
+        if k.generation != generation {
+            k.generation = generation;
+            k.lists.clear();
+        }
+        if k.lists.len() >= MAX_KEPT {
+            k.lists.remove(0);
+        }
+        k.lists.push((space.clone(), opts.clone(), list.clone()));
+    }
+    list
+}
+
+/// The overlay of a view without the lines following the cursor: the edited view's underlay ([`underlay`], drawn first, pale), its layer
 /// hatch fills ([`crate::layerhatch::draw`], at least 50 % transparent), its generated
 /// annotation ([`crate::annotations::draw`]: cut symbols or level lines), its halos
 /// ([`halo`]: RESOLVE's attention, unaccepted AI lines' glow), the selected detail tag's walls and
@@ -145,9 +250,8 @@ fn crossing_ends(d: &Drawing, c: &VerticalCutLineOverlay, span: (f64, f64), colo
 /// of each repeat's members at its pitch), its outside points ([`crate::outside::draw`]), an assembly block's ghost ([`crate::asmview::draw`]),
 /// then its markers, cut lines (in a section also the other sections crossing it, each a vertical
 /// line with its name and gaze arrow at both ends, LAMB T765) and the datum planes of other views that cross it, in its block's
-/// coordinates; on screen, last, the lines that would follow the one being placed
-/// ([`crate::viewpick::following`]).
-pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
+/// coordinates.
+fn base(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
     let mut list = underlay::draw(d, space, opts);
     append_list(&mut list, crate::layerhatch::draw(d, space, opts));
     append_list(&mut list, crate::annotations::draw(d, space, opts));
@@ -232,15 +336,6 @@ pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
             push(&mut list, handle, DATUM_LINE_COLOR, Kind::Polyline, &[from, to]);
         }
     }
-    if opts.min_dash > 0.0 {
-        for line in crate::viewpick::following(id) {
-            let pts = crate::layerhatch::flattened(&line);
-            for p in &pts {
-                list.bounds.add(*p);
-            }
-            push(&mut list, Handle(0), MARKER_COLOR, Kind::Polyline, &pts);
-        }
-    }
     list
 }
 
@@ -277,13 +372,14 @@ pub fn lamb_snaps(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmod
     hits
 }
 
-/// Register [`lamb_overlay`], [`lamb_snaps`], the underlay's extents, the pane relations ([`crate::panes`]) and the
+/// Register [`lamb_overlay`]'s two halves, [`lamb_snaps`], the underlay's extents, the pane relations ([`crate::panes`]) and the
 /// virtual corner hook ([`crate::fillet`]) with CADCraft's process-global registries. Only the first call registers; later calls return its
 /// result.
 pub fn register_providers() -> Result<(), &'static str> {
     static DONE: OnceLock<Result<(), &'static str>> = OnceLock::new();
     *DONE.get_or_init(|| {
-        register_overlay_provider(lamb_overlay)?;
+        register_overlay_provider(kept_base)?;
+        register_overlay_provider(follow_list)?;
         register_snap_provider(lamb_snaps)?;
         cadcraft_engine::extents_ext::register_extents_source(underlay::extents)?;
         crate::panes::register()?;
