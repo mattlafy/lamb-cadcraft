@@ -2,7 +2,7 @@
 //! `viewport2d/referenceViews.ts` (`findEligibleReferenceViews`, `findReferenceViewId`; the fork's
 //! rule is by visible cut line, LAMB T602) and `ReferenceView.tsx`'s `splitOrientationFor`.
 
-use super::markers::{compute_cut_lines_for_view, compute_plan_cut_lines_for_view};
+use super::markers::{compute_cut_lines_for_view, compute_plan_cut_lines_for_view, compute_vertical_cut_lines_for_view};
 use super::read::{ProjectRead, ViewKind};
 use crate::model::Id;
 
@@ -17,8 +17,9 @@ pub enum SplitOrientation {
 /// Every view the reference pane may show beside `main`: exactly those whose cut line is drawn in
 /// it. For a placed plan, the placed vertical views [`compute_cut_lines_for_view`] draws, whichever
 /// plan hosts them, its own first; for a placed vertical view, the placed plans
-/// [`compute_plan_cut_lines_for_view`] draws, its host first. Each group is in document order.
-/// Never plan with plan or vertical with vertical. A vertical view whose host is missing or
+/// [`compute_plan_cut_lines_for_view`] draws, its host first, then the vertical views
+/// [`compute_vertical_cut_lines_for_view`] draws because their cuts cross its own (LAMB T765).
+/// Each group is in document order. Never plan with plan or parallel sections. A vertical view whose host is missing or
 /// unplaced has no cut line in any plan, so it has none either; nor has a detail, an unplaced or an
 /// unknown `main`. This is the one place the rule lives.
 pub fn find_eligible_reference_views(p: &impl ProjectRead, main: Id) -> Vec<Id> {
@@ -30,7 +31,9 @@ pub fn find_eligible_reference_views(p: &impl ProjectRead, main: Id) -> Vec<Id> 
         }
         ViewKind::Vertical => {
             let Some(host) = m.host_view_id().and_then(|h| p.view(h)).filter(|h| h.placement.is_some()) else { return Vec::new() };
-            (compute_plan_cut_lines_for_view(p, main).into_iter().map(|c| c.source_view_id).collect(), vec![host.id])
+            let plans = compute_plan_cut_lines_for_view(p, main).into_iter().map(|c| c.source_view_id);
+            let crossing = compute_vertical_cut_lines_for_view(p, main).into_iter().map(|c| c.source_view_id);
+            (plans.chain(crossing).collect(), vec![host.id])
         }
         ViewKind::Detail => return Vec::new(),
     };
@@ -64,7 +67,11 @@ mod tests {
     }
 
     fn section(id: u64, host: Option<u64>) -> AnyView {
-        let cut = line2(Point2 { x: 0.0, y: 0.0 }, Point2 { x: 1000.0, y: 0.0 });
+        section_along(id, host, (0.0, 0.0), (1000.0, 0.0))
+    }
+
+    fn section_along(id: u64, host: Option<u64>, a: (f64, f64), b: (f64, f64)) -> AnyView {
+        let cut = line2(Point2 { x: a.0, y: a.1 }, Point2 { x: b.0, y: b.1 });
         let placement = host.map(|h| Placement::Vertical { cut_line: cut, host_view_id: Id(h), transform: IDENTITY_TRANSFORM, flipped: None });
         AnyView::Vertical(VerticalView { id: Id(id), name: format!("S{id}"), intent: VerticalIntent::Section, entities: Vec::new(), placement })
     }
@@ -88,6 +95,24 @@ mod tests {
         let p = project(vec![plan(11, true), section(20, Some(10)), plan(10, true), section(21, Some(10)), plan(12, false)]);
         assert_eq!(find_eligible_reference_views(&p, Id(20)), [Id(10), Id(11)]);
         assert_eq!(find_reference_view_id(&p, Id(21)), Some(Id(10)));
+    }
+
+    #[test]
+    fn crossing_sections_offer_each_other_after_the_plans_and_parallel_ones_do_not() {
+        let p = project(vec![
+            section_along(23, Some(11), (500.0, -500.0), (500.0, 500.0)),
+            section(20, Some(10)),
+            plan(11, true),
+            section(21, Some(10)),
+            plan(10, true),
+            section_along(22, Some(10), (200.0, 0.0), (200.0, 900.0)),
+            section_along(24, Some(10), (700.0, 100.0), (700.0, 900.0)),
+        ]);
+        assert_eq!(find_eligible_reference_views(&p, Id(20)), [Id(10), Id(11), Id(23), Id(22)], "not 21 (parallel) nor 24 (short of it)");
+        assert_eq!(find_eligible_reference_views(&p, Id(23)), [Id(11), Id(10), Id(20), Id(21)]);
+        assert_eq!(find_eligible_reference_views(&p, Id(24)), [Id(10), Id(11)]);
+        assert_eq!(find_reference_view_id(&p, Id(20)), Some(Id(10)), "the host stays the default");
+        assert_eq!(split_orientation_for(&p, Id(20), Id(23)), SplitOrientation::Vertical);
     }
 
     #[test]

@@ -10,7 +10,9 @@ use cadcraft_engine::render::{DisplayList, Kind, Options, overlays};
 use cadcraft_engine::snap::{mode, osnap};
 use cadcraft_geom::Vec2;
 use lamb_cadcraft::{DrawingProject, lamb_overlay, project_to_drawing, register_providers, view_block_name};
-use lamb_core::derivation::markers::{Marker, MarkerShape, compute_cut_lines_for_view, compute_markers_for_view, compute_plan_cut_lines_for_view};
+use lamb_core::derivation::markers::{
+    Marker, MarkerShape, compute_cut_lines_for_view, compute_markers_for_view, compute_plan_cut_lines_for_view, compute_vertical_cut_lines_for_view,
+};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, Id, Project};
 use lamb_core::persistence::files_to_project;
@@ -59,15 +61,16 @@ fn extent(v: &[Vec2]) -> (f64, f64) {
     (x1 - x0, y1 - y0)
 }
 
-/// Every marker of the view has one outline centred on it; `Tris` exactly for the filled ones.
-fn check_markers(name: &str, l: &DisplayList, markers: &[Marker]) {
+/// Every marker of the view has one outline centred on it; `Tris` exactly for the filled ones, apart
+/// from the names of `crossings`, the sections drawn in the view.
+fn check_markers(name: &str, l: &DisplayList, markers: &[Marker], crossings: &[Id]) {
     let rings = outlines(l);
     for m in markers {
         let at = Vec2::new(m.position.x, m.position.y);
         let n = rings.iter().filter(|(h, v)| *h == Handle(m.source_entity_id.0) && mean(v).dist(at) <= TOLERANCE.coincidence_mm).count();
         assert!(n >= 1, "{name}: no outline centred on marker {}", m.id);
     }
-    let tris = l.prims.iter().filter(|p| p.kind == Kind::Tris).count();
+    let tris = l.prims.iter().filter(|p| p.kind == Kind::Tris && !crossings.contains(&Id(p.handle.0))).count();
     assert_eq!(tris, markers.iter().filter(|m| m.filled).count(), "{name}: one fan per filled marker");
     for p in &l.prims {
         assert!(!(p.kind == Kind::Tris && p.len % 3 != 0), "{name}: whole triangles");
@@ -85,7 +88,8 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
         let id = v.id();
         let l = lamb_overlay(&d, &block(id), &opts);
         let markers = compute_markers_for_view(&dp, id)?;
-        check_markers("u-wall", &l, &markers);
+        let crossings: Vec<Id> = compute_vertical_cut_lines_for_view(&dp, id).iter().map(|c| c.source_view_id).collect();
+        check_markers("u-wall", &l, &markers, &crossings);
         let lines = l.prims.iter().filter(|p| p.kind == Kind::Polyline && p.len == 2).count();
         let infinite = l.prims.iter().filter(|p| p.kind == Kind::Infinite { ray: false }).count();
         match v {
@@ -99,7 +103,8 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
             AnyView::Vertical(_) => {
                 verticals += 1;
                 let cuts = compute_plan_cut_lines_for_view(&dp, id);
-                assert_eq!(infinite, cuts.len(), "section: one infinite line per plan cut");
+                assert_eq!(crossings.len(), 1, "the two sections cross");
+                assert_eq!(infinite, cuts.len() + crossings.len(), "section: one infinite line per plan cut and crossing section");
                 assert!(!cuts.is_empty(), "section shows the plan's cut line");
                 for c in &cuts {
                     assert!(l.verts.iter().any(|p| (p.y - c.local_y).abs() <= TOLERANCE.coincidence_mm && p.x == 0.0));
@@ -131,7 +136,8 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
         for v in &dp.document().views {
             let markers = compute_markers_for_view(&dp, v.id())?;
             let l = lamb_overlay(&d, &block(v.id()), &opts);
-            check_markers(name, &l, &markers);
+            let crossings: Vec<Id> = compute_vertical_cut_lines_for_view(&dp, v.id()).iter().map(|c| c.source_view_id).collect();
+            check_markers(name, &l, &markers, &crossings);
             let rings = outlines(&l);
             for m in markers.iter().filter(|m| m.shape != MarkerShape::Circle) {
                 let want = if m.shape == MarkerShape::Ellipse2 { 2.0 } else { 5.0 };

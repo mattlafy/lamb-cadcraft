@@ -19,8 +19,10 @@ use super::resolve::{ProvenanceKind, resolve_seen_z};
 use super::solids::SynthesizedSolid;
 use super::synthesis::synthesize;
 use crate::geometry::halfspace::{HalfSpace, section_polyhedron};
-use crate::geometry::intersect::{IntersectionHit, crossing_angle_deg, intersect_segment_with_infinite_line, intersect_segments, tangent_at_hit};
-use crate::geometry::point::{dot2, normalize2, sub2};
+use crate::geometry::intersect::{
+    IntersectionHit, crossing_angle_deg, infinite_line_intersect, intersect_segment_with_infinite_line, intersect_segments, tangent_at_hit,
+};
+use crate::geometry::point::{add2, cross2, dot2, normalize2, sub2};
 use crate::geometry::polyline::{point_at_param, resolved_segments};
 use crate::geometry::tolerance::TOLERANCE;
 use crate::geometry::transform2d::{world_to_local_dir2, world_to_local2};
@@ -404,6 +406,60 @@ pub fn compute_plan_cut_lines_for_view(doc: &impl ProjectRead, view_id: Id) -> V
                 source_view_id: other.id,
                 name: other.name.to_owned(),
                 local_y: vertical_uz_to_local(&view, Uz { u: 0.0, z }).y,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerticalCutLineOverlay {
+    pub view_id: Id,
+    pub source_view_id: Id,
+    pub name: String,
+    /// X in the vertical view's local 2D space: the crossing's `u` through its transform.
+    pub local_x: f64,
+    /// Which way the crossing view looks in this one: `1.0` toward +u, `-1.0` toward -u.
+    pub gaze_x: f64,
+}
+
+/// A placed vertical view's cut segment in project-global XY; `None` unless its host is a placed
+/// plan, the condition for its cut line to show in any plan ([`compute_cut_lines_for_view`]).
+fn placed_cut(doc: &impl ProjectRead, view: &ViewRef<'_>) -> Option<VerticalBasis> {
+    if view.kind != ViewKind::Vertical {
+        return None;
+    }
+    let host = doc.view(view.host_view_id()?).filter(|h| h.kind == ViewKind::Plan && h.placement.is_some())?;
+    vertical_basis(view, &host).ok()
+}
+
+/// Every other placed vertical view whose cut segment crosses this placed vertical view's, both in
+/// project-global XY and whichever plans host them, as the vertical line at the crossing's `u`
+/// (LAMB T765). Segments that stop short of each other by more than `coincidence_mm` and parallel
+/// cuts give nothing.
+pub fn compute_vertical_cut_lines_for_view(doc: &impl ProjectRead, view_id: Id) -> Vec<VerticalCutLineOverlay> {
+    let Some(view) = doc.view(view_id) else { return Vec::new() };
+    let Some(mine) = placed_cut(doc, &view) else { return Vec::new() };
+    let within = |t: f64, len: f64| (-TOLERANCE.coincidence_mm..=len + TOLERANCE.coincidence_mm).contains(&t);
+    doc.views()
+        .filter(|v| v.id != view.id)
+        .filter_map(|other| {
+            let theirs = placed_cut(doc, &other)?;
+            if cross2(mine.c_hat, theirs.c_hat).abs() <= TOLERANCE.angle_deg.to_radians().sin() {
+                return None;
+            }
+            // Both directions are unit vectors, so the parameters are millimetres along each cut.
+            let hit =
+                infinite_line_intersect(mine.origin_xy, add2(mine.origin_xy, mine.c_hat), theirs.origin_xy, add2(theirs.origin_xy, theirs.c_hat))?;
+            if !within(hit.t_a, mine.length_mm) || !within(hit.t_b, theirs.length_mm) {
+                return None;
+            }
+            Some(VerticalCutLineOverlay {
+                view_id: view.id,
+                source_view_id: other.id,
+                name: other.name.to_owned(),
+                local_x: vertical_uz_to_local(&view, Uz { u: hit.t_a, z: 0.0 }).x,
+                gaze_x: dot2(vertical_gaze_dir(theirs.c_hat, theirs.flipped), mine.c_hat).signum(),
             })
         })
         .collect()
@@ -915,5 +971,89 @@ mod seen_marker_tests {
         assert!(seen(&sec)?.is_empty(), "a section");
         assert!(compute_link_markers_for_view(&sec, ELEV)?.is_empty());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod vertical_cut_line_tests {
+    //! LAMB T765: vertical views whose cuts cross show each other's line, by global XY.
+    use super::*;
+    use crate::geometry::polyline::line2;
+    use crate::geometry::transform2d::{IDENTITY_TRANSFORM, Transform2D};
+    use crate::model::{AnyView, PlanView, Project, VerticalIntent, VerticalView, empty_project};
+
+    /// The upper plan's placement: turned and shifted against the lower one's.
+    const TURNED: Transform2D = Transform2D { origin_x: 1700.0, origin_y: -4300.0, rotation: 0.4 };
+
+    fn plan(id: u64, transform: Transform2D) -> AnyView {
+        let placement = Some(Placement::Plan { level_id: Id(1), cut_elevation: 1200.0, transform });
+        AnyView::Plan(PlanView { id: Id(id), name: format!("P{id}"), entities: Vec::new(), placement })
+    }
+
+    /// A section on plan `host` (placed by `on`) cut from `a` to `b`, both global XY.
+    fn section(id: u64, host: u64, on: Transform2D, a: (f64, f64), b: (f64, f64), transform: Transform2D, flipped: bool) -> AnyView {
+        let local = |p: (f64, f64)| world_to_local2(&on, Point2 { x: p.0, y: p.1 });
+        let placement =
+            Placement::Vertical { cut_line: line2(local(a), local(b)), host_view_id: Id(host), transform, flipped: flipped.then_some(true) };
+        AnyView::Vertical(VerticalView {
+            id: Id(id),
+            name: format!("S{id}"),
+            intent: VerticalIntent::Section,
+            entities: Vec::new(),
+            placement: Some(placement),
+        })
+    }
+
+    fn project(views: Vec<AnyView>) -> Project {
+        let mut p = empty_project(None);
+        p.views = views;
+        p
+    }
+
+    fn lines(p: &Project, id: u64) -> Vec<(u64, f64, f64)> {
+        compute_vertical_cut_lines_for_view(p, Id(id)).into_iter().map(|c| (c.source_view_id.0, c.local_x, c.gaze_x)).collect()
+    }
+
+    #[test]
+    fn perpendicular_sections_on_different_plans_show_each_other_at_the_crossing() {
+        let shifted = Transform2D { origin_x: 250.0, origin_y: 0.0, rotation: 0.0 };
+        for flipped in [false, true] {
+            let p = project(vec![
+                plan(10, IDENTITY_TRANSFORM),
+                plan(11, TURNED),
+                // Along +X at y = 1000 from x = 500, its space shifted 250 along u.
+                section(20, 10, IDENTITY_TRANSFORM, (500.0, 1000.0), (6500.0, 1000.0), shifted, false),
+                // Along +Y at x = 3000 from y = -400, looking toward -X unless flipped.
+                section(21, 11, TURNED, (3000.0, -400.0), (3000.0, 5000.0), IDENTITY_TRANSFORM, flipped),
+            ]);
+            let (a, b) = (lines(&p, 20), lines(&p, 21));
+            assert_eq!((a.len(), b.len()), (1, 1), "{a:?} {b:?}");
+            assert_eq!((a[0].0, b[0].0), (21, 20));
+            assert!((a[0].1 - 2250.0).abs() < 1e-6, "u 2500 less the shift: {a:?}");
+            assert!((b[0].1 - 1400.0).abs() < 1e-6, "{b:?}");
+            assert_eq!(a[0].2, if flipped { 1.0 } else { -1.0 });
+            assert_eq!(b[0].2, 1.0, "S20 looks toward +Y, S21's +u");
+            assert_eq!(compute_vertical_cut_lines_for_view(&p, Id(20))[0].name, "S21");
+            assert!(lines(&p, 10).is_empty(), "nothing in a plan");
+        }
+    }
+
+    #[test]
+    fn parallel_short_and_unhosted_cuts_draw_nothing() {
+        let sec = |id, host, a, b| section(id, host, IDENTITY_TRANSFORM, a, b, IDENTITY_TRANSFORM, false);
+        let main = || sec(20, 10, (0.0, 0.0), (5000.0, 0.0));
+        let with = |other: AnyView| project(vec![plan(10, IDENTITY_TRANSFORM), main(), other]);
+        for (what, other) in [
+            ("parallel", sec(21, 10, (0.0, 2000.0), (5000.0, 2000.0))),
+            ("on the same line", sec(21, 10, (5000.0, 0.0), (0.0, 0.0))),
+            ("stops short", sec(21, 10, (2000.0, 1.0), (2000.0, 3000.0))),
+            ("past the end", sec(21, 10, (5001.0, -1000.0), (5001.0, 1000.0))),
+            ("no host", sec(21, 99, (2000.0, -1000.0), (2000.0, 1000.0))),
+        ] {
+            let p = with(other);
+            assert!(lines(&p, 20).is_empty() && lines(&p, 21).is_empty(), "{what}");
+        }
+        let touching = with(sec(21, 10, (2000.0, 0.4), (2000.0, 3000.0)));
+        assert_eq!((lines(&touching, 20).len(), lines(&touching, 21).len()), (1, 1), "within coincidence");
     }
 }

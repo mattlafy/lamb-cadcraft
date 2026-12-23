@@ -13,7 +13,7 @@ use cadcraft_engine::panes::PaneMap;
 use cadcraft_engine::{Session, View, register_command_provider};
 use cadcraft_geom::Vec2;
 use lamb_cadcraft::{DrawingProject, commands, panes, project_to_drawing, read_document, register_providers, view_block_name, write_document};
-use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_local_to_uz, vertical_uz_to_local};
+use lamb_core::derivation::projection::{Uz, plan_global_to_local_xy, plan_local_to_global_xy, vertical_local_to_uz, vertical_uz_to_local};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::transform2d::Transform2D;
@@ -180,11 +180,8 @@ fn crosshairs_and_centre_on_u_wall() -> R {
     Ok(())
 }
 
-/// LAMB T602: a section relates to every placed plan, through its own host's cut line.
-#[test]
-fn a_plan_that_does_not_host_the_section_turns_and_maps_too() -> R {
-    let mut f = open("t76-rotated-section", 2)?;
-    let (sec, a, b) = f.secs[0];
+/// A plan above the fixture's, placed with a turn and a shift of its own.
+fn turned_upper(f: &mut Fixture) -> Result<Id, Box<dyn std::error::Error>> {
     let r = f.s.execute("newoffsetplan", &json!({ "mode": "offset", "fromViewId": f.plan.0, "floorToFloorMm": 3000 }))?;
     let up = Id(r["viewId"].as_u64().ok_or("no upper plan")?);
     let mut doc = read_document(f.s.doc()?)?;
@@ -197,6 +194,50 @@ fn a_plan_that_does_not_host_the_section_turns_and_maps_too() -> R {
         }
     }
     write_document(f.s.doc_mut()?, &doc)?;
+    Ok(up)
+}
+
+/// LAMB T765: two sections on different plans meet at their crossing, at the same z, both ways; a
+/// camera centre shares only z.
+#[test]
+fn crossing_sections_on_different_plans_map_to_each_other() -> R {
+    let mut f = open("t76-rotated-section", 2)?;
+    let (sec, a, b) = f.secs[0];
+    let up = turned_upper(&mut f)?;
+    // Across `sec` at u 700, from 400 on one side to 900 on the other: the crossing is at u 400 of it.
+    let (from, to) = {
+        let dp = DrawingProject::new(f.s.doc()?)?;
+        let (host, upper) = (dp.view(f.plan).ok_or("no host")?, dp.view(up).ok_or("no upper")?);
+        let len = (b.x - a.x).hypot(b.y - a.y);
+        let c = Point2 { x: (b.x - a.x) / len, y: (b.y - a.y) / len };
+        let at = |u: f64, n: f64| -> Result<Point2, String> {
+            let g = plan_local_to_global_xy(&host, Point2 { x: a.x + c.x * u - c.y * n, y: a.y + c.y * u + c.x * n })?;
+            plan_global_to_local_xy(&upper, g)
+        };
+        (at(700.0, -400.0)?, at(700.0, 900.0)?)
+    };
+    let cut = json!({ "name": "X", "hostViewId": up.0, "cutFrom": {"x": from.x, "y": from.y}, "cutTo": {"x": to.x, "y": to.y} });
+    let other = Id(f.s.execute("newsectionline", &cut)?["viewId"].as_u64().ok_or("no section")?);
+    let d = f.s.doc()?;
+    let (sect, across) = (Space::Block(view_block_name(sec)), Space::Block(view_block_name(other)));
+    for (from, to, (vf, vt), want) in [(&sect, &across, (sec, other), 400.0), (&across, &sect, (other, sec), 700.0)] {
+        let p = uz_local(&f.s, vf, 123.0, 678.0)?;
+        let Some(PaneMap::Point(q)) = panes::map(d, from, to, p) else { return Err("not a point".into()) };
+        let uz = uz_of(&f.s, vt, q)?;
+        assert!((uz.u - want).abs() < 1e-6 && (uz.z - 678.0).abs() < 1e-6, "{uz:?}, want u {want}");
+        let c = panes::centre(d, from, p, to, uz_local(&f.s, vt, 50.0, 2222.0)?).ok_or("no centre")?;
+        let uz = uz_of(&f.s, vt, c)?;
+        assert!((uz.u - 50.0).abs() < 1e-6 && (uz.z - 678.0).abs() < 1e-6, "z shared, u kept: {uz:?}");
+    }
+    Ok(())
+}
+
+/// LAMB T602: a section relates to every placed plan, through its own host's cut line.
+#[test]
+fn a_plan_that_does_not_host_the_section_turns_and_maps_too() -> R {
+    let mut f = open("t76-rotated-section", 2)?;
+    let (sec, a, b) = f.secs[0];
+    let up = turned_upper(&mut f)?;
     show(&mut f.s, 0, up)?;
     show(&mut f.s, 1, sec)?;
 

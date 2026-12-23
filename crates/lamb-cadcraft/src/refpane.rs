@@ -453,11 +453,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_section_offers_no_section_and_single_turns_the_pane_off() -> R {
+    fn a_section_offers_no_parallel_section_and_single_turns_the_pane_off() -> R {
         let _g = lock();
         let (mut s, plan, a, b) = project()?;
         s.execute("editview", &json!({ "viewId": a.0 }))?;
-        let e = s.execute("refpane", &json!({ "viewId": b.0 })).err().ok_or("accepted a section beside a section")?;
+        let e = s.execute("refpane", &json!({ "viewId": b.0 })).err().ok_or("accepted a parallel section")?;
         assert!(e.to_string().contains("Not a reference view for A-A"), "{e}");
         s.execute("refpane", &json!({ "on": true }))?;
         assert_eq!(s.tile_spaces(), [block(a), block(plan)]);
@@ -466,6 +466,32 @@ pub(crate) mod tests {
         assert!(!shown(&s));
         s.execute("editview", &json!({ "viewId": plan.0 }))?;
         assert!(s.model_tiles().len() < 2, "an off pane splits nothing");
+        Ok(())
+    }
+
+    /// LAMB T765: a section on another plan that crosses A-A goes beside it, side by side.
+    #[test]
+    fn a_crossing_section_splits_side_by_side_and_shares_z() -> R {
+        let _g = lock();
+        let (mut s, plan, a, _) = project()?;
+        let up = upper(&mut s, plan)?;
+        let cut = json!({ "name": "C-C", "hostViewId": up.0, "cutFrom": {"x": 3000, "y": -500}, "cutTo": {"x": 3000, "y": 1500} });
+        let c = Id(s.execute("newsectionline", &cut)?["viewId"].as_u64().ok_or("no section")?);
+        s.execute("editview", &json!({ "viewId": a.0 }))?;
+        s.execute("refpane", &json!({ "viewId": c.0 }))?;
+        assert_eq!(s.tile_spaces()[active(&s).ok_or("no current tile")?], block(a));
+        assert!(s.tile_spaces().contains(&block(c)));
+        assert_eq!(tiling(&s), Some(SplitOrientation::Vertical));
+
+        let other = usize::from(active(&s) == Some(0));
+        let before = s.model_tiles()[other].view.center;
+        assert!(s.state_mut()?.set_view(cadcraft_engine::View { center: cadcraft_geom::Vec2::new(4321.0, 1750.0), height: 3000.0, twist: 0.0 }));
+        let after = s.model_tiles()[other].view.center;
+        assert!((after.y - 1750.0).abs() < 1e-6 && (after.x - before.x).abs() < 1e-6, "{before:?} -> {after:?}");
+
+        s.execute("editview", &json!({ "viewId": c.0 }))?;
+        assert_eq!(tiling(&s), Some(SplitOrientation::Vertical), "the other way round too");
+        assert!(s.tile_spaces().contains(&block(a)));
         Ok(())
     }
 

@@ -9,17 +9,21 @@
 use std::sync::OnceLock;
 
 use cadcraft_color::Rgb;
-use cadcraft_doc::{Drawing, Handle, Space};
+use cadcraft_doc::{Drawing, Entity, Handle, Space};
 use cadcraft_engine::snap::{SnapHit, register_snap_provider};
-use cadcraft_geom::Vec2;
+use cadcraft_geom::{Vec2, Vec3};
 use cadcraft_render::{DPrim, DisplayList, Kind, Options, register_overlay_provider};
 use lamb_core::derivation::datums::compute_datum_lines_for_view;
 use lamb_core::derivation::linking::find_link_for_marker;
 use lamb_core::derivation::markers::{
-    Marker, MarkerShape, compute_cut_lines_for_view, compute_link_markers_for_view, compute_plan_cut_lines_for_view,
+    Marker, MarkerShape, VerticalCutLineOverlay, compute_cut_lines_for_view, compute_link_markers_for_view, compute_plan_cut_lines_for_view,
+    compute_vertical_cut_lines_for_view,
 };
+use lamb_core::derivation::projection::{Uz, vertical_uz_to_local};
+use lamb_core::derivation::read::ProjectRead;
 use lamb_core::model::Id;
 
+use crate::annotations::{CUT_TEXT_MM, Item, LEVEL_OVERRUN_MM, common_of, cut_symbol, entity_of, k};
 use crate::project::DrawingProject;
 use crate::schema::view_block_name;
 
@@ -96,6 +100,42 @@ pub(crate) fn push(list: &mut DisplayList, handle: Handle, color: Rgb, kind: Kin
     list.prims.push(DPrim { handle, color, aci7: false, lw: 0.0, transparency: 0, kind, start, len: pts.len() as u32 });
 }
 
+/// Where a crossing section's line runs in `space`, at length factor `f`: the view block's y range,
+/// or the floor line of an empty one, ±[`LEVEL_OVERRUN_MM`].
+fn crossing_span(d: &Drawing, dp: &DrawingProject<'_>, space: &Space, id: Id, f: f64) -> (f64, f64) {
+    let ext = d.extents(space);
+    let over = LEVEL_OVERRUN_MM * f;
+    if ext.is_empty() {
+        let y = dp.view(id).map_or(0.0, |v| vertical_uz_to_local(&v, Uz { u: 0.0, z: 0.0 }).y);
+        return (y - over, y + over);
+    }
+    (ext.min.y - over, ext.max.y + over)
+}
+
+/// The arrows and names of a section crossing this one, as its cut symbol has in a plan, at both
+/// ends of `span`; the line itself is [`lamb_overlay`]'s.
+fn crossing_ends(d: &Drawing, c: &VerticalCutLineOverlay, span: (f64, f64), color: Rgb, f: f64, opts: &Options) -> DisplayList {
+    let end = |y: f64| Vec3::new(c.local_x, y, 0.0);
+    let half_name = 0.5 * CUT_TEXT_MM * f * c.name.chars().count() as f64;
+    let items = cut_symbol(end(span.0), end(span.1), (c.gaze_x, 0.0), &c.name, None, f);
+    let handle = Handle(c.source_view_id.0);
+    let entities: Vec<Entity> = items
+        .into_iter()
+        .skip(1) // the finite cut line
+        .map(|i| match i {
+            // Centred text runs along the arrow here: clear of the tip by half its own width.
+            Item::Text(at, s, h) => Item::Text(Vec3::new(at.x + c.gaze_x * half_name, at.y, at.z), s, h),
+            i => i,
+        })
+        .map(|i| Entity { handle, common: common_of(&i), kind: entity_of(&i) })
+        .collect();
+    let mut list = cadcraft_render::build_entities(d, &entities, &Options { view: None, ..opts.clone() });
+    for p in &mut list.prims {
+        (p.handle, p.color, p.aci7) = (handle, color, false);
+    }
+    list
+}
+
 /// The overlay provider: the edited view's underlay ([`underlay`], drawn first, pale), its layer
 /// hatch fills ([`crate::layerhatch::draw`], at least 50 % transparent), its generated
 /// annotation ([`crate::annotations::draw`]: cut symbols or level lines), its halos
@@ -103,7 +143,8 @@ pub(crate) fn push(list: &mut DisplayList, handle: Handle, color: Rgb, kind: Kin
 /// placed detail ([`crate::taghighlight`]), a detail's reference line
 /// ([`crate::detailref`], magenta), a detail's repeat ghosts ([`crate::repeats::draw`], one pale copy
 /// of each repeat's members at its pitch), its outside points ([`crate::outside::draw`]), an assembly block's ghost ([`crate::asmview::draw`]),
-/// then its markers, cut lines and the datum planes of other views that cross it, in its block's
+/// then its markers, cut lines (in a section also the other sections crossing it, each a vertical
+/// line with its name and gaze arrow at both ends, LAMB T765) and the datum planes of other views that cross it, in its block's
 /// coordinates; on screen, last, the lines that would follow the one being placed
 /// ([`crate::viewpick::following`]).
 pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
@@ -166,6 +207,18 @@ pub fn lamb_overlay(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
         let base = Vec2::new(0.0, c.local_y);
         list.bounds.add(base);
         push(&mut list, Handle(c.source_view_id.0), cut_color(c.source_view_id), Kind::Infinite { ray: false }, &[base, Vec2::new(1.0, 0.0)]);
+    }
+    let crossings = compute_vertical_cut_lines_for_view(&dp, id);
+    if !crossings.is_empty() {
+        let f = k(crate::sheets::view_scale(d, dp.document(), id));
+        let span = crossing_span(d, &dp, space, id, f);
+        for c in &crossings {
+            let color = cut_color(c.source_view_id);
+            let base = Vec2::new(c.local_x, span.0);
+            list.bounds.add(base);
+            push(&mut list, Handle(c.source_view_id.0), color, Kind::Infinite { ray: false }, &[base, Vec2::new(0.0, 1.0)]);
+            append_list(&mut list, crossing_ends(d, c, span, color, f, opts));
+        }
     }
     for g in &datums {
         let from = Vec2::new(g.from.x, g.from.y);
@@ -329,6 +382,57 @@ pub(crate) mod tests {
             s.cancel();
             s.cancel();
         }
+        Ok(())
+    }
+
+    /// LAMB T765: section C on the upper plan crosses A-A on the ground plan at u 3000: each shows
+    /// the other as one vertical line with a name and arrow at both ends, on screen only.
+    #[test]
+    fn crossing_sections_draw_each_others_line_and_name_and_a_sheet_plots_neither() -> T<()> {
+        let _g = crate::refpane::tests::lock();
+        let (mut s, plan, a, b) = crate::refpane::tests::project()?;
+        let id = |r: serde_json::Value| r["viewId"].as_u64().map(Id).ok_or("no view");
+        let up = id(s.execute("newoffsetplan", &json!({ "mode": "offset", "fromViewId": plan.0, "floorToFloorMm": 3000, "name": "Upper" }))?)?;
+        let cut = json!({ "name": "C-C", "hostViewId": up.0, "cutFrom": {"x": 3000, "y": -500}, "cutTo": {"x": 3000, "y": 1500} });
+        let c = id(s.execute("newsectionline", &cut)?)?;
+        s.execute("editview", &json!({ "viewId": a.0 }))?;
+        s.execute("line", &json!({ "points": [[1000, 0], [1000, 2500]] }))?;
+
+        // (the crossing's x, the furthest any of its prims reaches past it along +x and -x)
+        let drawn = |s: &Session, inside: Id, of: Id| -> T<Option<(f64, f64, f64)>> {
+            let l = lamb_overlay(s.doc()?, &Space::Block(view_block_name(inside)), &Options::default());
+            let mine: Vec<_> = l.prims.iter().filter(|p| p.handle == Handle(of.0)).collect();
+            assert!(mine.iter().all(|p| p.color == CUT_LINE_COLOR));
+            let lines: Vec<_> = mine.iter().filter(|p| p.kind == Kind::Infinite { ray: false }).collect();
+            let [line] = lines.as_slice() else { return Ok(None) };
+            let x = l.verts[line.start as usize].x;
+            assert_eq!(l.verts[line.start as usize + 1], Vec2::new(0.0, 1.0), "vertical");
+            let (mut right, mut left, mut ends) = (0f64, 0f64, [false; 2]);
+            for p in mine.iter().filter(|p| p.kind != Kind::Infinite { ray: false }) {
+                let buf = if matches!(p.kind, Kind::Tris | Kind::Mask) { &l.tris } else { &l.verts };
+                for q in &buf[p.start as usize..(p.start + p.len) as usize] {
+                    (right, left) = (right.max(q.x - x), left.max(x - q.x));
+                    ends[usize::from(q.y > 1250.0)] = true;
+                }
+            }
+            assert!(inside != a || ends == [true, true], "a symbol at both ends of the drawn wall");
+            Ok(Some((x, right, left)))
+        };
+        let (x, right, left) = drawn(&s, a, c)?.ok_or("C-C not drawn in A-A")?;
+        assert!((x - 3000.0).abs() < 1e-6, "{x}");
+        assert!(left > crate::annotations::CUT_ARROW_MM && right < 1.0, "C-C runs +Y, so it looks toward -u: {left} {right}");
+        let (x, right, left) = drawn(&s, c, a)?.ok_or("A-A not drawn in C-C")?;
+        assert!((x - 1500.0).abs() < 1e-6, "{x}");
+        assert!(right > crate::annotations::CUT_ARROW_MM && left < 1.0, "A-A looks toward +Y, C-C's +u: {left} {right}");
+        assert_eq!((drawn(&s, a, b)?, drawn(&s, b, c)?), (None, None), "parallel, and C-C stops short of B-B");
+
+        let before = std::sync::Arc::new(s.doc()?.clone());
+        crate::annotations::annotation_observer(&mut s, &before);
+        s.execute("newsheet", &json!({ "name": "S1", "viewIds": [a.0] }))?;
+        let plot = cadcraft_render::build_plot(s.doc()?, &Space::Paper("S1".into()), &Options::default());
+        assert!(!plot.prims.is_empty() && plot.prims.iter().all(|p| p.color != CUT_LINE_COLOR), "never plotted");
+        let note = s.doc()?.block(&crate::schema::annotation_block_name(a)).ok_or("no annotation")?;
+        assert!(!note.entities.iter().any(|e| matches!(&e.kind, cadcraft_doc::EntityKind::Text(t) if t.value == "C-C")));
         Ok(())
     }
 }
