@@ -50,8 +50,8 @@ use lamb_core::derivation::solids::{SolidForm, SynthesizedSolid, most_doubtful, 
 use lamb_core::derivation::synthesis::SynthesisResult;
 use lamb_core::derivation::wall_spaces::RunSides;
 use lamb_core::derivation::walls::{RunCurve, WallRun};
-use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::polyline::{point_at_param, resolved_segments};
+use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::{Point2, Point3};
 use lamb_core::model::Id;
 
@@ -513,9 +513,9 @@ fn draws_only(p: &DrawingProject<'_>, run: &WallRun) -> bool {
         RunCurve::Arc { center, radius, .. } => (sub(q, center).x.hypot(sub(q, center).y) - radius).abs(),
     };
     run.faces.iter().all(|f| {
-        p.entity(f.from.entity_id)
-            .and_then(|e| e.polyline)
-            .is_some_and(|poly| resolved_segments(&poly).iter().all(|seg| [0.0, 0.5, 1.0].into_iter().all(|t| offset(point_at_param(seg, t)) <= half)))
+        p.entity(f.from.entity_id).and_then(|e| e.polyline).is_some_and(|poly| {
+            resolved_segments(&poly).iter().all(|seg| [0.0, 0.5, 1.0].into_iter().all(|t| offset(point_at_param(seg, t)) <= half))
+        })
     })
 }
 
@@ -1443,8 +1443,7 @@ pub(crate) mod tests {
             assert!(near(range(&sc, m, 1), y), "{:?}", range(&sc, m, 1));
             assert_eq!((m.provenance, m.construction), (solid.provenance, Some(ConstructionState::DetailConflicted)));
         }
-        let mut bands: Vec<(&str, (f64, f64))> =
-            layers.iter().filter(|m| m.layer != "STUD").map(|m| (m.layer.as_str(), range(&sc, m, 2))).collect();
+        let mut bands: Vec<(&str, (f64, f64))> = layers.iter().filter(|m| m.layer != "STUD").map(|m| (m.layer.as_str(), range(&sc, m, 2))).collect();
         bands.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
         // Exterior face below (z 1000); GYP bands at offsets 50 and 300 toward the floor's top.
         assert_eq!(bands.len(), 2, "{bands:?}");
@@ -1487,8 +1486,7 @@ pub(crate) mod tests {
             let v = |x: f64, bulge: f64| json!({ "p": [x, 0.0], "bulge": bulge });
             if closed {
                 let foot = |x: f64| json!({ "p": [x, -10.0], "bulge": 0.0 });
-                let vs =
-                    [v(4750.0, 1.0), v(250.0, 0.0), foot(250.0), foot(500.0), v(500.0, -1.0), v(4500.0, 0.0), foot(4500.0), foot(4750.0)];
+                let vs = [v(4750.0, 1.0), v(250.0, 0.0), foot(250.0), foot(500.0), v(500.0, -1.0), v(4500.0, 0.0), foot(4500.0), foot(4750.0)];
                 s.execute("pline", &json!({ "vertices": vs, "closed": true }))?;
             } else {
                 s.execute("pline", &json!({ "vertices": [v(4750.0, 1.0), v(250.0, 0.0)] }))?;
@@ -1567,10 +1565,7 @@ pub(crate) mod tests {
     /// on the section. Returns its scene's `(layer, x range, z range, gaze range about (150, 0),
     /// provenance)` per Layer mesh, sorted by z.
     #[allow(clippy::type_complexity)]
-    fn head_sill(
-        opening: bool,
-        sill: bool,
-    ) -> T<Vec<(String, (f64, f64), (f64, f64), (f64, f64), lamb_core::derivation::resolve::ProvenanceKind)>> {
+    fn head_sill(opening: bool, sill: bool) -> T<Vec<(String, (f64, f64), (f64, f64), (f64, f64), lamb_core::derivation::resolve::ProvenanceKind)>> {
         let (mut s, sec, st) = crate::assembly::tests::window_section(true)?;
         let plan = {
             let p = crate::project::DrawingProject::new(s.doc()?)?;
