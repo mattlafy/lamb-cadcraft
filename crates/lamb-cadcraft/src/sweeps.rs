@@ -14,9 +14,11 @@
 //!    gone after it (ERASE), its slot held by nothing left, has its `proposal_id` appended to
 //!    `suppressed_proposals` (unless already there), so the sweep that follows doesn't re-propose
 //!    it — a slot filled once stays filled (T513);
-//! 2. lamb-core's `reconcile_ai_lines` proposes, moves and removes AI lines;
-//! 3. lamb-core's `reconcile_solid_cut_lines_once` materialises derived solid cuts, never on a
-//!    slot already filled (T513);
+//! 2. lamb-core's `reconcile_ai_lines` proposes, moves and removes AI lines — proposing only in the
+//!    views the command made and asked to have filled ([`infer_into`], LAMB T611); a view the drawing
+//!    already had never gains a line here;
+//! 3. lamb-core's `reconcile_solid_cut_lines_once` materialises derived solid cuts, in those
+//!    same new views only and never on a slot already filled (T513);
 //! 4. ghost upkeep: every unaccepted AI line draws at [`AI_GHOST`] transparency, and an accepted
 //!    one still at it goes back to `ByLayer` (T597; ACCEPT writes the origin directly).
 //!
@@ -24,12 +26,12 @@
 //! drawing's handle seed, which is bumped past the last one afterwards. The sweeps'
 //! `ReconcileResult` is not kept: undo restores the drawing snapshot.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use cadcraft_doc::{Drawing, Handle, Transparency};
-use cadcraft_engine::Session;
+use cadcraft_engine::{Result as EngineResult, Session};
 use lamb_core::derivation::proposals::{ReconcileResult, reconcile_ai_lines};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::solid_cut_lines::reconcile_solid_cut_lines_once;
@@ -38,9 +40,40 @@ use lamb_core::geometry::polyline::{ResolvedSegment, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AiOrigin, Id, LinkOrigin};
 
+use crate::commands::{bad, id_value};
 use crate::project::DrawingProject;
 use crate::project_mut::{AI_GHOST, DrawingProjectMut};
 use crate::schema::SchemaError;
+
+thread_local! {
+    /// The views made since the last sweep that are to be filled from the 3D.
+    static INFER_INTO: RefCell<Vec<Id>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether a view-creating command called with `p` infers the new view's lines from the 3D: its
+/// `inferLines`, for this call only, else the user's setting ([`crate::prefs::infer_lines`]).
+pub(crate) fn infer_param(cmd: &str, p: &serde_json::Value) -> EngineResult<bool> {
+    match p.get("inferLines").filter(|v| !v.is_null()) {
+        None => Ok(crate::prefs::infer_lines()),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`inferLines` must be true or false")),
+    }
+}
+
+/// Asks the next sweep to fill the view a creating command returned in `viewId`. The sweep takes
+/// the request whether or not it can meet it.
+pub(crate) fn infer_into(created: &serde_json::Value) {
+    if let Some(id) = created.get("viewId").and_then(id_value) {
+        INFER_INTO.with(|v| v.borrow_mut().push(id));
+    }
+}
+
+/// What [`run_sweeps`] did.
+#[derive(Debug, Default)]
+pub struct Swept {
+    pub changed: bool,
+    /// How many lines each view got that was asked to be filled, views with none left out.
+    pub inferred: Vec<(Id, usize)>,
+}
 
 /// (entity id, proposal id) of every AI line in a view block — every one when `accepted_too`,
 /// else only the unaccepted (TS `listUnacceptedAiEntityIds`).
@@ -180,16 +213,18 @@ fn sweep_error(message: String) -> SchemaError {
     SchemaError::Malformed { what: "AI / solid-cut sweep".into(), message }
 }
 
-/// Runs the four steps on `after`, given the drawing `before` the command ran. Returns whether
-/// anything changed; on `Err`, `after` may be partly written and must be discarded.
-pub fn run_sweeps(before: &Drawing, after: &mut Drawing, now: &str) -> Result<bool, SchemaError> {
-    let (mut erased, copies, linked, over) = {
+/// Runs the four steps on `after`, given the drawing `before` the command ran. Lines are created
+/// only in the views of `infer_into` that `before` did not have. On `Err`, `after` may be partly
+/// written and must be discarded.
+pub fn run_sweeps(before: &Drawing, after: &mut Drawing, now: &str, infer_into: &[Id]) -> Result<Swept, SchemaError> {
+    let (mut erased, copies, linked, over, create_in) = {
         let b = DrawingProject::new(before)?;
         let a = DrawingProject::new(after)?;
         let held_after = ai_lines(&a, true).into_iter().map(|(_, key)| key).collect::<HashSet<_>>();
         let erased: Vec<String> =
             ai_lines(&b, true).into_iter().filter(|(id, key)| a.entity(*id).is_none() && !held_after.contains(key)).map(|(_, key)| key).collect();
-        (erased, copied_ai_lines(&b, &a), newly_linked_proposals(&b, &a), drawn_over_proposals(&b, &a))
+        let create_in: HashSet<Id> = infer_into.iter().copied().filter(|&v| b.view(v).is_none()).collect();
+        (erased, copied_ai_lines(&b, &a), newly_linked_proposals(&b, &a), drawn_over_proposals(&b, &a), create_in)
     };
     let seed = after.handseed;
     let next = Cell::new(seed);
@@ -198,7 +233,7 @@ pub fn run_sweeps(before: &Drawing, after: &mut Drawing, now: &str) -> Result<bo
         next.set(id.saturating_add(1));
         Id(id)
     };
-    let changed = {
+    let swept = {
         let mut m = DrawingProjectMut::new(after)?;
         let mut suppressed = !copies.is_empty() || !linked.is_empty() || !over.is_empty();
         for id in copies {
@@ -220,19 +255,20 @@ pub fn run_sweeps(before: &Drawing, after: &mut Drawing, now: &str) -> Result<bo
                 suppressed = true;
             }
         }
-        let ai = reconcile_ai_lines(&mut m, now, &mut mint).map_err(sweep_error)?;
-        let cuts = reconcile_solid_cut_lines_once(&mut m, &mut mint).map_err(sweep_error)?;
+        let ai = reconcile_ai_lines(&mut m, now, Some(&create_in), &mut mint).map_err(sweep_error)?;
+        let cuts = reconcile_solid_cut_lines_once(&mut m, Some(&create_in), &mut mint).map_err(sweep_error)?;
         let ghosts = ghost_upkeep(&mut m);
         let changed = suppressed || ghosts || !is_empty(&ai) || !is_empty(&cuts);
         if changed {
             m.finish()?;
         }
-        changed
+        let made = |v: Id| ai.created_entities.iter().chain(&cuts.created_entities).filter(|c| c.view_id == v).count();
+        Swept { changed, inferred: create_in.iter().map(|&v| (v, made(v))).filter(|x| x.1 > 0).collect() }
     };
     if next.get() > seed {
         after.bump_handseed(Handle(next.get() - 1));
     }
-    Ok(changed)
+    Ok(swept)
 }
 
 fn is_empty(r: &ReconcileResult) -> bool {
@@ -246,17 +282,212 @@ fn is_empty(r: &ReconcileResult) -> bool {
 }
 
 /// The after-command observer: runs [`run_sweeps`] on a copy of the current drawing and writes it
-/// back only when something changed. A failure is echoed and the drawing is left as it was.
+/// back only when something changed. A failure is echoed and the drawing is left as it was. Lines
+/// inferred into a new view are told of on the echo that said it was created.
 pub fn sweep_observer(s: &mut Session, before: &Arc<Drawing>) {
+    let infer_into = INFER_INTO.with(RefCell::take);
     let Ok(current) = s.doc() else { return };
     let mut after = current.clone();
-    match run_sweeps(before, &mut after, &crate::maintain::now()) {
-        Ok(true) => {
-            if let Ok(d) = s.doc_mut() {
+    match run_sweeps(before, &mut after, &crate::maintain::now(), &infer_into) {
+        Ok(swept) => {
+            if swept.changed
+                && let Ok(d) = s.doc_mut()
+            {
                 *d = after;
             }
+            for (view, n) in swept.inferred {
+                echo_inferred(s, view, n);
+            }
         }
-        Ok(false) => {}
         Err(e) => s.echo(format!("LAMB sweeps: {e}")),
+    }
+}
+
+/// Ends the `... created (view 12).` echo of `view` with the lines it was given. A call that
+/// echoed nothing (JSON) stays silent.
+fn echo_inferred(s: &mut Session, view: Id, n: usize) {
+    let created = format!(" created (view {}).", view.0);
+    if let Some(line) = s.log.iter_mut().rev().find(|l| l.ends_with(&created)) {
+        line.pop();
+        line.push_str(&format!("; {n} line{} inferred from 3D, ghosted: ACCEPT keeps them.", if n == 1 { "" } else { "s" }));
+    }
+}
+
+#[cfg(test)]
+mod infer_tests {
+    //! LAMB T611: a new view starts with the lines the 3D implies; no other view gains one. Every
+    //! test keeps its preferences in a folder of its own.
+    use super::*;
+    use cadcraft_engine::Input;
+    use cadcraft_geom::Vec2;
+    use lamb_core::geometry::Polyline2;
+    use serde_json::{Value, json};
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+    type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+    fn id_of(r: &Value) -> Res<u64> {
+        Ok(r["viewId"].as_u64().ok_or("no viewId")?)
+    }
+
+    /// A 4000 x 200 WALL-EXT wall in a plan at 0, edited, and with `upper` a plan at 2600.
+    fn walls(upper: bool) -> Res<(Session, u64)> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        crate::maintain::install(&mut s);
+        s.new_drawing(true);
+        let plan = id_of(&s.execute("lambproject", &json!({}))?)?;
+        if upper {
+            s.execute("newoffsetplan", &json!({ "mode": "offset", "fromViewId": plan, "floorToFloorMm": 2600 }))?;
+            s.execute("editview", &json!({ "viewId": plan }))?;
+        }
+        s.execute("layer.new", &json!({ "name": "WALL-EXT", "current": true }))?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [4000, 0], [4000, 200], [0, 200]], "closed": true }))?;
+        Ok((s, plan))
+    }
+
+    /// A section across the wall at `x`; the edit space is left alone.
+    fn section(s: &mut Session, plan: u64, x: f64, infer: Option<bool>) -> Res<u64> {
+        let p = json!({ "name": format!("S{x}"), "hostViewId": plan, "cutFrom": {"x": x, "y": -1000}, "cutTo": {"x": x, "y": 1000}, "inferLines": infer });
+        id_of(&s.execute("newsectionline", &p)?)
+    }
+
+    /// Every unaccepted AI line in `view`: its handle, its x range and its y range.
+    fn pending(s: &Session, view: u64) -> Res<Vec<(Id, [f64; 4])>> {
+        let bounds = |p: &Polyline2| {
+            let pts = || std::iter::once(p.start).chain(p.segments.iter().map(|g| g.to));
+            let of = |f: fn(f64, f64) -> f64, xs: Vec<f64>| xs.into_iter().reduce(f).unwrap_or(f64::NAN).round();
+            let (xs, ys): (Vec<f64>, Vec<f64>) = pts().map(|q| (q.x, q.y)).unzip();
+            [of(f64::min, xs.clone()), of(f64::max, xs), of(f64::min, ys.clone()), of(f64::max, ys)]
+        };
+        let p = DrawingProject::new(s.doc()?)?;
+        let lines = p.entities(Id(view)).filter(|e| e.ai_origin.is_some_and(|o| !o.accepted));
+        Ok(lines.filter_map(|e| e.polyline.as_deref().map(|q| (e.id, bounds(q)))).collect())
+    }
+
+    /// [`walls`] with two storeys, and a first section at x = 1000 drawn 0 to 2400 on the wall's
+    /// two faces, each linked to its plan line.
+    fn drawn_section() -> Res<(Session, u64, u64)> {
+        let (mut s, plan) = walls(true)?;
+        let wall = DrawingProject::new(s.doc()?)?.entities(Id(plan)).next().ok_or("no wall")?.id;
+        let first = section(&mut s, plan, 1000.0, Some(false))?;
+        assert!(pending(&s, first)?.is_empty(), "asked not to");
+        s.execute("editview", &json!({ "viewId": first }))?;
+        for (u, segment) in [(1000, 0), (1200, 2)] {
+            s.execute("line", &json!({ "points": [[u, 0], [u, 2400]] }))?;
+            let face = DrawingProject::new(s.doc()?)?.entities(Id(first)).map(|e| e.id).max_by_key(|i| i.0).ok_or("no face")?;
+            let linked = crate::schema::read_document(s.doc()?)?.links.iter().any(|l| [l.a.entity_id, l.b.entity_id].contains(&face));
+            if !linked {
+                let t = if segment == 0 { 0.25 } else { 0.75 };
+                let ends = json!({ "a": { "entityId": face.0, "segmentIndex": 0, "segmentParam": 0.5 },
+                                   "b": { "entityId": wall.0, "segmentIndex": segment, "segmentParam": t } });
+                s.execute("link", &ends)?;
+            }
+        }
+        assert!(pending(&s, first)?.is_empty(), "{:?}", pending(&s, first)?);
+        s.execute("editview", &json!({ "viewId": plan }))?;
+        Ok((s, plan, first))
+    }
+
+    #[test]
+    fn a_second_section_gets_the_walls_at_their_drawn_height_and_no_view_gains_more() -> R {
+        let dir = crate::testdir::TempDir::new("infer")?;
+        crate::prefs::testing::use_dir(Some(&dir));
+        let (mut s, plan, first) = drawn_section()?;
+        let views = DrawingProject::new(s.doc()?)?.views().count();
+        let second = section(&mut s, plan, 3000.0, None)?;
+        let lines = pending(&s, second)?;
+        assert_eq!(lines.iter().map(|l| l.1).collect::<Vec<_>>(), [[1000.0, 1200.0, 0.0, 2400.0]], "at the drawn height, not the storey's");
+        let ghost = lines.first().ok_or("no line")?.0;
+        assert_eq!(s.doc()?.entity(Handle(ghost.0)).ok_or("gone")?.common.transparency, AI_GHOST);
+
+        // A wall drawn later adds nothing to either section, nor to a plan.
+        s.execute("pline", &json!({ "vertices": [[0, 500], [4000, 500], [4000, 700], [0, 700]], "closed": true }))?;
+        assert_eq!((pending(&s, first)?.len(), pending(&s, plan)?.len()), (0, 0));
+        assert_eq!(pending(&s, second)?, lines);
+        s.undo()?;
+
+        // The wall moved: the ghost follows it.
+        let wall = DrawingProject::new(s.doc()?)?.entities(Id(plan)).next().ok_or("no wall")?.id;
+        s.execute("move", &json!({ "handles": [Handle(wall.0).hex()], "delta": [0, 100] }))?;
+        let moved = pending(&s, second)?;
+        assert_eq!(moved.iter().map(|l| (l.0, [l.1[0], l.1[1]])).collect::<Vec<_>>(), [(ghost, [1100.0, 1300.0])]);
+        s.undo()?;
+
+        // Erased, it stays gone; one undo of the command takes the view and its ghosts.
+        s.execute("erase", &json!({ "handles": [Handle(ghost.0).hex()] }))?;
+        s.execute("move", &json!({ "handles": [Handle(wall.0).hex()], "delta": [100, 0] }))?;
+        assert!(pending(&s, second)?.is_empty());
+        for _ in 0..3 {
+            s.undo()?;
+        }
+        assert_eq!(DrawingProject::new(s.doc()?)?.views().count(), views);
+        assert!(s.doc()?.entity(Handle(ghost.0)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn infer_off_leaves_new_views_empty_in_every_session_until_turned_on() -> R {
+        let dir = crate::testdir::TempDir::new("infer-off")?;
+        crate::prefs::testing::use_dir(Some(&dir));
+        let (mut s, plan, first) = drawn_section()?;
+        s.execute("editview", &json!({ "viewId": plan }))?;
+        s.start("newsectionline")?;
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Specify first point of cut line or [Infer]:"));
+        s.input(Input::Keyword("Infer".into()))?;
+        assert_eq!(s.log.last().map(String::as_str), Some("Infer lines from 3D: off"));
+        assert_eq!(s.current_prompt().map(|p| p.message).as_deref(), Some("Specify first point of cut line"), "asks again");
+        s.input(Input::Point(Vec2::new(3000.0, -1000.0)))?;
+        s.input(Input::Point(Vec2::new(3000.0, 1000.0)))?;
+        s.input(Input::Text("Off".into()))?;
+        let off = DrawingProject::new(s.doc()?)?.views().map(|v| v.id.0).max().ok_or("no view")?;
+        assert!(off != first && pending(&s, off)?.is_empty());
+        assert!(s.log.iter().any(|l| l.ends_with(&format!("created (view {off})."))), "{:?}", s.log);
+
+        // The setting outlives the session; one call can still ask for the lines.
+        let (mut s, plan, first) = drawn_section()?;
+        let empty = section(&mut s, plan, 2000.0, None)?;
+        assert!(pending(&s, empty)?.is_empty());
+        let asked = section(&mut s, plan, 2500.0, Some(true))?;
+        assert_eq!(pending(&s, asked)?.len(), 1);
+        assert!(!crate::prefs::infer_lines(), "which leaves the setting off");
+        assert!(pending(&s, empty)?.is_empty(), "and the other views alone");
+        let e = s.execute("newoffsetsection", &json!({ "fromViewId": first, "offsetMm": 700, "inferLines": 1 }));
+        assert!(e.is_err_and(|e| e.to_string().contains("`inferLines` must be true or false")));
+
+        // On again, at the one-click prompt of a section; the echo counts what was drawn.
+        s.execute("editview", &json!({ "viewId": first }))?;
+        s.start("newoffsetsection")?;
+        s.input(Input::Text("700".into()))?;
+        s.execute("editview", &json!({ "viewId": first }))?;
+        s.start("newsectionline")?;
+        s.input(Input::Text("i".into()))?;
+        assert_eq!(s.log.last().map(String::as_str), Some("Infer lines from 3D: on"));
+        s.input(Input::Cancel)?;
+        s.start("newoffsetsection")?;
+        s.input(Input::Text("-800".into()))?;
+        let last = DrawingProject::new(s.doc()?)?.views().map(|v| v.id.0).max().ok_or("no view")?;
+        assert_eq!(pending(&s, last)?.len(), 1, "the offset views follow the setting");
+        let echo = format!(" created (view {last}); 1 line inferred from 3D, ghosted: ACCEPT keeps them.");
+        assert!(s.log.iter().any(|l| l.ends_with(&echo)), "{:?}", s.log);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wall_of_unknown_height_infers_nothing_and_a_placed_view_is_not_new() -> R {
+        let dir = crate::testdir::TempDir::new("infer-none")?;
+        crate::prefs::testing::use_dir(Some(&dir));
+        let (mut s, plan) = walls(false)?;
+        let only = section(&mut s, plan, 1000.0, None)?;
+        assert!(pending(&s, only)?.is_empty(), "one plan, nothing drawn in section");
+
+        let (mut s, plan) = walls(true)?;
+        let sec = section(&mut s, plan, 1000.0, Some(false))?;
+        s.execute("unplaceview", &json!({ "viewId": sec }))?;
+        let cut = json!({ "start": {"x": 1000, "y": -1000}, "segments": [{ "to": {"x": 1000, "y": 1000} }] });
+        let t = json!({ "originX": 0, "originY": 0, "rotation": 0 });
+        s.execute("placeview", &json!({ "viewId": sec, "kind": "vertical", "hostViewId": plan, "cutLine": cut, "transform": t }))?;
+        assert!(pending(&s, sec)?.is_empty(), "placing a view the drawing had infers nothing");
+        Ok(())
     }
 }

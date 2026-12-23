@@ -19,6 +19,11 @@
 //! - NEWSECTIONLINE's one-click form in a placed section ([`perpendicular_cut`],
 //!   [`vertical_preview`]): the branch itself lives in `commands.rs`'s machine.
 //!
+//! Both creating commands, and NEWSECTIONLINE and the rest of the family, take `inferLines?: bool`: the
+//! new view starts with the lines the 3D implies in it, ghosted ([`crate::sweeps`]), for that call
+//! only; else the user's setting, which the keyword `Infer` at their first prompt flips
+//! ([`infer_keyword`], LAMB T611).
+//!
 //! Both creating commands return `{viewId, levelId}` and are one undo step. Unless given a name
 //! (which names both), the level is `Level <n+1>` and the plan is named by storey
 //! ([`default_plan_name`]): `Ground Floor`, `Second Floor`, … `11th Floor`, or `Basement` below
@@ -165,11 +170,15 @@ pub(crate) fn newoffsetplan(s: &mut Session, p: &Value) -> Result<Value> {
         let level = doc.levels.iter().find(|l| l.id == *level_id);
         (level.map_or(0.0, |l| l.floor_elevation.value), level.map_or(0.0, |l| l.order) + 1.0, *transform)
     };
+    let infer = crate::sweeps::infer_param(CMD, p)?;
     let floor = if mode == Some("offset") { from_floor + num(CMD, p, "floorToFloorMm")? } else { num(CMD, p, "floorElevationMm")? };
     let cut_height = opt_num(CMD, p, "cutHeightMm")?;
     let r = create_level_and_plan(s, PlanSpec { name: opt_name(p), floor, cut_height, order, transform })?;
     if let Some(id) = r.get("viewId").and_then(Value::as_u64) {
         enter_space(s, Space::Block(view_block_name(Id(id))))?;
+    }
+    if infer {
+        crate::sweeps::infer_into(&r);
     }
     Ok(r)
 }
@@ -179,6 +188,7 @@ pub(crate) fn newplanline(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "newplanline";
     let from = p.get("fromVerticalViewId").and_then(id_value).ok_or_else(|| bad(CMD, "`fromVerticalViewId` is required"))?;
     let local = point_param(CMD, p, "localPoint")?;
+    let infer = crate::sweeps::infer_param(CMD, p)?;
     let cut_height = opt_num(CMD, p, "cutHeightMm")?;
     let doc = read_document(s.doc()?).map_err(other)?;
     let Some(AnyView::Vertical(vertical)) = doc.views.iter().find(|v| v.id() == from) else {
@@ -194,6 +204,9 @@ pub(crate) fn newplanline(s: &mut Session, p: &Value) -> Result<Value> {
             let cut = json!({ "start": {"x": 0.0, "y": 0.0}, "segments": [{ "to": {"x": CUT_LINE_LENGTH_MM, "y": 0.0} }] });
             let t = json!({ "originX": 0.0, "originY": 0.0, "rotation": 0.0 });
             placeview(s, &json!({ "viewId": from.0, "kind": "vertical", "hostViewId": plan.0, "cutLine": cut, "transform": t, "intent": intent }))?;
+            if infer {
+                crate::sweeps::infer_into(&r);
+            }
             return Ok(r);
         }
         Some(Placement::Vertical { host_view_id, .. })
@@ -215,7 +228,12 @@ pub(crate) fn newplanline(s: &mut Session, p: &Value) -> Result<Value> {
         };
         (through, host_order + 1.0)
     };
-    create_level_and_plan(s, PlanSpec { name: opt_name(p), floor: through.floor_elevation_mm, cut_height, order, transform: through.transform })
+    let spec = PlanSpec { name: opt_name(p), floor: through.floor_elevation_mm, cut_height, order, transform: through.transform };
+    let r = create_level_and_plan(s, spec)?;
+    if infer {
+        crate::sweeps::infer_into(&r);
+    }
+    Ok(r)
 }
 
 // ---------------- shared one-click helpers ----------------
@@ -281,6 +299,22 @@ fn horizontal_preview(s: &Session, view: Id, cursor: Vec2) -> Vec<EntityKind> {
 
 // ---------------- interactive machines ----------------
 
+/// The keyword at a creating command's first prompt that flips [`crate::prefs::infer_lines`].
+pub(crate) const INFER: &str = "Infer";
+
+/// Takes the [`INFER`] keyword: flips the setting and echoes it. `false` for any other input.
+pub(crate) fn infer_keyword(s: &mut Session, prompt: &Prompt, i: &Input) -> bool {
+    let (Input::Text(t) | Input::Keyword(t)) = i else { return false };
+    if prompt.match_keyword(t).as_deref() != Some(INFER) {
+        return false;
+    }
+    match crate::prefs::flip_infer_lines() {
+        Ok(on) => s.echo(format!("Infer lines from 3D: {}", if on { "on" } else { "off" })),
+        Err(e) => s.echo(format!("Infer lines from 3D: not saved, {e}")),
+    }
+    true
+}
+
 /// The last value typed at each NEWOFFSETPLAN number prompt, for this process (TS `getRemembered`).
 static LAST_OFFSET: Mutex<f64> = Mutex::new(3000.0);
 static LAST_HEIGHT: Mutex<f64> = Mutex::new(0.0);
@@ -301,8 +335,8 @@ enum Mode {
     Floating,
 }
 
-/// NEWOFFSETPLAN / NEWPLAN: `New plan or [Offset/Height(/Floating)] <Offset>:` from a placed plan
-/// (`[Height(/Floating)] <Height>` with none), then the distance, elevation or name.
+/// NEWOFFSETPLAN / NEWPLAN: `New plan or [Offset/Height(/Floating)/Infer] <Offset>:` from a placed plan
+/// (`[Height(/Floating)/Infer] <Height>` with none), then the distance, elevation or name.
 struct NewOffsetPlan {
     name: &'static str,
     from: Option<Id>,
@@ -318,6 +352,7 @@ impl NewOffsetPlan {
         if self.name == "newplan" {
             k.push("Floating");
         }
+        k.push(INFER);
         k
     }
 }
@@ -337,6 +372,9 @@ impl Interactive for NewOffsetPlan {
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         // The edited placed plan, else the first one (LAMB T507: plans are placed by default).
         self.from = edited_view(s).filter(|&id| is_placed_plan(s, id)).or_else(|| first_placed_plan(s));
+        if self.name == "newplan" {
+            s.echo("NEWPLAN: adds a floor plan on a new level, or a floating one.");
+        }
         Ok(Step::Continue)
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
@@ -344,6 +382,9 @@ impl Interactive for NewOffsetPlan {
             return Ok(Step::Cancel);
         }
         let Some(mode) = self.mode else {
+            if infer_keyword(s, &self.prompt(s), &i) {
+                return Ok(Step::Continue);
+            }
             let picked = match i {
                 Input::Enter => Some(self.keywords()[0].to_owned()),
                 Input::Text(t) | Input::Keyword(t) => self.prompt(s).match_keyword(&t),
@@ -417,7 +458,7 @@ impl Interactive for NewPlanLine {
         "newplanline"
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        Prompt::new("Click a point to place a plan at that elevation", Accept::POINT)
+        Prompt::new("Click a point to place a plan at that elevation", Accept::POINT).kw(&[INFER])
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         self.view = edited_view(s).filter(|&id| is_vertical(s, id));
@@ -428,6 +469,9 @@ impl Interactive for NewPlanLine {
         Ok(Step::Continue)
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        if infer_keyword(s, &self.prompt(s), &i) {
+            return Ok(Step::Continue);
+        }
         let p = match i {
             Input::Point(p) => p,
             Input::Cancel | Input::Enter => return Ok(Step::Cancel),
@@ -555,7 +599,7 @@ mod tests {
         let (mut s, plan) = project()?;
         s.execute("editview", &json!({ "viewId": plan.0 }))?;
         s.start("newoffsetplan")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height] <Offset>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height/Infer] <Offset>:"));
         s.input(Input::Text("o".into()))?;
         assert_eq!(s.current_prompt().map(|p| p.message).as_deref(), Some("Specify floor-to-floor distance"));
         s.input(Input::Text("3000".into()))?;
@@ -575,12 +619,12 @@ mod tests {
         // LAMB T507: in Model, or editing a floating plan, NEWPLAN offsets from the first placed plan.
         s.execute("editview", &json!({}))?;
         s.start("newoffsetplan")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height] <Offset>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height/Infer] <Offset>:"));
         s.input(Input::Cancel)?;
         let loose = s.execute("newplan", &json!({ "name": "Loose" }))?["viewId"].as_u64().ok_or("no id")?;
         s.execute("editview", &json!({ "viewId": loose }))?;
         s.start("newplan")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height/Floating] <Offset>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height/Floating/Infer] <Offset>:"));
         s.input(Input::Enter)?;
         s.input(Input::Text("3000".into()))?;
         let doc = read_document(s.doc()?)?;

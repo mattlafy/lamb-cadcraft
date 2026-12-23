@@ -3,7 +3,7 @@
 //!
 //! - `newplan {name}` (`npl`): a floating plan view. Interactively NEWPLAN is the TS app's New
 //!   Plan and places by default (`New plan [Offset/Height/Floating]`) — see [`crate::newviews`].
-//! - `newsectionline` / `newelevationline {name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}}` (`nsl`,
+//! - `newsectionline` / `newelevationline {name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}` (`nsl`,
 //!   `nel`): a vertical view placed on a straight cut line in the host view; a floating host plan
 //!   is placed first, in the same undo step ([`crate::viewlife::place_floating_plan`]).
 //! - `editview {viewId?}`: edit inside the view's block; no `viewId` returns to Model.
@@ -253,6 +253,7 @@ fn new_vertical(s: &mut Session, p: &Value, cmd: &str, intent: VerticalIntent) -
     let host = p.get("hostViewId").and_then(id_value).ok_or_else(|| bad(cmd, "`hostViewId` is required"))?;
     let from = point_param(cmd, p, "cutFrom")?;
     let to = point_param(cmd, p, "cutTo")?;
+    let infer = crate::sweeps::infer_param(cmd, p)?;
     let doc = read_document(s.doc()?).map_err(other)?;
     let host_view = doc.views.iter().find(|v| v.id() == host).ok_or_else(|| other("No such host view"))?;
     match host_view {
@@ -264,7 +265,11 @@ fn new_vertical(s: &mut Session, p: &Value, cmd: &str, intent: VerticalIntent) -
         _ => {}
     }
     let placement = Placement::Vertical { cut_line: line2(from, to), host_view_id: host, transform: IDENTITY_TRANSFORM, flipped: None };
-    create(s, AnyView::Vertical(VerticalView { id: Id(0), name, intent, entities: Vec::new(), placement: Some(placement) }))
+    let r = create(s, AnyView::Vertical(VerticalView { id: Id(0), name, intent, entities: Vec::new(), placement: Some(placement) }))?;
+    if infer {
+        crate::sweeps::infer_into(&r);
+    }
+    Ok(r)
 }
 
 fn newsectionline(s: &mut Session, p: &Value) -> Result<Value> {
@@ -602,8 +607,9 @@ impl Interactive for NewVertical {
             (None, _) if self.one_click => {
                 let article = if self.intent == VerticalIntent::Elevation { "an" } else { "a" };
                 Prompt::new(format!("Click a point for {article} {} perpendicular to this one", self.word().to_ascii_lowercase()), Accept::POINT)
+                    .kw(&[newviews::INFER])
             }
-            (None, _) => Prompt::new("Specify first point of cut line", Accept::POINT),
+            (None, _) => Prompt::new("Specify first point of cut line", Accept::POINT).kw(&[newviews::INFER]),
             (Some(a), None) => Prompt::new("Specify second point of cut line", Accept::POINT).base(a),
             (Some(_), Some(_)) => Prompt::new(format!("Enter {} name", self.word().to_ascii_lowercase()), Accept::TEXT).default(self.default_name(s)),
         }
@@ -615,11 +621,20 @@ impl Interactive for NewVertical {
             return Ok(Step::Done);
         }
         self.one_click = self.host.is_some_and(|h| newviews::is_placed_vertical(s, h));
+        // The command stays in the view it was started in, so it does not promise to open the new one.
+        s.echo(if self.intent == VerticalIntent::Elevation {
+            "NEWELEVATIONLINE: draw where the building is looked at from; an elevation to draw in is added to the views."
+        } else {
+            "NEWSECTIONLINE: draw where the building is cut; a section to draw in is added to the views."
+        });
         Ok(Step::Continue)
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         if i == Input::Cancel {
             return Ok(Step::Cancel);
+        }
+        if self.first.is_none() && newviews::infer_keyword(s, &self.prompt(s), &i) {
+            return Ok(Step::Continue);
         }
         if let (true, None, Some(view)) = (self.one_click, self.first, self.host) {
             match i {
@@ -881,32 +896,32 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("newplan", "New Plan", newplan).alias(&["npl"]).params("{name}").menu(MENU_NEW_VIEW).interactive(newviews::newplan_machine),
         CommandSpec::new("newoffsetplan", "New Offset Plan", newviews::newoffsetplan)
             .alias(&["np"])
-            .params("{mode: \"offset\"|\"height\", fromViewId, floorToFloorMm | floorElevationMm, name?, cutHeightMm?}")
+            .params("{mode: \"offset\"|\"height\", fromViewId, floorToFloorMm | floorElevationMm, name?, cutHeightMm?, inferLines?}")
             .menu(MENU_NEW_VIEW)
             .interactive(newviews::newoffsetplan_machine),
         CommandSpec::new("newplanline", "Plan Here", newviews::newplanline)
             .alias(&["npln"])
-            .params("{fromVerticalViewId, localPoint:{x,y}, name?, cutHeightMm?}")
+            .params("{fromVerticalViewId, localPoint:{x,y}, name?, cutHeightMm?, inferLines?}")
             .menu(MENU_NEW_VIEW)
             .interactive(newviews::newplanline_machine),
         CommandSpec::new("newsectionline", "New Section Line", newsectionline)
             .alias(&["nsl"])
-            .params("{name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}}")
+            .params("{name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}")
             .menu(MENU_NEW_VIEW)
             .interactive(newsectionline_machine),
         CommandSpec::new("newelevationline", "New Elevation Line", newelevationline)
             .alias(&["nel"])
-            .params("{name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}}")
+            .params("{name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}")
             .menu(MENU_NEW_VIEW)
             .interactive(newelevationline_machine),
         CommandSpec::new("newoffsetsection", "New Offset Section", crate::offsetviews::newoffsetsection)
             .alias(&["nos"])
-            .params("{fromViewId, offsetMm, name?}")
+            .params("{fromViewId, offsetMm, name?, inferLines?}")
             .menu(MENU_NEW_VIEW)
             .interactive(crate::offsetviews::newoffsetsection_machine),
         CommandSpec::new("newoffsetelevation", "New Offset Elevation", crate::offsetviews::newoffsetelevation)
             .alias(&["noe"])
-            .params("{fromViewId, offsetMm, name?}")
+            .params("{fromViewId, offsetMm, name?, inferLines?}")
             .menu(MENU_NEW_VIEW)
             .interactive(crate::offsetviews::newoffsetelevation_machine),
         CommandSpec::new("newdetail", "New Detail", newdetail).params("{name, cutDirection?}").menu(MENU_NEW_VIEW).interactive(newdetail_machine),
@@ -1275,7 +1290,7 @@ mod tests {
     fn newplan_floating_takes_the_default_name_enters_it_and_undoes() -> R {
         let mut s = session()?;
         s.start("newplan")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Height/Floating] <Height>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Height/Floating/Infer] <Height>:"));
         s.input(Input::Text("f".into()))?;
         assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Enter plan name <Plan 1>:"));
         s.input(Input::Enter)?;

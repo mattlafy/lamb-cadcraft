@@ -36,7 +36,7 @@ fn register() {
 /// these tests start from the converged drawing that leaves.
 fn settled(mut d: Drawing) -> Result<Drawing, Box<dyn std::error::Error>> {
     let before = d.clone();
-    lamb_cadcraft::run_sweeps(&before, &mut d, "2026-01-01T00:00:00.000Z")?;
+    lamb_cadcraft::run_sweeps(&before, &mut d, "2026-01-01T00:00:00.000Z", &[])?;
     Ok(d)
 }
 

@@ -55,7 +55,7 @@ enum Sweep {
 
 fn run(sweep: Sweep, doc: &mut impl lamb_core::derivation::write::ProjectWrite, mint: &mut impl FnMut() -> Id) -> Result<ReconcileResult, String> {
     match sweep {
-        Sweep::AiLines => reconcile_ai_lines(doc, NOW, mint),
+        Sweep::AiLines => reconcile_ai_lines(doc, NOW, None, mint),
         Sweep::SolidCuts => reconcile_solid_cut_lines(doc, mint),
     }
 }
@@ -263,7 +263,7 @@ fn first_sweep_after_import_keeps_every_ai_line() -> R {
     let before_lines = ai_lines(&d)?;
     assert!(!before_lines.is_empty(), "the fixture carries AI lines");
     let before = d.clone();
-    run_sweeps(&before, &mut d, NOW)?;
+    run_sweeps(&before, &mut d, NOW, &[])?;
     let ids = |l: &[(Id, Id, AiOrigin, Polyline2)]| l.iter().map(|x| (x.0, x.2.proposal_id.clone())).collect::<Vec<_>>();
     assert_eq!(ids(&ai_lines(&d)?), ids(&before_lines), "no AI line created or removed; each keeps its handle");
     Ok(())
@@ -428,15 +428,15 @@ fn solid_cut_session() -> Result<Session, Box<dyn std::error::Error>> {
     s.execute("pline", &json!({ "vertices": [[0, 0], [2000, 0], [2000, 8000], [0, 8000]], "closed": true }))?;
     s.execute(
         "newsectionline",
-        &json!({ "name": "A", "hostViewId": plan, "cutFrom": { "x": -1000, "y": 4000 }, "cutTo": { "x": 3000, "y": 4000 } }),
+        &json!({ "name": "A", "hostViewId": plan, "cutFrom": { "x": -1000, "y": 4000 }, "cutTo": { "x": 3000, "y": 4000 }, "inferLines": true }),
     )?;
     s.execute(
         "newsectionline",
-        &json!({ "name": "B", "hostViewId": plan, "cutFrom": { "x": 1000, "y": -1000 }, "cutTo": { "x": 1000, "y": 9000 } }),
+        &json!({ "name": "B", "hostViewId": plan, "cutFrom": { "x": 1000, "y": -1000 }, "cutTo": { "x": 1000, "y": 9000 }, "inferLines": true }),
     )?;
     s.execute(
         "newsectionline",
-        &json!({ "name": "C", "hostViewId": plan, "cutFrom": { "x": -1000, "y": 2000 }, "cutTo": { "x": 3000, "y": 2000 } }),
+        &json!({ "name": "C", "hostViewId": plan, "cutFrom": { "x": -1000, "y": 2000 }, "cutTo": { "x": 3000, "y": 2000 }, "inferLines": true }),
     )?;
     Ok(s)
 }
@@ -575,7 +575,7 @@ fn rectangle_session(as_lines: bool) -> Result<(Session, Id, Id, Vec<Id>), Box<d
     let rect: Vec<Id> = DrawingProject::new(s.doc()?)?.entities(plan).map(|e| e.id).filter(|id| !before.contains(id)).collect();
     let section = s.execute(
         "newsectionline",
-        &json!({ "name": "A", "hostViewId": plan.0, "cutFrom": { "x": -1000, "y": 1500 }, "cutTo": { "x": 5000, "y": 1500 } }),
+        &json!({ "name": "A", "hostViewId": plan.0, "cutFrom": { "x": -1000, "y": 1500 }, "cutTo": { "x": 5000, "y": 1500 }, "inferLines": true }),
     )?["viewId"]
         .as_u64()
         .ok_or("section id")?;
