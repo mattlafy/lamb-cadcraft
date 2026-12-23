@@ -333,6 +333,8 @@ mod tests {
     #[test]
     fn clicking_a_rendered_row_switches_the_space() {
         let _ = register_row_source(source);
+        // Here too: another test registering the tabs between two frames would move the rows.
+        let _ = register_tabs(&TWO);
         let app = CadApp::new(Session::default(), crate::Services::default());
         let name = app.session.doc().unwrap().layouts.first().map(|l| l.name.clone()).unwrap();
         let mut h = egui_kittest::Harness::builder().with_size(vec2(240.0, 300.0)).build_ui_state(|ui, app: &mut CadApp| show(app, ui), app);
@@ -346,6 +348,8 @@ mod tests {
     #[test]
     fn a_cell_click_runs_the_cells_command_not_the_rows() {
         let _ = register_row_source(source);
+        // Here too: another test registering the tabs between two frames would move the rows.
+        let _ = register_tabs(&TWO);
         let mut app = CadApp::new(Session::default(), crate::Services::default());
         let rows = rows(&app);
         assert_eq!(activate_cell(&mut app, &rows[1], 0), None, "Model has no cell");
