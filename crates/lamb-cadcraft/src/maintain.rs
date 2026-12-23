@@ -86,8 +86,8 @@ use lamb_core::model::{Actor, AiOrigin, AnyView, DrawingLayer, Id, Level, LineRo
 
 use crate::convert::{apply_corners, from_polyline, to_polyline};
 use crate::overlays::{marker_radius_at, semi_axes, view_of};
-use crate::project::DrawingProject;
-use crate::schema::{LambDocument, SchemaError, UnlinkedPair, read_document, read_entity_data, set_entity_data, write_document};
+use crate::project::{DrawingProject, Reading, keep_reading};
+use crate::schema::{SchemaError, UnlinkedPair, read_document, read_entity_data, set_entity_data, write_document};
 
 /// What [`maintain_links`] changed, as link ids.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -406,8 +406,7 @@ pub(crate) struct Before {
     revision: u64,
     /// While this is held no other drawing takes the address, and an edit of this one leaves it.
     drawing: Weak<Drawing>,
-    doc: LambDocument,
-    layers: Vec<DrawingLayer>,
+    read: Arc<Reading>,
     /// Each view's entities, in the document's order.
     views: Vec<(Id, Vec<Kept>)>,
     /// Entity id -> its place in `views`.
@@ -436,8 +435,9 @@ impl Before {
         let views: Vec<(Id, Vec<Kept>)> = p.views().map(|v| (v.id, p.entities(v.id).map(keep).collect())).collect();
         let places = views.iter().enumerate().flat_map(|(v, (_, es))| es.iter().enumerate().map(move |(i, e)| (e.id, (v, i))));
         let at = places.collect();
-        let (doc, layers) = (p.document().clone(), p.layers().to_vec());
-        Ok(Before { uid, revision, drawing: Arc::downgrade(drawing), doc, layers, views, at })
+        let read = p.reading().clone();
+        keep_reading(drawing, &read);
+        Ok(Before { uid, revision, drawing: Arc::downgrade(drawing), read, views, at })
     }
 
     /// It was read from this state of this drawing.
@@ -459,7 +459,7 @@ struct Moved<'a> {
 
 impl ProjectRead for Moved<'_> {
     fn views(&self) -> impl Iterator<Item = ViewRef<'_>> {
-        self.before.doc.views.iter().map(view_ref)
+        self.before.read.doc.views.iter().map(view_ref)
     }
 
     fn entities(&self, view: Id) -> impl Iterator<Item = EntityRef<'_>> {
@@ -474,23 +474,23 @@ impl ProjectRead for Moved<'_> {
     }
 
     fn links(&self) -> impl Iterator<Item = &LinkRecord> {
-        self.before.doc.links.iter()
+        self.before.read.doc.links.iter()
     }
 
     fn layers(&self) -> &[DrawingLayer] {
-        &self.before.layers
+        &self.before.read.layers
     }
 
     fn level(&self, id: Id) -> Option<&Level> {
-        self.before.doc.levels.iter().find(|l| l.id == id)
+        self.before.read.doc.levels.iter().find(|l| l.id == id)
     }
 
     fn defaults(&self) -> &ProjectDefaults {
-        &self.before.doc.defaults
+        &self.before.read.doc.defaults
     }
 
     fn suppressed_proposals(&self) -> &[String] {
-        &self.before.doc.suppressed_proposals
+        &self.before.read.doc.suppressed_proposals
     }
 }
 
@@ -566,29 +566,57 @@ pub(crate) fn apply_travels(after: &mut Drawing, travels: &[FaceTravel]) -> Resu
     reseat(after, &moved.iter().map(|t| t.entity_id).collect())
 }
 
+/// The markers of the views of one reading of a drawing, each view's worked out once, when first asked for.
+#[derive(Default)]
+struct ViewMarkers(BTreeMap<Id, Vec<Marker>>);
+
+impl ViewMarkers {
+    fn of(&mut self, p: &DrawingProject<'_>, view: Id) -> Result<&[Marker], SchemaError> {
+        Ok(match self.0.entry(view) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(compute_link_markers_for_view(p, view).map_err(derivation_error)?),
+        })
+    }
+
+    /// `link_still_coincides`, without working a view's markers out again for every link.
+    fn hold(&mut self, p: &DrawingProject<'_>, link: &LinkRecord) -> Result<bool, SchemaError> {
+        let holds = self.holds_one_way(p, &link.a, &link.b)? || self.holds_one_way(p, &link.b, &link.a)?;
+        debug_assert_eq!(Ok(holds), link_still_coincides(p, link));
+        Ok(holds)
+    }
+
+    fn holds_one_way(&mut self, p: &DrawingProject<'_>, drawn: &LinkAnchor, source: &LinkAnchor) -> Result<bool, SchemaError> {
+        let Some(entity) = p.entity(drawn.entity_id) else { return Ok(false) };
+        let Some(seg) = entity.polyline.as_deref().and_then(|poly| resolved_segments(poly).into_iter().find(|s| s.index == drawn.segment_index))
+        else {
+            return Ok(false);
+        };
+        let at = point_at_param(&seg, drawn.segment_param);
+        let markers = self.of(p, entity.view_id)?;
+        let marker = markers.iter().find(|m| m.source_entity_id == source.entity_id && m.source_segment_index == source.segment_index);
+        Ok(marker.is_some_and(|m| (m.position.x - at.x).hypot(m.position.y - at.y) <= marker_reach()))
+    }
+}
+
 /// Puts each end of every link touching a `moved` entity back on its crossing. A slide changes a
 /// segment's length, so a stored param drifts off the crossing, and with both ends drifting a live
 /// link reads as broken. An end moves only when the marker its partner makes in its view lies on its
 /// own segment (within a link's slack) and it is not there already.
 fn reseat(after: &mut Drawing, moved: &BTreeSet<Id>) -> Result<(), SchemaError> {
-    let seats: Vec<(Id, Option<f64>, Option<f64>)> = {
+    let (seats, mut doc) = {
         let p = DrawingProject::new(after)?;
         let entities = entity_map(&p);
-        let mut markers: BTreeMap<Id, Vec<Marker>> = BTreeMap::new();
-        let mut seats = Vec::new();
+        let mut markers = ViewMarkers::default();
+        let mut seats: Vec<(Id, Option<f64>, Option<f64>)> = Vec::new();
         for link in p.document().links.iter().filter(|l| moved.contains(&l.a.entity_id) || moved.contains(&l.b.entity_id)) {
             let mut seat = |end: &LinkAnchor, source: &LinkAnchor| -> Result<Option<f64>, SchemaError> {
                 let Some((view, Some(poly))) = entities.get(&end.entity_id) else { return Ok(None) };
                 let Some(seg) = resolved_segments(poly).into_iter().nth(end.segment_index) else { return Ok(None) };
-                if !markers.contains_key(view) {
-                    markers.insert(*view, compute_link_markers_for_view(&p, *view).map_err(derivation_error)?);
-                }
                 let at = point_at_param(&seg, end.segment_param);
                 // An arc can cross twice: the crossing nearest where the end was.
                 let nearest = markers
-                    .get(view)
-                    .into_iter()
-                    .flatten()
+                    .of(&p, *view)?
+                    .iter()
                     .filter(|m| m.source_entity_id == source.entity_id && m.source_segment_index == source.segment_index)
                     .map(|m| (closest_point_on_segment(&seg, m.position), (m.position.x - at.x).hypot(m.position.y - at.y)))
                     .filter(|(c, _)| c.distance <= marker_reach())
@@ -600,12 +628,11 @@ fn reseat(after: &mut Drawing, moved: &BTreeSet<Id>) -> Result<(), SchemaError> 
                 seats.push((link.id, a, b));
             }
         }
-        seats
+        if seats.is_empty() {
+            return Ok(());
+        }
+        (seats, p.document().clone())
     };
-    if seats.is_empty() {
-        return Ok(());
-    }
-    let mut doc = read_document(after)?;
     for link in &mut doc.links {
         let Some((_, a, b)) = seats.iter().find(|(id, _, _)| *id == link.id) else { continue };
         link.a.segment_param = a.unwrap_or(link.a.segment_param);
@@ -740,6 +767,9 @@ fn reanchor(before_entities: &EntityMap, after: &mut Drawing) -> Result<Vec<Id>,
 /// on a layer whose default is `Cut` gets `Cut` in a plan view and `Seen` in a vertical or detail
 /// view, written into its `EntityData`. Any other layer default, or a concrete stored role, is left.
 fn stamp_roles(after: &mut Drawing, new_entities: &[Id]) -> Result<Vec<Id>, SchemaError> {
+    if new_entities.is_empty() {
+        return Ok(Vec::new());
+    }
     let writes: Vec<(Id, LineRole)> = {
         let p = DrawingProject::new(after)?;
         new_entities
@@ -859,45 +889,62 @@ pub(crate) fn unlink_covers_ends(p: &DrawingProject<'_>, u: &UnlinkedPair, a: &L
     (on(u.a, a) && on(u.b, b)) || (on(u.a, b) && on(u.b, a))
 }
 
-/// Steps 3 and 3b for one entity: appends the links it forms through its view's markers. `widened`
-/// is step 3b's entity, one the command touched rather than created.
-fn auto_link(after: &mut Drawing, id: Id, now: &str, widened: bool, report: &mut MaintenanceReport) -> Result<(), SchemaError> {
-    let actor = Actor::User { user_id: "local".into() };
-    let mut records: Vec<LinkRecord> = {
-        let p = DrawingProject::new(after)?;
-        let Some(entity) = p.entity(id) else { return Ok(()) };
-        // TS T113: a reference line never auto-links.
-        if resolve_entity_role(p.layers(), entity.role, entity.layer_id) == LineRole::Reference || (widened && is_proposal(&entity)) {
-            return Ok(());
-        }
-        let mut placeholder = 0u64;
-        let mut mint = || {
-            placeholder += 1;
-            Id(placeholder)
+/// Steps 3 and 3b: appends the links each of `ids` forms through its view's markers, in turn, each
+/// seeing the links of the ones before it. `widened`: they are step 3b's entities, which the command
+/// touched rather than created.
+fn auto_link(after: &mut Drawing, ids: &[Id], now: &str, widened: bool, report: &mut MaintenanceReport) -> Result<(), SchemaError> {
+    let mut left = ids.iter();
+    while !left.as_slice().is_empty() {
+        // One reading serves until an entity forms links.
+        let (mut records, mut doc) = {
+            let p = DrawingProject::new(after)?;
+            let mut formed = Vec::new();
+            for &id in left.by_ref() {
+                formed = links_formed(&p, id, now, widened)?;
+                if !formed.is_empty() {
+                    break;
+                }
+            }
+            if formed.is_empty() {
+                return Ok(());
+            }
+            (formed, p.document().clone())
         };
-        let doc = p.document();
-        let mut found = find_auto_links(&p, &entity, &actor, now, &mut mint).map_err(derivation_error)?;
-        found.retain(|r| !already_joined(&doc.links, r) && !doc.unlinked.iter().any(|u| unlink_covers(&p, u, r)));
-        if !found.is_empty() {
-            let markers = compute_link_markers_for_view(&p, entity.view_id).map_err(derivation_error)?;
-            found.retain(|r| {
-                let Some(m) = marker_of(&markers, &r.b) else { return false };
-                let settled = widened && (m.filled || p.entity(m.source_entity_id).is_some_and(|e| is_proposal(&e)));
-                !settled && !ambiguous(&p, entity.view_id, &markers, m)
-            });
+        for r in &mut records {
+            r.id = Id(after.new_handle().0);
+            report.created.push(r.id);
         }
-        found
+        doc.links.extend(records);
+        write_document(after, &doc)?;
+    }
+    Ok(())
+}
+
+/// The links entity `id` of `p` forms ([`auto_link`]), their own ids still to be given.
+fn links_formed(p: &DrawingProject<'_>, id: Id, now: &str, widened: bool) -> Result<Vec<LinkRecord>, SchemaError> {
+    let actor = Actor::User { user_id: "local".into() };
+    let Some(entity) = p.entity(id) else { return Ok(Vec::new()) };
+    // TS T113: a reference line never auto-links.
+    if resolve_entity_role(p.layers(), entity.role, entity.layer_id) == LineRole::Reference || (widened && is_proposal(&entity)) {
+        return Ok(Vec::new());
+    }
+    let mut placeholder = 0u64;
+    let mut mint = || {
+        placeholder += 1;
+        Id(placeholder)
     };
-    if records.is_empty() {
-        return Ok(());
+    let doc = p.document();
+    let mut found = find_auto_links(p, &entity, &actor, now, &mut mint).map_err(derivation_error)?;
+    found.retain(|r| !already_joined(&doc.links, r) && !doc.unlinked.iter().any(|u| unlink_covers(p, u, r)));
+    if !found.is_empty() {
+        let markers = compute_link_markers_for_view(p, entity.view_id).map_err(derivation_error)?;
+        found.retain(|r| {
+            let Some(m) = marker_of(&markers, &r.b) else { return false };
+            let settled = widened && (m.filled || p.entity(m.source_entity_id).is_some_and(|e| is_proposal(&e)));
+            !settled && !ambiguous(p, entity.view_id, &markers, m)
+        });
     }
-    for r in &mut records {
-        r.id = Id(after.new_handle().0);
-        report.created.push(r.id);
-    }
-    let mut doc = read_document(after)?;
-    doc.links.extend(records);
-    write_document(after, &doc)
+    Ok(found)
 }
 
 /// Step 3c: [`auto_link`], as step 3b, for the one line left at each hollow marker the command
@@ -951,10 +998,7 @@ fn sweep_markers(
         }
         lines
     };
-    for line in lines {
-        auto_link(after, line, now, true, report)?;
-    }
-    Ok(())
+    auto_link(after, &lines.into_iter().collect::<Vec<_>>(), now, true, report)
 }
 
 /// Keeps `after`'s links true to its geometry, given the drawing `before` the command ran and the
@@ -985,7 +1029,7 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
     }
 
     // 1 + 2: drop and re-check, against one read of `after`.
-    let (new_entities, touched_entities, links, unlinked) = {
+    let (new_entities, touched_entities, links, unlinked, relayered) = {
         let p = DrawingProject::new(after)?;
         let after_entities = entity_map(&p);
         let after_layers = entity_layers(&p);
@@ -1000,6 +1044,7 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
         };
         let mut links = Vec::with_capacity(p.document().links.len());
         let mut changed = false;
+        let mut markers = ViewMarkers::default();
         for link in &p.document().links {
             let (a, b) = (link.a.entity_id, link.b.entity_id);
             if !after_entities.contains_key(&a) || !after_entities.contains_key(&b) {
@@ -1009,7 +1054,7 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
             }
             let mut link = link.clone();
             if touched(a) || touched(b) {
-                let holds = link_still_coincides(&p, &link).map_err(derivation_error)?;
+                let holds = markers.hold(&p, &link)?;
                 if !holds {
                     report.separated.push(link.id);
                     changed = true;
@@ -1029,7 +1074,8 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
         let unlinked: Vec<UnlinkedPair> =
             held.iter().filter(|u| after_entities.contains_key(&u.a.0) && after_entities.contains_key(&u.b.0)).cloned().collect();
         report.unlinks_forgotten = held.len() - unlinked.len();
-        (new_entities, touched_entities, changed.then_some(links), unlinked)
+        let relayered = after_layers.iter().any(|(id, layer)| before_layers.get(id).is_some_and(|was| was != layer));
+        (new_entities, touched_entities, changed.then_some(links), unlinked, relayered)
     };
     if links.is_some() || report.unlinks_forgotten > 0 {
         let mut doc = read_document(after)?;
@@ -1044,18 +1090,16 @@ pub fn maintain_links(before: &Drawing, after: &mut Drawing, now: &str, travel_s
     report.stamped = stamp_roles(after, &new_entities)?;
 
     // 3: auto-link each new entity, in handle order, each seeing the links of the ones before it.
-    for &id in &new_entities {
-        auto_link(after, id, now, false, &mut report)?;
-    }
+    auto_link(after, &new_entities, now, false, &mut report)?;
     // 3b: then each entity the command touched, so a line that came to meet a marker links too.
-    for &id in &touched_entities {
-        auto_link(after, id, now, true, &mut report)?;
-    }
+    auto_link(after, &touched_entities, now, true, &mut report)?;
     // 3c: then the lines left at a marker the command changed the company of.
     sweep_markers(&before_entities, after, &touched_entities, &new_entities, now, &mut report)?;
 
     // 4: a layer change carries the entity's automatic-link component with it.
-    report.relayered = crate::relayer::cascade_layers(before, after)?;
+    if relayered {
+        report.relayered = crate::relayer::cascade_layers(before, after)?;
+    }
     Ok(report)
 }
 

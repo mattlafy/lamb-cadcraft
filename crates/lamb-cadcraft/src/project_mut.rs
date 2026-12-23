@@ -12,6 +12,7 @@
 //! [`crate::sweeps`]). Only polyline geometry can be written. `insert_entity` appends (only the
 //! `invert_*` functions call it, and the fork's undo is the drawing snapshot).
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use cadcraft_doc::{Common, Drawing, Entity, EntityKind, Handle, Space, Transparency};
@@ -22,7 +23,7 @@ use lamb_core::geometry::{Point2, Polyline2};
 use lamb_core::model::{AiOrigin, DrawingEntity, DrawingLayer, EntityGeometry, Id, Level, LineRole, LinkRecord, ProjectDefaults};
 
 use crate::convert::{apply_corners, from_polyline, to_polyline};
-use crate::project::{Parsed, entities, parse};
+use crate::project::{LinksAt, Parsed, entities, entity_ref, links_at, links_touching, parse};
 use crate::schema::{EntityData, LambDocument, SchemaError, set_entity_data, view_block_name, write_document};
 
 /// A CADCraft drawing seen as a writable LAMB document.
@@ -31,6 +32,8 @@ pub struct DrawingProjectMut<'a> {
     doc: LambDocument,
     layers: Vec<DrawingLayer>,
     entity_data: HashMap<Handle, EntityData>,
+    /// Made when first asked for; whatever can change `doc.links` empties it.
+    links_at: OnceCell<LinksAt>,
     /// The first entity write that failed (a slot that would not serialise, a missing block);
     /// reported by [`DrawingProjectMut::finish`], since the trait's setters return nothing.
     error: Option<String>,
@@ -40,7 +43,7 @@ impl<'a> DrawingProjectMut<'a> {
     /// Parses every LAMB slot once; any malformed one, or a future `schemaVersion`, is an error.
     pub fn new(drawing: &'a mut Drawing) -> Result<Self, SchemaError> {
         let Parsed { doc, layers, entity_data } = parse(drawing)?;
-        Ok(DrawingProjectMut { drawing, doc, layers, entity_data, error: None })
+        Ok(DrawingProjectMut { drawing, doc, layers, entity_data, links_at: OnceCell::new(), error: None })
     }
 
     /// The in-memory LAMB document (with every link / suppression written so far).
@@ -49,6 +52,7 @@ impl<'a> DrawingProjectMut<'a> {
     }
 
     pub fn document_mut(&mut self) -> &mut LambDocument {
+        self.links_at.take();
         &mut self.doc
     }
 
@@ -173,14 +177,30 @@ impl ProjectRead for DrawingProjectMut<'_> {
     fn suppressed_proposals(&self) -> &[String] {
         &self.doc.suppressed_proposals
     }
+
+    fn entity(&self, id: Id) -> Option<EntityRef<'_>> {
+        let view = self.entity_view_id(id)?;
+        let e = self.drawing.block(&view_block_name(view))?.entities.get(Handle(id.0))?;
+        Some(entity_ref(&self.entity_data, view, e))
+    }
+
+    fn entity_view_id(&self, id: Id) -> Option<Id> {
+        self.view_of(Handle(id.0))
+    }
+
+    fn links_touching(&self, entity: Id) -> Vec<&LinkRecord> {
+        links_touching(&self.doc.links, self.links_at.get_or_init(|| links_at(&self.doc.links)), entity)
+    }
 }
 
 impl ProjectWrite for DrawingProjectMut<'_> {
     fn push_link(&mut self, link: LinkRecord) {
+        self.links_at.take();
         self.doc.links.push(link);
     }
 
     fn take_links(&mut self, pred: &mut dyn FnMut(&LinkRecord) -> bool) -> Vec<LinkRecord> {
+        self.links_at.take();
         let (taken, kept) = std::mem::take(&mut self.doc.links).into_iter().partition(|l| pred(l));
         self.doc.links = kept;
         taken

@@ -59,7 +59,7 @@ use lamb_core::model::{AnyView, Id, VerticalIntent};
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, area_text, room_tags};
 use crate::schedule::{ElevationMark, PlanMark, elevation_marks, plan_marks};
-use crate::schema::{annotation_block_name, read_document, view_block_name};
+use crate::schema::{annotation_block_name, read_entity_data, view_block_name};
 use crate::sheets::{enlarged_windows, sheet_refs, view_scale};
 use crate::walltypes::{WallTag, wall_tags};
 
@@ -130,6 +130,14 @@ fn near(a: Vec3, b: Vec3) -> bool {
 
 /// The box around each enlarged area of view `id` and the sheet it is on, at 1:`scale`.
 fn enlarged_boxes(d: &Drawing, id: Id, scale: f64) -> Vec<Item> {
+    // Few views have one, and `enlarged_windows` reads the whole LAMB document.
+    let enlarges = |e: &Entity| {
+        matches!(e.kind, EntityKind::Viewport(_))
+            && read_entity_data(&e.common).is_ok_and(|x| x.enlarged && (x.view_id == Some(id) || x.assembly_of == Some(id)))
+    };
+    if !d.layouts.iter().any(|l| l.entities.iter().any(|e| enlarges(e))) {
+        return Vec::new();
+    }
     let height = CUT_TEXT_MM * k(scale);
     let mut out = Vec::new();
     for (w, sheet) in enlarged_windows(d, id) {
@@ -308,7 +316,7 @@ pub(crate) fn room_tag_items(at: Vec3, name: &str, number: &str, area: &str, hei
 /// its level lines (an elevation then its opening marks), and either the box of each enlarged area; a detail in `detail_note_views` its layer
 /// notes ([`crate::detailnotes`]); nothing for an unplaced plan or vertical view or any other detail.
 fn wanted(
-    d: &Drawing,
+    dp: &DrawingProject,
     id: Id,
     sheet_of: &dyn Fn(Id) -> Option<String>,
     marks: &[PlanMark],
@@ -316,7 +324,7 @@ fn wanted(
     rooms: &[RoomTag],
     tags: &[WallTag],
 ) -> Result<Vec<Item>, String> {
-    let dp = DrawingProject::new(d).map_err(|e| e.to_string())?;
+    let d = dp.drawing();
     if dp.view(id).is_some_and(|v| v.kind == ViewKind::Detail) {
         if !dp.document().detail_note_views.contains(&id) {
             return Ok(Vec::new());
@@ -332,22 +340,22 @@ fn wanted(
     let Some(view) = dp.view(id).filter(|v| v.placement.is_some()) else { return Ok(Vec::new()) };
     let scale = view_scale(d, dp.document(), id);
     if view.kind == ViewKind::Vertical {
-        let mut out = level_lines(d, &dp, id, scale);
+        let mut out = level_lines(d, dp, id, scale);
         let height = CUT_TEXT_MM * k(scale);
         out.extend(elevation.iter().filter(|m| m.view == id).map(|m| Item::Text(v(m.at.x, m.at.y), m.mark.clone(), height)));
         if dp.document().auto_dim_elevations.contains(&id) {
             let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
             out.extend(
-                crate::autodim::elevation(d, &dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)),
+                crate::autodim::elevation(d, dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)),
             );
         }
         if dp.document().auto_dim_sections.contains(&id) {
             let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
             out.extend(
-                crate::autodim::section(d, &dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)),
+                crate::autodim::section(d, dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)),
             );
         }
-        out.extend(grid_items(d, &dp, id, true, k(scale))?);
+        out.extend(grid_items(d, dp, id, true, k(scale))?);
         out.extend(enlarged_boxes(d, id, scale));
         return Ok(out);
     }
@@ -355,9 +363,9 @@ fn wanted(
     let f = k(scale);
     let height = CUT_TEXT_MM * f;
     let mut out = Vec::new();
-    for c in compute_cut_lines_for_view(&dp, plan)? {
+    for c in compute_cut_lines_for_view(dp, plan)? {
         let sheet = sheet_of(c.source_view_id);
-        if is_elevation(&dp, c.source_view_id) {
+        if is_elevation(dp, c.source_view_id) {
             let mid = v((c.from.x + c.to.x) / 2.0, (c.from.y + c.to.y) / 2.0);
             out.extend(elevation_marker(mid, (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f));
             continue;
@@ -377,21 +385,21 @@ fn wanted(
     }
     if dp.document().auto_dim_plans.contains(&plan) {
         let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::strings(&dp, plan, f).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
+        out.extend(crate::autodim::strings(dp, plan, f).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
     }
     if dp.document().auto_dim_interior_plans.contains(&plan) {
         let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::interior(&dp, plan).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
+        out.extend(crate::autodim::interior(dp, plan).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
     }
     if dp.document().auto_dim_locate_plans.contains(&plan) {
         let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::locate(&dp, plan).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
+        out.extend(crate::autodim::locate(dp, plan).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
     }
     if dp.document().auto_dim_grid_plans.contains(&plan) {
         let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::grid(&dp, plan, f).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
+        out.extend(crate::autodim::grid(dp, plan, f).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
     }
-    out.extend(grid_items(d, &dp, plan, false, f)?);
+    out.extend(grid_items(d, dp, plan, false, f)?);
     out.extend(enlarged_boxes(d, id, scale));
     Ok(out)
 }
@@ -635,17 +643,19 @@ fn replace_block(d: &mut Drawing, plan: Id, items: &[Item]) -> Result<(), String
 
 /// Per view whose block must change: the view and its wanted items.
 fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
-    let doc = read_document(d).map_err(|e| e.to_string())?;
+    let dp = DrawingProject::new(d).map_err(|e| e.to_string())?;
+    let doc = dp.document();
     let blocks: Vec<(Id, String)> = doc.views.iter().map(|v| (v.id(), view_block_name(v.id()))).collect();
     let refs = sheet_refs(d, &blocks);
     let sheet_of = |id: Id| refs.iter().find(|(v, _, _)| *v == id).map(|(_, n, l)| format!("{n}/{l}"));
     let marks = plan_marks(d);
-    let elevation = elevation_marks(d);
+    // Both mark the openings of the plans, and finding those is the slow part: none, and neither has any.
+    let elevation = if marks.is_empty() { Vec::new() } else { elevation_marks(d) };
     let rooms = room_tags(d);
     let tags = wall_tags(d);
     let mut out = Vec::new();
     for p in doc.views.iter().map(AnyView::id) {
-        let want = wanted(d, p, &sheet_of, &marks, &elevation, &rooms, &tags)?;
+        let want = wanted(&dp, p, &sheet_of, &marks, &elevation, &rooms, &tags)?;
         let changed = match d.block(&annotation_block_name(p)) {
             Some(b) => !block_matches(b, &want),
             None => !want.is_empty(),
@@ -701,6 +711,7 @@ pub(crate) fn draw(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
 pub(crate) mod tests {
     use super::*;
     use crate::overlays::lamb_overlay;
+    use crate::schema::read_document;
     use cadcraft_geom::Vec2;
     use cadcraft_render::{Kind, build_plot};
     use serde_json::json;

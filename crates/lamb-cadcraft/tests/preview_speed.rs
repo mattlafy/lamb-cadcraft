@@ -5,23 +5,29 @@
 //! ```text
 //! cargo test --release -p lamb-cadcraft --test preview_speed -- --ignored --nocapture
 //! ```
-//! `LAMB_SPEED_MOVES` (200) and `LAMB_SPEED_ROUNDS` (3) set how much is measured.
+//! `LAMB_SPEED_MOVES` (200) and `LAMB_SPEED_ROUNDS` (3) set how much is measured of a drag;
+//! `LAMB_SPEED_PICKS` (5) how often a wall is then picked up and placed, split by observer.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cadcraft_color::Rgb;
 use cadcraft_doc::{Common, Drawing, EntityKind, Handle, Line, Space};
-use cadcraft_engine::{Input, Session};
+use cadcraft_engine::{AfterCommand, Input, Session};
 use cadcraft_geom::{Vec2, Vec3};
 use cadcraft_render::{Kind, Options, overlays};
-use lamb_cadcraft::{DrawingProject, commands, install, lamb_overlay, project_to_drawing, read_document, travel_box_observer, view_block_name};
+use lamb_cadcraft::{
+    DrawingProject, DrawingProjectMut, commands, install, lamb_overlay, project_to_drawing, read_document, travel_box_observer, view_block_name,
+    write_document,
+};
 use lamb_core::derivation::linking::link_still_coincides;
 use lamb_core::derivation::markers::compute_link_markers_for_view;
-use lamb_core::derivation::read::ProjectRead;
+use lamb_core::derivation::read::{EntityRef, ProjectRead, SegmentLink, ViewRef};
 use lamb_core::derivation::travel::{SegmentMove, travel_faces};
+use lamb_core::derivation::write::ProjectWrite;
 use lamb_core::geometry::{Point2, Polyline2};
-use lamb_core::model::{Id, Project};
+use lamb_core::model::{DrawingLayer, Id, Level, LinkRecord, Project, ProjectDefaults};
 use serde_json::{Value, json};
 
 type T<X> = Result<X, Box<dyn std::error::Error>>;
@@ -254,6 +260,8 @@ fn drawn(d: &Drawing) -> T<BTreeMap<(u64, u64), Polyline2>> {
 fn following(s: &Session) -> T<BTreeMap<u64, Lines>> {
     let d = s.doc()?;
     let views: Vec<Id> = DrawingProject::new(d)?.views().map(|v| v.id).collect();
+    // A copy is another drawing, so it is read from nothing.
+    assert_eq!(DrawingProject::new(d)?.document(), DrawingProject::new(&d.clone())?.document(), "the kept reading is stale");
     let mut out = BTreeMap::new();
     for view in views {
         let space = Space::Block(view_block_name(view));
@@ -396,6 +404,99 @@ fn an_edit_an_undo_or_another_drawing_between_moves_leaves_nothing_stale() -> R 
     Ok(())
 }
 
+// ----------------------------------------------------------------- lookups that do not scan --
+
+/// A project read only through what [`ProjectRead`] requires, so its provided methods scan.
+struct Scanned<'a, P>(&'a P);
+
+impl<P: ProjectRead> ProjectRead for Scanned<'_, P> {
+    fn views(&self) -> impl Iterator<Item = ViewRef<'_>> {
+        self.0.views()
+    }
+    fn entities(&self, view: Id) -> impl Iterator<Item = EntityRef<'_>> {
+        self.0.entities(view)
+    }
+    fn links(&self) -> impl Iterator<Item = &LinkRecord> {
+        self.0.links()
+    }
+    fn layers(&self) -> &[DrawingLayer] {
+        self.0.layers()
+    }
+    fn level(&self, id: Id) -> Option<&Level> {
+        self.0.level(id)
+    }
+    fn defaults(&self) -> &ProjectDefaults {
+        self.0.defaults()
+    }
+    fn suppressed_proposals(&self) -> &[String] {
+        self.0.suppressed_proposals()
+    }
+}
+
+/// `p` looks up what scanning it finds, for every id of `ids`; how many markers were filled.
+fn looks_up_what_scanning_finds(p: &impl ProjectRead, ids: &[Id]) -> T<usize> {
+    let scanned = Scanned(p);
+    for &id in ids {
+        assert_eq!(p.entity_view_id(id), scanned.entity_view_id(id), "{id:?}");
+        assert_eq!(format!("{:?}", p.entity(id)), format!("{:?}", scanned.entity(id)));
+        assert_eq!(p.links_touching(id), scanned.links_touching(id), "{id:?}");
+        for segment in 0..5 {
+            let of = |links: Vec<SegmentLink<'_>>| links.iter().map(|l| (l.link.id, l.mine.clone(), l.other.clone())).collect::<Vec<_>>();
+            assert_eq!(of(p.links_for_segment(id, segment)), of(scanned.links_for_segment(id, segment)), "{id:?} {segment}");
+        }
+    }
+    let mut filled = 0;
+    for v in p.views() {
+        let markers = compute_link_markers_for_view(p, v.id)?;
+        assert_eq!(markers, compute_link_markers_for_view(&scanned, v.id)?, "{}", v.name);
+        filled += markers.iter().filter(|m| m.filled).count();
+    }
+    Ok(filled)
+}
+
+#[test]
+fn an_index_answers_as_a_scan_does() -> R {
+    let mut d = SMALL.drawing()?;
+    let loose = d.model.iter().next().ok_or("no model line")?.handle;
+    let (missing, nowhere) = (Id(9_999_999), Id(loose.0));
+    let mut doc = read_document(&d)?;
+    // Links to an entity that is gone, to one in no view, and from an entity to itself.
+    let first = doc.links.first().ok_or("no link")?.clone();
+    let mut to = |id: u64, a: Id, b: Id, at: usize| {
+        let mut l = first.clone();
+        (l.id, l.a.entity_id, l.b.entity_id) = (Id(id), a, b);
+        doc.links.insert(at, l);
+    };
+    let (a, b) = (first.a.entity_id, first.b.entity_id);
+    to(8_000_001, a, missing, 0);
+    to(8_000_002, nowhere, b, 3);
+    to(8_000_003, b, b, 5);
+    to(8_000_004, b, a, 7);
+    write_document(&mut d, &doc)?;
+
+    let p = DrawingProject::new(&d)?;
+    let mut ids: Vec<Id> = p.views().flat_map(|v| p.entities(v.id).map(|e| e.id).collect::<Vec<_>>()).collect();
+    ids.extend([missing, nowhere]);
+    assert!(p.views().count() > 3 && p.entity_view_id(nowhere).is_none() && p.entity(missing).is_none());
+    assert_eq!((p.links_touching(missing).len(), p.links_touching(nowhere).len()), (1, 1));
+    let filled = looks_up_what_scanning_finds(&p, &ids)?;
+    assert!(filled > 0);
+    drop(p);
+
+    // The writable project, after each way to write to its links and one to its lines.
+    let mut m = DrawingProjectMut::new(&mut d)?;
+    assert_eq!(looks_up_what_scanning_finds(&m, &ids)?, filled);
+    let taken = m.take_links(&mut |l| l.a.entity_id == a);
+    assert!(!taken.is_empty() && looks_up_what_scanning_finds(&m, &ids)? < filled);
+    taken.into_iter().for_each(|l| m.push_link(l));
+    assert_eq!(looks_up_what_scanning_finds(&m, &ids)?, filled);
+    m.document_mut().links.retain(|l| l.b.entity_id != b);
+    m.remove_entities(&[a].into_iter().collect());
+    assert!(m.entity_view_id(a).is_none());
+    assert!(looks_up_what_scanning_finds(&m, &ids)? < filled);
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------- the timing --
 
 fn setting(name: &str, default: usize) -> usize {
@@ -461,18 +562,120 @@ fn dragging_a_linked_wall_keeps_up() -> R {
             s.cancel();
         }
     }
-    if std::env::var_os("LAMB_SPEED_PICK").is_some() {
-        let from = grab(&mut s, Edit::Wall, &LARGE)?;
+    placing(&mut s, &draw, setting("LAMB_SPEED_PICKS", 5))
+}
+
+/// [`install`]'s observers, in its order.
+const OBSERVERS: [&str; 15] = [
+    "flatz",
+    "corners",
+    "links",
+    "tagfollow",
+    "sweeps",
+    "asmview",
+    "repeats",
+    "assembly",
+    "sheets",
+    "bubbles",
+    "vptitles",
+    "titleblock",
+    "annotations",
+    "layerhatch",
+    "holes",
+];
+
+/// The observers [`clocked`] stands in for, and what each has taken since last asked, in ms.
+static CLOCKED: std::sync::Mutex<(Vec<AfterCommand>, [f64; 15])> = std::sync::Mutex::new((Vec::new(), [0.0; 15]));
+
+/// Runs observer `I` of the session, timed.
+fn clocked<const I: usize>(s: &mut Session, before: &Arc<Drawing>) {
+    let f = CLOCKED.lock().expect("clocked").0[I];
+    let took = timed(|| f(s, before)).1;
+    CLOCKED.lock().expect("clocked").1[I] += took;
+}
+
+/// Grabs the linked wall's grip and places it `picks` times: the frame after the grab, the markers of
+/// the three views in it, the pick, each observer of the pick, and the frame after it.
+fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) -> R {
+    let stand_ins: [AfterCommand; 15] = [
+        clocked::<0>,
+        clocked::<1>,
+        clocked::<2>,
+        clocked::<3>,
+        clocked::<4>,
+        clocked::<5>,
+        clocked::<6>,
+        clocked::<7>,
+        clocked::<8>,
+        clocked::<9>,
+        clocked::<10>,
+        clocked::<11>,
+        clocked::<12>,
+        clocked::<13>,
+        clocked::<14>,
+    ];
+    assert_eq!(s.observers.len(), OBSERVERS.len(), "one name for each observer");
+    CLOCKED.lock().expect("clocked").0 = std::mem::replace(&mut s.observers, stand_ins.to_vec());
+    let (mut frames, mut marks, mut placed, mut next) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut each: [Vec<f64>; 15] = Default::default();
+    for _ in 0..picks {
+        let from = grab(s, Edit::Wall, &LARGE)?;
+        let (n, frame) = timed(|| draw(s));
+        n?;
+        frames.push(frame);
+        let p = DrawingProject::new(s.doc()?)?;
+        let views = ["P0", "S0", "E0"].map(|name| p.views().find(|v| v.name == name).map(|v| v.id));
+        let (n, mark) = timed(|| views.iter().flatten().map(|v| compute_link_markers_for_view(&p, *v).map(|m| m.len())).sum::<Result<usize, _>>());
+        assert!(n? > 0);
+        marks.push(mark);
+        drop(p);
+        CLOCKED.lock().expect("clocked").1 = [0.0; 15];
         let (r, pick) = timed(|| s.input(Input::Point(Vec2::new(from.x + 100.0, from.y))));
         r?;
-        println!("the pick of Wall, every observer: {pick:.0} ms");
+        assert!(s.running.is_none());
+        placed.push(pick);
+        for (all, one) in each.iter_mut().zip(CLOCKED.lock().expect("clocked").1) {
+            all.push(one);
+        }
+        let (n, frame) = timed(|| draw(s));
+        n?;
+        next.push(frame);
+        println!("the pick left {:016x}", digest(s.doc()?)?);
+        s.undo()?;
     }
+    println!("{picks} picks of Wall; ms, median / worst; budget: frame after the grab 100, pick 1000");
+    let show = |name: &str, v: Vec<f64>| {
+        let (median, worst) = spread(v);
+        println!("{name:<22} {median:>10.1} / {worst:.1}");
+    };
+    show("frame after the grab", frames);
+    show("  its markers alone", marks);
+    show("the pick", placed);
+    for (name, v) in OBSERVERS.iter().zip(each) {
+        show(&format!("  {name}"), v);
+    }
+    show("frame after the pick", next);
     Ok(())
+}
+
+/// What a change of speed must leave alone: every line, link and marker of the project.
+fn digest(d: &Drawing) -> T<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let p = DrawingProject::new(d)?;
+    format!("{:?}", drawn(d)?).hash(&mut h);
+    // A new link's time of creation differs from run to run.
+    p.links().for_each(|l| format!("{:?} {:?} {:?} {:?}", l.id, l.a, l.b, l.stale).hash(&mut h));
+    for name in ["P0", "S0", "E0"] {
+        format!("{:?}", compute_link_markers_for_view(&p, view_named(d, name)?)?).hash(&mut h);
+    }
+    Ok(h.finish())
 }
 
 /// The fixture's counts, and what one reading of it and one walk over it cost.
 fn describe(d: &Drawing) -> R {
-    let links = read_document(d)?.links;
+    let (doc, slot) = timed(|| read_document(d));
+    let links = doc?.links;
     let (p, read) = timed(|| DrawingProject::new(d));
     let p = p?;
     let (views, lines) = (p.views().count(), p.views().map(|v| p.entities(v.id).count()).sum::<usize>());
@@ -481,6 +684,6 @@ fn describe(d: &Drawing) -> R {
     let wall = Id(rooms(d)?.first().ok_or("no room")?.0);
     let step = [SegmentMove { entity_id: wall, segment_index: 1, delta: Point2 { x: 10.0, y: 0.0 } }];
     let (walk, took) = timed(|| travel_faces(&p, &step, |_| true, |id| id == wall));
-    println!("one reading {read:.1} ms, one walk over it {took:.1} ms ({} lines moved)", walk.moved.len());
+    println!("one reading {read:.1} ms ({slot:.1} of it the LAMB document), one walk over it {took:.1} ms ({} lines moved)", walk.moved.len());
     Ok(())
 }
