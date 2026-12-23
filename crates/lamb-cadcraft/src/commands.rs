@@ -501,14 +501,15 @@ pub(crate) fn echo_created(s: &mut Session, word: &str, name: &str, r: &Value) -
 
 /// Make `space` the edit space (EDITVIEW, NEWPLAN, LAMBPROJECT, a Views palette click). A space
 /// the session has never shown (no stored view for it) is fitted with zoom extents, so it doesn't
-/// open on whatever window the last space had. A shown reference pane then re-picks the other
-/// tile's view ([`crate::refpane::refresh`]).
+/// open on whatever window the last space had. A shown reference pane then keeps or
+/// swaps the other tile's view, or closes ([`crate::refpane::refresh`]).
 pub(crate) fn enter_space(s: &mut Session, space: Space) -> Result<()> {
     let st = s.state_mut()?;
     // Switching views drops the selection (and a half-drawn window), as a layout switch does, so
     // the previous view's grips are not left drawn over the new one. Re-entering the same view
     // keeps it; `previous_selection` is untouched, so Select > Previous still works.
     let switching = st.space != space;
+    let previous = st.space.clone();
     if switching {
         st.selection.clear();
     }
@@ -524,7 +525,7 @@ pub(crate) fn enter_space(s: &mut Session, space: Space) -> Result<()> {
     }
     s.touch();
     // The reference pane follows the edited view.
-    crate::refpane::refresh(s)
+    crate::refpane::refresh(s, &previous)
 }
 
 /// NEWDETAIL: `Enter detail name or [Plan/Section] <Detail N>:`, where `P` / `S` set the detail's
