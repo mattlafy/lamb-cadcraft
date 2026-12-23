@@ -892,6 +892,7 @@ fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, 
         draw_viewcube(app, ui, rect);
     }
     viewport_label(app, painter, rect, app.session.state().ok().map(|st| &st.space));
+    vpchoice::show(app, ui, &frame.xf_paper, rect); // LAMB (fork): T769
     // Typing and Escape reach the command line even when its overlay is hidden, unless the
     // inline constraint editor already handled this frame's keys (Enter would otherwise repeat
     // `last_command`, e.g. immediately undoing the edit after Cmd+Z).
@@ -2092,6 +2093,9 @@ mod lamb_overlays;
 mod panes;
 /// LAMB (fork-only, T363): the scale bar HUD in each model/block-space tile.
 pub mod scalebar;
+
+/// LAMB (fork-only, T769): the selected viewport's view drop-down.
+mod vpchoice;
 
 /// Background rebuilds of the display list for a new view.
 mod images;

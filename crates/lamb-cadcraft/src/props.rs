@@ -105,7 +105,7 @@ fn role_row(dp: &DrawingProject<'_>, sel: &[Handle], ents: &[EntityRef<'_>]) -> 
 }
 
 /// The View row of one selected layout viewport (not a layout's overall one): its bound view's name
-/// or `(none)`, with VPVIEW choices `(none)` then every view in document order. `None` for anything
+/// or `Choose a view`, with VPVIEW choices `(none)` then every view in document order. `None` for anything
 /// else.
 fn viewport_group(d: &Drawing, sel: &[Handle]) -> Option<LambGroup> {
     let [h] = sel else { return None };
@@ -116,7 +116,7 @@ fn viewport_group(d: &Drawing, sel: &[Handle]) -> Option<LambGroup> {
     }
     let doc = read_document(d).ok()?;
     let bound = read_entity_data(&e.common).ok().and_then(|x| x.view_id);
-    let value = bound.and_then(|id| doc.views.iter().find(|v| v.id() == id)).map_or("(none)".to_owned(), |v| v.name().to_owned());
+    let value = bound.and_then(|id| doc.views.iter().find(|v| v.id() == id)).map_or("Choose a view".to_owned(), |v| v.name().to_owned());
     let hex = h.hex();
     let choices = std::iter::once(("(none)".to_owned(), "vpview".to_owned(), json!({ "handle": hex, "viewId": null })))
         .chain(doc.views.iter().map(|v| (v.name().to_owned(), "vpview".to_owned(), json!({ "handle": hex, "viewId": v.id().0 }))))

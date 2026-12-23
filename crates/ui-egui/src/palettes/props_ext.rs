@@ -185,7 +185,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cadcraft_engine::Session;
     use serde_json::json;
@@ -208,9 +208,14 @@ mod tests {
         })
     }
 
+    /// Register [`source`], the one property source of this crate's unit tests.
+    pub(crate) fn register() {
+        let _ = register_property_source(source);
+    }
+
     #[test]
     fn the_registered_source_supplies_the_group_for_the_selection() {
-        let _ = register_property_source(source);
+        register();
         assert!(register_property_source(source).is_err(), "one source per process");
         let mut app = CadApp::new(Session::default(), crate::Services::default());
         assert_eq!(rows_for(&app, 0), None, "nothing selected");
