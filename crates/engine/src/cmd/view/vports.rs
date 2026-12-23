@@ -480,12 +480,18 @@ impl Session {
     }
 
     /// A click in tile `index` outside the current one: it answers a -VPORTS Join prompt, else
-    /// makes the tile current (also in the middle of a command, as in AutoCAD).
+    /// makes the tile current (also in the middle of a command, as in AutoCAD). The canvas asks
+    /// [`Session::view_holder`] and [`Session::tile_takes_pick`] first (LAMB fork patch 9).
     pub fn click_tile(&mut self, index: usize) -> Result<()> {
-        if self.current_prompt().is_some_and(|p| p.message == DOMINANT_PROMPT || p.message == JOIN_PROMPT) {
+        if self.asks_for_tile() {
             return self.input(Input::Text((index + 1).to_string()));
         }
         self.activate_tile(index)
+    }
+
+    /// Whether a -VPORTS Join prompt is up, which a click in a tile answers.
+    pub(crate) fn asks_for_tile(&self) -> bool {
+        self.current_prompt().is_some_and(|p| p.message == DOMINANT_PROMPT || p.message == JOIN_PROMPT)
     }
 }
 

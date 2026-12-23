@@ -10,7 +10,7 @@ use std::sync::Once;
 
 use cadcraft_doc::Space;
 use cadcraft_engine::panes::PaneMap;
-use cadcraft_engine::{Session, View, register_command_provider};
+use cadcraft_engine::{Input, Session, View, register_command_provider};
 use cadcraft_geom::Vec2;
 use lamb_cadcraft::{DrawingProject, commands, panes, project_to_drawing, read_document, register_providers, view_block_name};
 use lamb_core::derivation::projection::{Uz, vertical_local_to_uz, vertical_uz_to_local};
@@ -220,6 +220,33 @@ fn panelock_recentres_the_section_tile() -> R {
     assert!(f.s.panes_locked(), "re-tiling keeps the lock");
     f.s.activate_tile(1)?;
     assert!(f.s.panes_locked());
+    Ok(())
+}
+
+#[test]
+fn a_level_line_command_starts_over_in_the_view_that_takes_it() -> R {
+    let mut f = open("u-wall-two-sections", 3)?;
+    let (plan, a, b) = (f.plan, f.secs[0].0, f.secs[1].0);
+    f.s.execute("level", &json!({ "mode": "create", "name": "Upper", "floorElevationMm": 1000 }))?;
+    for (tile, view) in [(2, plan), (1, b), (0, a)] {
+        show(&mut f.s, tile, view)?;
+    }
+    f.s.start("levelline")?;
+    assert!(f.s.move_to_tile(2).is_err(), "LEVELLINE needs a section");
+    assert_eq!(f.s.space(), Space::Block(view_block_name(a)), "the plan did not take it");
+    assert!(f.s.tile_takes_pick(1), "still waiting: {}", f.s.prompt_text());
+    f.s.move_to_tile(1)?;
+    assert_eq!(f.s.space(), Space::Block(view_block_name(b)));
+
+    // It works in that section: a pick on its lowest level is given the elevation typed.
+    let level =
+        read_document(f.s.doc()?)?.levels.iter().map(|l| (l.id, l.floor_elevation.value)).min_by(|x, y| x.1.total_cmp(&y.1)).ok_or("no level")?;
+    let at = uz_local(&f.s, b, 0.0, level.1)?;
+    f.s.input(Input::Point(at))?;
+    assert_eq!(f.s.view_holder(0).as_deref(), Some("LEVELLINE"));
+    f.s.input(Input::Point(uz_local(&f.s, b, 0.0, level.1 - 100.0)?))?;
+    let now = read_document(f.s.doc()?)?.levels.iter().find(|l| l.id == level.0).map(|l| l.floor_elevation.value).ok_or("level gone")?;
+    assert!((now - (level.1 - 100.0)).abs() < 1e-6, "{now}");
     Ok(())
 }
 

@@ -375,6 +375,11 @@ pub trait Interactive: Send {
     /// Called when the command is cancelled from outside (Esc, or another command starting),
     /// before it finishes: what it records on every exit path.
     fn cancelled(&mut self, _s: &mut Session) {}
+    /// Whether another tile's view may take the command although it has been given a point (LAMB
+    /// fork patch 9, [`crate::panes::ViewHold`]): what it was given so far belongs to no view.
+    fn view_free(&self) -> bool {
+        false
+    }
     /// Rubber-band geometry for the cursor position.
     fn preview(&self, _s: &Session, _cursor: Vec2) -> Vec<EntityKind> {
         Vec::new()

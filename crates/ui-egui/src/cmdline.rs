@@ -648,6 +648,17 @@ fn escape_with(app: &mut CadApp, may_cancel_open: bool) {
 }
 
 pub fn submit(app: &mut CadApp) {
+    // LAMB (fork, T603): the view under the pointer takes what was typed. A command typed while a
+    // selection held the current view may turn out not to act on it, and goes over once started.
+    crate::canvas::enter_hovered_tile(app);
+    submit_here(app);
+    if app.session.running.is_some() {
+        crate::canvas::enter_hovered_tile(app);
+    }
+}
+
+/// [`submit`] in the current tile.
+fn submit_here(app: &mut CadApp) {
     app.cmd.preedit.clear();
     // Grip dimensional input: the typed lengths and angles place the grip.
     if crate::grip_dyn::submit(app) {

@@ -17,13 +17,20 @@
 //! related tile through [`PaneRelations::centre`] at the same screen scale; unrelated tiles stay.
 //! [`Panes::follow`] does the same whatever `locked` says, for an adapter that wants two tiles
 //! always aligned (LAMB's reference pane).
+//!
+//! Between tiles that show different spaces a command chooses its view late ([`ViewHold`]): until it
+//! has a point or an object, a click in another tile ([`Session::tile_takes_pick`],
+//! [`Session::move_to_tile`]) or typing over one ([`Session::type_into_tile`]) takes it there; after
+//! that it stays ([`Session::view_holder`]).
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
-use cadcraft_doc::{Drawing, Space};
+use cadcraft_doc::{Drawing, Handle, Space};
 use cadcraft_geom::Vec2;
 
-use crate::{DocState, Session};
+use crate::pointmod::Frame;
+use crate::{DocState, EngineError, Input, Result, Running, Session, Step, guard};
 
 /// The space shown in each tile, for the tiling in `rects`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,7 +74,7 @@ pub struct PaneRelations {
 static RELATIONS: OnceLock<PaneRelations> = OnceLock::new();
 
 /// Register the pane relations. Once per process; a second call is an error.
-pub fn register_pane_relations(r: PaneRelations) -> Result<(), &'static str> {
+pub fn register_pane_relations(r: PaneRelations) -> std::result::Result<(), &'static str> {
     RELATIONS.set(r).map_err(|_| "pane relations already registered")
 }
 
@@ -285,6 +292,181 @@ impl Session {
     }
 }
 
+/// Whether a running command may still go to another tile's view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewHold {
+    /// It has nothing of a view yet.
+    #[default]
+    Free,
+    /// It read which view is current when it started, and has had no input since: in another view it
+    /// starts over.
+    Started,
+    /// It has a point, an object or a selection of the current view, or read which view that is while
+    /// taking an input. [`crate::Interactive::view_free`] can still say otherwise.
+    Fixed,
+}
+
+impl ViewHold {
+    /// The hold after a step that keeps the command running, given what the input was
+    /// ([`Session::view_given`]) and what the step read.
+    pub(crate) fn after(self, given: Given, reads: &ViewReads) -> ViewHold {
+        match given {
+            Given::Start if reads.selection.get() => ViewHold::Fixed,
+            Given::Start if reads.space.get() => ViewHold::Started,
+            Given::Start => self,
+            Given::Place => ViewHold::Fixed,
+            Given::Other if self == ViewHold::Started || reads.space.get() => ViewHold::Fixed,
+            Given::Other => self,
+        }
+    }
+}
+
+/// What a running command was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Given {
+    /// Nothing: it starts.
+    Start,
+    /// A point or objects.
+    Place,
+    /// A keyword, a number, text, Enter.
+    Other,
+}
+
+/// Whether the current view, or a selection in it, was read since [`ViewReads::clear`].
+#[derive(Debug, Default)]
+pub(crate) struct ViewReads {
+    space: Cell<bool>,
+    selection: Cell<bool>,
+}
+
+impl ViewReads {
+    pub(crate) fn clear(&self) {
+        self.space.set(false);
+        self.selection.set(false);
+    }
+    pub(crate) fn space(&self) {
+        self.space.set(true);
+    }
+    pub(crate) fn selection(&self, sel: &[Handle]) {
+        if !sel.is_empty() {
+            self.selection.set(true);
+        }
+    }
+}
+
+impl Session {
+    /// What `input` gives the running command. What was read before it no longer counts, except at
+    /// the start, where creating the command counts too.
+    pub(crate) fn view_given(&self, input: Option<&Input>) -> Given {
+        let given = match input {
+            None => return Given::Start,
+            Some(Input::Pick(hs)) if !hs.is_empty() => Given::Place,
+            Some(Input::Point(_) | Input::Deferred(_)) if self.wants_place() => Given::Place,
+            Some(_) => Given::Other,
+        };
+        self.view_reads.clear();
+        given
+    }
+
+    /// Whether the prompt asks for a point or objects.
+    fn wants_place(&self) -> bool {
+        self.current_prompt().is_some_and(|p| p.accept.point || p.accept.select)
+    }
+
+    /// Whether tile `index` is another one than the current, showing another space.
+    fn shows_other_space(&self, index: usize) -> bool {
+        let spaces = self.tile_spaces();
+        let here = self.model_tiles().iter().position(|t| t.active).and_then(|a| spaces.get(a));
+        matches!((here, spaces.get(index)), (Some(a), Some(b)) if a != b)
+    }
+
+    /// The id of the command that keeps the current view until it ends, if one does. A corner or a
+    /// base point given towards the next point counts, before the command itself has it.
+    fn holding_view(&self) -> Option<&str> {
+        let holds = |r: &&Running| r.view == ViewHold::Fixed && !r.machine.view_free();
+        let run = self.running.as_ref()?;
+        let begun = self.pending_window.is_some()
+            || self.select_mode.as_ref().is_some_and(|m| !m.pts.is_empty())
+            || self.point_mods.iter().any(|f| {
+                matches!(
+                    f,
+                    Frame::From { base: Some(_) }
+                        | Frame::Mid { first: Some(_), .. }
+                        | Frame::Filter { first: Some(_), .. }
+                        | Frame::Angle { .. }
+                        | Frame::Track { last: Some(_) }
+                )
+            });
+        let held = if begun { Some(run) } else { Some(run).filter(holds).or(self.suspended.as_ref().filter(holds)) };
+        held.map(|r| r.id.as_str())
+    }
+
+    /// The command, as the command line names it, that a click in tile `index` can't take from the
+    /// current view. `None`: the click is free to go there, or the tile shows the same space.
+    pub fn view_holder(&self, index: usize) -> Option<String> {
+        if self.asks_for_tile() || self.lisp_prompt().is_some() || !self.shows_other_space(index) {
+            return None;
+        }
+        self.holding_view().map(str::to_ascii_uppercase)
+    }
+
+    /// Whether a click in tile `index` answers the running command there, after
+    /// [`Session::move_to_tile`]: the tile shows another space, no view holds the command, and it asks
+    /// for a point or objects.
+    pub fn tile_takes_pick(&self, index: usize) -> bool {
+        self.running.is_some()
+            && !self.asks_for_tile()
+            && self.lisp_prompt().is_none()
+            && !self.realtime_pan_active()
+            && !self.realtime_zoom_active()
+            && self.wants_place()
+            && self.shows_other_space(index)
+            && self.holding_view().is_none()
+    }
+
+    /// Typed input is about to be taken with the pointer over tile `index`: make that tile current
+    /// when it shows another space and nothing holds the current one. With no command running, a
+    /// selection holds it: the command typed may act on it. Returns whether the tile changed.
+    pub fn type_into_tile(&mut self, index: usize) -> bool {
+        // A LISP value still being worked out answers its prompt before the text does.
+        self.lisp_settle_answer();
+        if self.asks_for_tile() || self.lisp_prompt().is_some() || !self.shows_other_space(index) || self.holding_view().is_some() {
+            return false;
+        }
+        if self.running.is_none() {
+            let here = self.space();
+            let selected = self.state().is_ok_and(|st| st.selection.iter().any(|h| st.doc.space_of(*h).as_ref() == Some(&here)));
+            if selected || self.pending_window.is_some() || self.lisp_waiting() {
+                return false;
+            }
+        }
+        self.move_to_tile(index).is_ok()
+    }
+
+    /// Make tile `index` current and take the running command there. One that read its view when it
+    /// started ([`ViewHold::Started`]) starts over in the new one; where it can't, the tile stays as it
+    /// was and this is an error.
+    pub fn move_to_tile(&mut self, index: usize) -> Result<()> {
+        let from = self.model_tiles().iter().position(|t| t.active);
+        self.activate_tile(index)?;
+        let Some(id) = self.running.as_ref().filter(|r| r.view == ViewHold::Started).map(|r| r.id.clone()) else { return Ok(()) };
+        let Some(factory) = crate::find_command(&id).and_then(|c| c.interactive) else { return Ok(()) };
+        // The command said what it has to say when it started; a refusal is told here, in one line.
+        let (told, before) = (self.log.len(), self.state()?.doc.clone());
+        let fresh = guard::Guarded::create(&id, factory, self).and_then(|mut m| Ok((m.begin(self)?, m)));
+        self.log.truncate(told);
+        if let (Ok((Step::Continue, machine)), Some(run)) = (fresh, self.running.as_mut()) {
+            run.machine = machine;
+            return Ok(());
+        }
+        self.state_mut()?.restore_drawing(before);
+        if let Some(i) = from {
+            self.activate_tile(i)?;
+        }
+        Err(EngineError::Other(format!("{} does not work in that view.", id.to_ascii_uppercase())))
+    }
+}
+
 /// [`Session::tile_crosshairs_from`] for the relations `rel`.
 fn crosshairs(rel: Option<&PaneRelations>, d: &Drawing, spaces: &[Space], from: usize, p: Vec2) -> Vec<Option<PaneMap>> {
     let (Some(rel), Some(sf)) = (rel, spaces.get(from)) else { return vec![None; spaces.len()] };
@@ -342,6 +524,113 @@ mod tests {
         assert_eq!(s.space(), b());
         assert_eq!(s.state().unwrap().view(), v0, "back in B with tile 0's view");
         assert_eq!(s.tile_spaces(), vec![b(), Space::Model]);
+    }
+
+    /// Tile 0 on block `B` and current, tile 1 on model space.
+    fn two_views() -> Session {
+        let mut s = two_tiles_with_block();
+        enter(&mut s, b());
+        assert_eq!((active(&s), s.tile_spaces()), (0, vec![b(), Space::Model]));
+        s
+    }
+
+    fn count(s: &Session, sp: &Space) -> usize {
+        s.doc().unwrap().space(sp).unwrap().iter().count()
+    }
+
+    #[test]
+    fn typing_over_another_view_takes_a_command_without_a_point_there() {
+        let mut s = two_views();
+        let (in_b, in_model) = (count(&s, &b()), count(&s, &Space::Model));
+        assert!(s.type_into_tile(1), "idle");
+        assert!(!s.type_into_tile(1), "already there");
+        s.cmdline("line").unwrap();
+        assert!(s.type_into_tile(0), "no point yet");
+        s.cmdline("0,0").unwrap();
+        assert!(!s.type_into_tile(1), "a point fixes the view");
+        assert_eq!(s.view_holder(1).as_deref(), Some("LINE"));
+        s.cmdline("1000,0").unwrap();
+        s.cmdline("").unwrap();
+        assert_eq!((count(&s, &b()), count(&s, &Space::Model)), (in_b + 1, in_model));
+        assert!(s.view_holder(1).is_none() && s.type_into_tile(1), "the command ended");
+    }
+
+    #[test]
+    fn keywords_and_numbers_leave_a_command_free_and_modifiers_with_a_point_do_not() {
+        let mut s = two_views();
+        s.cmdline("rectang").unwrap();
+        s.cmdline("f").unwrap();
+        s.cmdline("2").unwrap();
+        assert!(s.tile_takes_pick(1), "{}", s.prompt_text());
+        s.cancel();
+        s.cmdline("line").unwrap();
+        s.cmdline("from").unwrap();
+        assert!(s.tile_takes_pick(1), "FROM without its base point");
+        s.cmdline("5,5").unwrap();
+        assert!(!s.tile_takes_pick(1));
+        assert_eq!(s.view_holder(1).as_deref(), Some("LINE"));
+        s.cancel();
+    }
+
+    #[test]
+    fn a_selection_keeps_the_command_started_on_it_in_its_view() {
+        let mut s = two_views();
+        let h = s.doc().unwrap().space(&b()).unwrap().iter().next().unwrap().handle;
+        s.set_selection(vec![h]);
+        assert!(!s.type_into_tile(1), "the command typed may act on it");
+        s.cmdline("move").unwrap();
+        assert_eq!(s.view_holder(1).as_deref(), Some("MOVE"));
+        s.cancel();
+        assert_eq!(s.selection(), vec![h]);
+        s.cmdline("line").unwrap();
+        assert!(s.view_holder(1).is_none() && s.type_into_tile(1), "LINE has no use for it");
+        s.cancel();
+    }
+
+    #[test]
+    fn offset_is_free_until_its_object_is_picked() {
+        let mut s = two_views();
+        let in_model = count(&s, &Space::Model);
+        s.cmdline("offset").unwrap();
+        s.cmdline("0,0").unwrap();
+        assert_eq!(s.view_holder(1).as_deref(), Some("OFFSET"), "between the two distance points");
+        s.cmdline("0,3").unwrap();
+        assert!(s.view_holder(1).is_none() && s.tile_takes_pick(1));
+        s.move_to_tile(1).unwrap();
+        s.cmdline("5,500").unwrap();
+        assert!(s.view_holder(0).is_none(), "nothing there: {:?}", s.log.last());
+        s.move_to_tile(0).unwrap();
+        s.cmdline("5,0").unwrap();
+        assert_eq!(s.view_holder(1).as_deref(), Some("OFFSET"));
+        s.cmdline("5,1").unwrap();
+        s.cmdline("").unwrap();
+        assert_eq!((count(&s, &b()), count(&s, &Space::Model)), (2, in_model));
+        let steps = s.state().unwrap().undo.len();
+        s.undo().unwrap();
+        assert_eq!((count(&s, &b()), s.state().unwrap().undo.len()), (1, steps - 1), "one undo step");
+    }
+
+    #[test]
+    fn tiles_of_one_space_behave_as_before() {
+        let mut s = two_tiles_with_block();
+        assert_eq!(s.tile_spaces(), vec![Space::Model, Space::Model]);
+        assert!(!s.type_into_tile(1));
+        s.cmdline("line").unwrap();
+        assert!(!s.type_into_tile(1) && !s.tile_takes_pick(1));
+        s.cmdline("0,0").unwrap();
+        assert!(s.view_holder(1).is_none());
+        s.click_tile(1).unwrap();
+        assert_eq!(active(&s), 1, "in the middle of a command");
+        s.cancel();
+    }
+
+    #[test]
+    fn join_prompts_keep_answering_by_tile() {
+        let mut s = two_views();
+        s.cmdline("-vports").unwrap();
+        s.cmdline("j").unwrap();
+        assert!(!s.type_into_tile(1) && !s.tile_takes_pick(1) && s.view_holder(1).is_none(), "{}", s.prompt_text());
+        s.cancel();
     }
 
     #[test]

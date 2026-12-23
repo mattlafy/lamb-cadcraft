@@ -152,6 +152,9 @@ pub struct CanvasState {
     pub lamb_overlays: lamb_overlays::Cache,
     /// LAMB (fork-only): each other model tile's own list and overlays.
     pub panes: panes::Lists,
+    /// LAMB (fork-only, T603): the model tile under the pointer, its transform as drawn and the
+    /// pointer's place: where typed input goes ([`enter_hovered_tile`]).
+    under: Option<(usize, Xf, Pos2)>,
     vp_hover: VpHighlight,
     /// Selected annotative objects at their other scales (see [`AnnoOthers`]).
     anno_others: AnnoOthers,
@@ -343,6 +346,7 @@ struct PointerInput {
 struct Navigation<'a> {
     rect: Rect,
     tiles: &'a [(Rect, cadcraft_engine::ModelTile)],
+    rots: &'a [f64],
     response: &'a egui::Response,
     xf: Xf,
     pointer: PointerInput,
@@ -388,13 +392,61 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
         && !nav.rect.contains(at)
         && let Some(i) = nav.tiles.iter().position(|(r, _)| r.contains(at))
     {
-        if let Err(e) = app.session.click_tile(i) {
-            app.session.echo(e.to_string());
-        }
+        click_other_tile(app, ui, nav, i, at);
         ui.ctx().request_repaint();
         return None;
     }
     Some((inside, on_menu))
+}
+
+// LAMB (fork, T603)
+/// A click at `at` in tile `i`, not the current one. Between tiles showing different spaces, a
+/// command with nothing of a view yet takes the click there as its point or pick, and one that has
+/// stays where it is and says so. Otherwise as upstream: the tile becomes current.
+fn click_other_tile(app: &mut CadApp, ui: &egui::Ui, nav: &Navigation<'_>, i: usize, at: Pos2) {
+    if let Some(command) = app.session.view_holder(i) {
+        let view = match (crate::chrome::statusext::space_label(app), app.session.space()) {
+            (Some(label), _) => label,
+            (None, cadcraft_doc::Space::Block(name)) => name,
+            _ => crate::tl!("Model").to_string(),
+        };
+        app.session.echo(format!("{command} is drawing in {view}; finish it there."));
+        return;
+    }
+    let picks = app.session.tile_takes_pick(i) && !mobile_pan_on(app, ui);
+    let done = if picks { app.session.move_to_tile(i) } else { app.session.click_tile(i) };
+    if let Err(e) = done {
+        app.session.echo(e.to_string());
+    } else if picks && let Some((r, tile)) = nav.tiles.get(i) {
+        let xf = tile_xf(*r, tile, panes::rotation(nav.rots, i));
+        take_tile(app, xf);
+        app.cmd.options = None;
+        press_at(app, &xf, ui.ctx(), at, nav.pointer.mods);
+    }
+}
+
+/// The current tile is now the one drawn with `xf`: picks and snaps before the next frame use its
+/// size and place.
+fn take_tile(app: &mut CadApp, xf: Xf) {
+    app.canvas.rect = Some(xf.rect);
+    app.canvas.xf = Some(xf);
+    app.session.viewport_px = (f64::from(xf.rect.width()).max(1.0), f64::from(xf.rect.height()).max(1.0));
+}
+
+/// Typed input goes to the view under the pointer: the tile there becomes current, when it shows
+/// another space and the running command (or the selection) isn't tied to the current one.
+pub(crate) fn enter_hovered_tile(app: &mut CadApp) {
+    let Some((i, xf, at)) = app.canvas.under else { return };
+    if !app.session.type_into_tile(i) {
+        return;
+    }
+    take_tile(app, xf);
+    let at = xf.to_world(at);
+    app.canvas.cursor = Some(at);
+    app.session.cursor = at;
+    app.canvas.snap = None;
+    app.canvas.track = None;
+    app.session.cursor_deferred = None;
 }
 
 /// Whether this pass's `events` complete a tap of Ctrl: pressed and let go with no other key, no
@@ -498,12 +550,17 @@ fn handle_touch_navigation(app: &mut CadApp, nav: &Navigation<'_>, fingers: Opti
     }
 }
 
+/// Whether the phone layout's Pan Mode is on.
+fn mobile_pan_on(app: &CadApp, ui: &egui::Ui) -> bool {
+    app.phone_layout() && ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("cadcraft-mobile-pan-enabled")).unwrap_or(false))
+}
+
 /// CADCRAFT_MOBILE_PAN_MODE
 /// In mobile Pan Mode, one-finger primary dragging navigates the viewport instead of selecting or
 /// placing CAD entities. Returns whether Pan Mode is on: only in the phone layout, whose row holds
 /// its button.
 fn handle_mobile_pan(app: &mut CadApp, ui: &egui::Ui, response: &egui::Response, scale: f64) -> bool {
-    let mobile_pan = app.phone_layout() && ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("cadcraft-mobile-pan-enabled")).unwrap_or(false));
+    let mobile_pan = mobile_pan_on(app, ui);
 
     if mobile_pan {
         let delta = ui.input(|i| i.pointer.delta());
@@ -1335,7 +1392,12 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         dbl_primary: i.pointer.button_double_clicked(egui::PointerButton::Primary),
     });
     let hovered = resp.hovered();
-    let navigation = Navigation { rect, tiles: &tiles, response: &resp, xf, pointer };
+    // LAMB (fork, T603)
+    app.canvas.under = pointer.hover_pos.filter(|_| hovered).and_then(|at| {
+        let (i, (r, tile)) = tiles.iter().enumerate().find(|(_, (r, _))| r.contains(at))?;
+        Some((i, tile_xf(*r, tile, panes::rotation(&rots, i)), at))
+    });
+    let navigation = Navigation { rect, tiles: &tiles, rots: &rots, response: &resp, xf, pointer };
     let Some((inside, on_menu)) = navigate_canvas(app, ui, &navigation) else { return };
     let mobile_pan = handle_mobile_pan(app, ui, &resp, scale);
     let PointerInput { hover_pos, mods, middle_down, pressed_primary, pressed_secondary, dbl_primary, .. } = pointer;
