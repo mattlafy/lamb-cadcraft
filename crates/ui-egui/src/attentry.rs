@@ -82,48 +82,64 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     let mut done = Done::No;
     let st_focused = st.focused;
     st.focused = true;
-    egui::Window::new(crate::tl!("Edit Attributes"))
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Edit Attributes"))
         .id(window_id(&entry))
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(crate::tl!("Block name:"));
-                ui.label(RichText::new(&entry.block).strong());
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("attentry_grid").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-                    for (i, (row, value)) in entry.rows.iter().zip(st.values.iter_mut()).enumerate() {
-                        let shown = if row.prompt.is_empty() { row.tag.as_str() } else { row.prompt.as_str() };
-                        let label = ui.label(shown).on_hover_text(crate::tf!("Tag: {tag}", tag = row.tag));
-                        let field = egui::TextEdit::singleline(value)
-                            .id(egui::Id::unique(("attentry_value", entry.drawing, entry.command, i)))
-                            .desired_width(220.0);
-                        let resp = ui.add(field).labelled_by(label.id);
-                        if i == 0 && !st_focused {
-                            resp.request_focus();
-                        }
-                        // Enter in a field is OK, the dialog's default button.
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            done = Done::Ok;
-                        }
-                        ui.end_row();
-                    }
-                });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(crate::tl!("OK")).clicked() {
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0));
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(crate::tl!("Block name:"));
+            ui.label(RichText::new(&entry.block).strong());
+        });
+        ui.separator();
+        // LAMB (fork, T762): on a phone one column, scrolled by the window.
+        let mut rows = |ui: &mut egui::Ui| {
+            for (i, (row, value)) in entry.rows.iter().zip(st.values.iter_mut()).enumerate() {
+                let shown = if row.prompt.is_empty() { row.tag.as_str() } else { row.prompt.as_str() };
+                let label = ui.label(shown).on_hover_text(crate::tf!("Tag: {tag}", tag = row.tag));
+                let field = egui::TextEdit::singleline(value)
+                    .id(egui::Id::unique(("attentry_value", entry.drawing, entry.command, i)))
+                    .desired_width(if phone { f32::INFINITY } else { 220.0 });
+                let resp = ui.add(field).labelled_by(label.id);
+                if i == 0 && !st_focused {
+                    resp.request_focus();
+                }
+                // Enter in a field is OK, the dialog's default button.
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     done = Done::Ok;
                 }
-                if ui.button(crate::tl!("Cancel")).clicked() {
-                    done = Done::Cancel;
+                if !phone {
+                    ui.end_row();
                 }
-                ui.label(RichText::new(crate::tl!("Values typed at the command line work too")).small().color(t.text_dim));
+            }
+        };
+        if phone {
+            rows(ui);
+        } else {
+            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new("attentry_grid").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| rows(ui));
             });
+        }
+        ui.separator();
+        let note = RichText::new(crate::tl!("Values typed at the command line work too")).small().color(t.text_dim);
+        ui.horizontal(|ui| {
+            if ui.button(crate::tl!("OK")).clicked() {
+                done = Done::Ok;
+            }
+            if ui.button(crate::tl!("Cancel")).clicked() {
+                done = Done::Cancel;
+            }
+            if !phone {
+                ui.label(note.clone());
+            }
         });
+        if phone {
+            ui.label(note);
+        }
+        crate::phone::follow_focus(phone, ui);
+    });
     // An Esc while a shortcut is being recorded is the recorder's.
     if !crate::keys::recording(ctx) && crate::framework::escape_pressed(ctx) {
         done = Done::Cancel;
