@@ -647,6 +647,15 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
     Ok(())
 }
 
+/// [`set`] by a command (SETVAR): turning HATCHENFORCE on also ties the hatches of the open drawings,
+/// once the command ends. A profile read at start and a LISP routine's or a script's SETVAR only set it.
+pub(crate) fn set_by_command(s: &mut Session, name: &str, v: &Value) -> Result<()> {
+    let was = s.settings.hatch_enforce;
+    set(s, name, v)?;
+    s.hatch_enforce_set(was);
+    Ok(())
+}
+
 fn set_header_if_changed(s: &mut Session, name: &str, value: HVal) -> Result<()> {
     // Taking mutable access already counts as a drawing change for Undo.
     if s.doc()?.header.get(name) != Some(&value) {

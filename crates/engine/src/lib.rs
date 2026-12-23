@@ -226,6 +226,9 @@ pub struct Session {
     pub clipboard: Vec<Entity>,
     pub clipboard_base: Vec2,
     pub pending_window: Option<PendingWindow>,
+    /// HATCHENFORCE was turned on: the open drawings' hatches are tied when the command that did it
+    /// ends ([`Session::tie_hatches_if_due`]).
+    pub(crate) tie_hatches: bool,
     /// A selection mode typed at "Select objects" (W, C, F, WP, CP) collecting its points.
     pub select_mode: Option<select::SelectMode>,
     /// SIngle typed at "Select objects": the next selection ends the prompt.
@@ -309,6 +312,7 @@ impl Session {
             last_command: None,
             last_paste_table: None,
             last_paste_image: None,
+            tie_hatches: false,
             last_point: Vec2::ZERO,
             last_point_z: (Vec2::ZERO, 0.0),
             point_z: 0.0,

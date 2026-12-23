@@ -26,6 +26,7 @@ pub(crate) use assoc::{MAX_NEW_CHECKED, detach, refill_erased_boundaries, refill
 mod edit;
 mod enforce;
 mod pick;
+mod tie;
 mod window;
 use super::has_doc;
 pub(crate) use assoc::{remap_sources as remap_copied_sources, update as refill_associative};
@@ -63,6 +64,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("hatchgenerateboundary", "Generate Boundary", edit::run_hatchgenerateboundary)
             .params("{handles?} (a closed polyline around each boundary loop of the hatches, which stay as they are) → handles")
             .interactive(|_| Ok(Box::new(SelectRun::new("hatchgenerateboundary", "HATCHGENERATEBOUNDARY")))),
+        CommandSpec::new("hatchtie", "Tie hatches", tie::run)
+            .params("{} (every hatch without a boundary object is linked to the closed polyline, circle or ellipse it fills, or gets a boundary drawn) → {tied, drawn, left, message}")
+            .enabled(has_doc),
         CommandSpec::new("hatch.capture", "Capture hatch tile", capture::run)
             .params("{first:[x,y], second:[x,y], name?:string} → {pattern, patternText}; capture line segments inside the tile in the active space")
             .enabled(has_doc)
