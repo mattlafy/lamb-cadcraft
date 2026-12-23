@@ -147,3 +147,20 @@ fn a_missing_section_end_or_file_end_is_reported_even_when_the_other_is_present(
         }
     }
 }
+
+/// LAMB (fork, T770): a table record without a name and the first of two definitions of a block
+/// are left out, and counted; a shape file's style never has a name.
+#[test]
+fn nameless_table_records_and_repeated_blocks_are_counted() {
+    let block = |x: i32| format!("0 BLOCK\n8 0\n2 B\n70 0\n10 0\n20 0\n0 LINE\n8 0\n10 0\n20 0\n11 {x}\n21 1\n0 ENDBLK\n");
+    let file = format!(
+        "0 SECTION\n2 TABLES\n0 LAYER\n70 0\n0 LTYPE\n70 0\n0 STYLE\n70 0\n3 a.ttf\n0 STYLE\n70 1\n3 ltypeshp.shx\n0 DIMSTYLE\n70 0\n\
+         0 ENDSEC\n0 SECTION\n2 BLOCKS\n{}{}0 ENDSEC\n0 EOF\n",
+        block(1),
+        block(2)
+    );
+    let d = cadcraft_io::read_dxf(&dxf(&file)).unwrap();
+    let expected = ["BLOCK", "DIMSTYLE", "LAYER", "LTYPE", "STYLE"].map(|k| (k.to_string(), 1));
+    assert_eq!(d.skipped_records, BTreeMap::from(expected));
+    assert_eq!(d.blocks.get("B").map(|b| b.entities.len()), Some(1));
+}

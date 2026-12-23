@@ -233,6 +233,8 @@ pub struct Session {
     pub hatch_picks: Option<cmd::hatch::HatchPicks>,
     /// What the last WBLOCKPICK kept (the Write Block dialog's picks).
     pub wblock_picks: Option<cmd::blocks::WblockPicks>,
+    /// What the files a person's INSERT read lost, for the app to show (LAMB fork, T770).
+    pub insert_losses: cmd::file::read_loss::InsertLosses,
     /// The window's menu bar and tool bar as the UI shows them (it reports them every frame).
     pub bars_shown: cmd::interface::InterfaceBars,
     /// The bars MENUBAR or TOOLBAR asked to change, for the UI to apply.
@@ -303,6 +305,7 @@ impl Session {
             clipboard: Vec::new(),
             clipboard_base: Vec2::ZERO,
             pending_window: None,
+            insert_losses: Default::default(),
             select_mode: None,
             select_single: false,
             untitled_counter: 0,

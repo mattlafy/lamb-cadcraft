@@ -3,6 +3,7 @@
 //! no file system, saved files reach the user through the host's [`crate::cmd::file::set_deliver`].
 
 mod pgp;
+pub mod read_loss;
 mod template;
 
 use std::sync::OnceLock;
@@ -381,7 +382,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("open", "Open...", run_open)
             .menu(&["File", "Open..."])
             .key("Cmd+O")
-            .params("{path} | {data: base64, name} → {index, entities?, warnings: what reading left out, view_refused: too large to fit in a view}")
+            .params("{path} | {data: base64, name} → {index, entities?, warnings: what reading left out, losses?: {skipped, notes, fonts, kept}, view_refused: too large to fit in a view}")
             .enabled(always)
             .noundo(),
         CommandSpec::new("whohas", "Who Has", run_whohas)
@@ -643,11 +644,16 @@ fn opened(s: &Session, i: usize, entities: bool) -> Value {
     let saved_view = d.is_some_and(|d| crate::view::saved_view(d).is_some());
     // Too large to fit in a view (the command line said so): a viewer doesn't fit it again.
     let view_refused = s.docs.get(i).is_some_and(|st| st.open_fit_refused);
-    if entities {
+    let mut r = if entities {
         json!({ "index": i, "entities": d.map(|d| d.entity_count()), "warnings": warnings, "saved_view": saved_view, "view_refused": view_refused })
     } else {
         json!({ "index": i, "warnings": warnings, "saved_view": saved_view, "view_refused": view_refused })
+    };
+    // LAMB (fork, T770)
+    if let Some(d) = d {
+        read_loss::of(d).attach(&mut r);
     }
+    r
 }
 
 /// Open a drawing from bounded regular-file bytes or base64 data and resolve its external references.

@@ -230,7 +230,12 @@ fn run_import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let hooks = io().ok_or_else(|| bad("import", "file formats are not available in this build"))?;
     let src = (hooks.read)(&bytes, &name).map_err(|e| bad("import", e))?;
-    import_drawing(s, &src, at, scale, &source_name(&name))
+    let mut r = import_drawing(s, &src, at, scale, &source_name(&name))?;
+    // LAMB (fork, T770)
+    let loss = super::file::read_loss::of(&src);
+    super::file::report_notes(s, &mut r, loss.notes.clone());
+    loss.attach(&mut r);
+    Ok(r)
 }
 
 /// Convert millimetres to the current drawing's `$INSUNITS`.
@@ -310,6 +315,8 @@ fn import_pdf(s: &mut Session, cmd: &str, p: &Value, bytes: &[u8], name: &str, a
         }
         object.insert("message".into(), json!(message));
     }
+    // LAMB (fork, T770)
+    super::file::read_loss::of(&source).attach(&mut result);
     Ok(result)
 }
 

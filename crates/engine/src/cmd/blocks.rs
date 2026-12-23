@@ -432,7 +432,16 @@ fn run_minsert(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// INSERT's and MINSERT's JSON form.
 fn insert_json(s: &mut Session, p: &Value, cmd: &str, grid: Grid) -> Result<Value> {
-    let p = &insert_file::json_params(s, p)?;
+    // LAMB (fork, T770): with what reading the file lost.
+    let (p, loss) = insert_file::json_params(s, p)?;
+    let mut r = insert_known(s, &p, cmd, grid)?;
+    super::file::report_notes(s, &mut r, loss.notes.clone());
+    loss.attach(&mut r);
+    Ok(r)
+}
+
+/// [`insert_json`] once a `file` is the block `name`.
+fn insert_known(s: &mut Session, p: &Value, cmd: &str, grid: Grid) -> Result<Value> {
     let name = str_param(p, "name").ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
     let at = point_req(cmd, p, "at")?;
     // `scale`: one factor, or [x, y] for different X and Y scale factors.
@@ -1065,7 +1074,16 @@ impl InsertM {
     /// AutoCAD 2027.
     fn choose_file(&mut self, s: &mut Session, f: &insert_file::FileRef) -> Result<()> {
         match f.define(s) {
-            Ok(name) => self.choose(s, &name),
+            Ok((name, loss)) => {
+                // LAMB (fork, T770): said here, and shown by the app to a person.
+                for note in &loss.notes {
+                    s.echo(note.clone());
+                }
+                if self.person {
+                    s.insert_losses.add(&f.path, loss);
+                }
+                self.choose(s, &name)
+            }
             Err(e) => {
                 s.echo(e.to_string());
                 Ok(())

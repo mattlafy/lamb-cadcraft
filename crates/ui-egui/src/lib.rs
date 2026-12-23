@@ -76,6 +76,7 @@ pub mod parametric;
 pub mod phone;
 pub mod plotstyles;
 pub mod quick;
+pub mod read_loss;
 pub mod save_changed;
 pub mod save_loss;
 pub mod scene3d;
@@ -440,6 +441,8 @@ pub struct CadApp {
     pub save_loss_accepted: Option<save_loss::Accepted>,
     /// A save waiting for an answer about a file another program changed ([`save_changed`]).
     pub save_changed: Option<save_changed::Pending>,
+    /// What opened, imported and inserted files lost, waiting to be shown (LAMB fork, [`read_loss`]).
+    pub read_loss: Vec<read_loss::Pending>,
     /// Autosave (desktop; `None` until [`Self::enable_autosave`]).
     pub autosave: Option<cadcraft_engine::autosave::Autosaver>,
     /// Drawing Recovery: autosave files a crashed app left behind.
@@ -541,6 +544,7 @@ impl CadApp {
             save_loss: None,
             save_loss_accepted: None,
             save_changed: None,
+            read_loss: Vec::new(),
             autosave: None,
             recovery: autosave::Recovery::default(),
             gpu_faults: std::sync::Arc::default(),
@@ -1162,14 +1166,12 @@ impl CadApp {
                 let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
                 self.canvas.zoom_pending = !flag("saved_view") && !flag("view_refused");
                 let doc = v.get("index").and_then(Value::as_u64).and_then(|i| self.session.docs.get(usize::try_from(i).ok()?));
+                let title = doc.map(|d| d.title.clone()).unwrap_or_default();
                 if let Some(path) = doc.and_then(|d| d.path.clone()) {
                     self.remember_recent(path);
                 }
-                // A partial read (DWG records left out) shows in the status bar too, not only on
-                // the command line.
-                if let Some(w) = v.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
-                    self.set_status(w.to_string());
-                }
+                // LAMB (fork, T770): what the file lost, in a window.
+                self.note_read_loss(&title, &v);
                 // A dynamic block's own drawing: ask whether to open it in the Block Editor.
                 if self.session.state().is_ok_and(|st| cadcraft_engine::blockedit::has_authoring_elements(&st.doc)) {
                     self.ui.dialog = Some("authoring".into());
@@ -1258,10 +1260,15 @@ impl CadApp {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
-    /// Whether a modal dialog is up: the "Save changes?" prompt, the lossy-save warning, the changed-file question or Drawing Recovery. The
+    /// Whether a modal dialog is up: the "Save changes?" prompt, the lossy-save warning, the changed-file question, what a file lost or Drawing Recovery. The
     /// floating panels' own OS windows take no input meanwhile (egui's `Modal` blocks only the
     /// main window). The app's other dialogs are ordinary windows that leave the drawing usable.
     pub fn shows_modal(&self) -> bool {
+        self.shows_question() || self.read_loss_shown().is_some()
+    }
+
+    /// Whether a modal dialog that waits for an answer is up.
+    fn shows_question(&self) -> bool {
         self.close_prompt().is_some() || self.save_loss.is_some() || self.save_changed.is_some() || !self.recovery.items.is_empty()
     }
 
@@ -1518,6 +1525,7 @@ impl CadApp {
         closing::prompt(self, ui.ctx());
         save_loss::prompt(self, ui.ctx());
         save_changed::prompt(self, ui.ctx());
+        read_loss::prompt(self, ui.ctx());
         autosave::show(self, ui.ctx());
         autosave::gpu_notice(self, ui.ctx());
         autosave::failure_notice(self, ui.ctx());

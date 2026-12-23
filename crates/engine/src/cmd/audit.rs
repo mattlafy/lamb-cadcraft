@@ -150,6 +150,8 @@ fn run_recover(s: &mut Session, p: &Value) -> Result<Value> {
     r["index"] = json!(i);
     r["uid"] = json!(uid);
     r["view_refused"] = json!(view_refused);
+    // LAMB (fork, T770)
+    file::read_loss::of(s.doc()?).attach(&mut r);
     Ok(r)
 }
 
