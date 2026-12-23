@@ -18,17 +18,21 @@
 //! `Session::tile_crosshairs_from` into every related tile, which draws a full-tile crosshair
 //! for a point or one line for a line. Hover only: a click in an inactive tile still just makes
 //! it current.
+//!
+//! While a command wants a point, resting and tracking work in every tile (LAMB T766, [`track`]),
+//! and a tracking line from another view is drawn on in the tile it comes from ([`source_lines`]).
 
 use cadcraft_color::Rgb;
 use cadcraft_doc::Space;
 use cadcraft_engine::ModelTile;
 use cadcraft_engine::panes::PaneMap;
+use cadcraft_engine::snap::tracking::{CursorQuery, CursorSnap, DWELL, PathShape, Track};
 use cadcraft_engine::snap::{self, SnapHit};
 use cadcraft_geom::{Bounds2, Vec2};
 use cadcraft_render::DisplayList;
-use egui::{Pos2, Rect, Stroke, pos2};
+use egui::{Pos2, Rangef, Rect, Shape, Stroke, pos2, vec2};
 
-use super::{Xf, build_window, clip_infinite, draw_crosshair, draw_list, draw_snap_marker, lamb_overlays, tile_xf};
+use super::{Xf, build_window, clip_infinite, draw_crosshair, draw_list, draw_snap_marker, draw_tracking, lamb_overlays, tile_xf};
 use crate::CadApp;
 use crate::theme::Tokens;
 
@@ -53,6 +57,125 @@ pub struct Lists {
     tiles: Vec<Tile>,
     /// Display lists built so far (for tests: a cache hit builds nothing).
     builds: u64,
+    /// The tile under the pointer and the cursor there, while a point is wanted and that tile isn't
+    /// the current one ([`track`]).
+    over: Option<(usize, CursorSnap)>,
+}
+
+impl Lists {
+    /// Whether the cursor is snapping in a tile other than the current one.
+    pub(super) fn tracks_elsewhere(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// The tracking paths the cursor was on in tile `i`, now that it is current.
+    pub(super) fn take_track(&mut self, i: usize) -> Option<Track> {
+        self.over.take().filter(|(tile, _)| *tile == i)?.1.track
+    }
+}
+
+/// The tile at `at`.
+fn tile_at(tiles: &[(Rect, ModelTile)], at: Pos2) -> Option<(usize, &(Rect, ModelTile))> {
+    tiles.iter().enumerate().find(|(_, (r, _))| r.width() >= 1.0 && r.height() >= 1.0 && r.contains(at))
+}
+
+/// The transform tile `i` is drawn with: the canvas's own for the current one.
+fn drawn_xf(app: &CadApp, tiles: &[(Rect, ModelTile)], rots: &[f64], i: usize) -> Option<Xf> {
+    let (r, tile) = tiles.get(i)?;
+    if tile.active { app.canvas.xf } else { Some(tile_xf(*r, tile, rotation(rots, i))) }
+}
+
+/// The cursor at a point prompt in a tile that isn't current: object snaps, resting on them, and
+/// tracking where a click would take the command there (`Session::snap_cursor_in_tile`).
+pub(super) fn track(app: &mut CadApp, tiles: &[(Rect, ModelTile)], rots: &[f64], hover: Option<Pos2>, ctx: &egui::Context) {
+    app.canvas.panes.over = None;
+    let Some(at) = hover else { return };
+    let Some((i, (r, tile))) = tile_at(tiles, at).filter(|(_, (_, tile))| !tile.active) else { return };
+    let Some(prompt) = app.session.current_prompt().filter(cadcraft_engine::pointmod::accepts) else {
+        app.session.tracking.clear();
+        return;
+    };
+    if app.session.pending_window.is_some() {
+        return;
+    }
+    let xf = tile_xf(*r, tile, rotation(rots, i));
+    let raw = xf.to_world(at);
+    let (now, shift) = ctx.input(|i| (i.time, i.modifiers.shift));
+    let aperture = app.session.settings.aperture / xf.scale;
+    let q = CursorQuery { base: prompt.base, deferred: prompt.deferred, corner: prompt.corner, aperture, tol: 6.0 / xf.scale, now, shift };
+    let mut s = app.session.snap_cursor_in_tile(i, raw, &q);
+    if s.wait {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(DWELL / 4.0));
+    }
+    // A snap typed for this one pick (END, NON…) replaces the running ones, as `override_cursor` does.
+    if let Some(over) = app.session.snap_override().filter(|_| app.session.tile_takes_pick(i))
+        && let (Some(space), Ok(st)) = (app.session.tile_spaces().get(i), app.session.state())
+    {
+        let osmode = over | if app.session.settings.osnaphatch { snap::mode::HATCH } else { 0 };
+        let hit = snap::osnap(&st.doc, space, raw, aperture, osmode, q.base, q.deferred);
+        if hit.is_some() || s.snap.is_some() {
+            s = CursorSnap { point: hit.map_or(raw, |h| h.point), snap: hit, ..s };
+        }
+    }
+    app.canvas.panes.over = Some((i, s));
+}
+
+/// Each tile's view name for the tooltip of `track`; empty when no path of it comes from another view.
+pub(super) fn view_names(app: &CadApp, track: Option<&Track>) -> Vec<String> {
+    if !track.is_some_and(|t| t.paths.iter().any(|p| p.cross.is_some())) {
+        return Vec::new();
+    }
+    let name = |space: &Space| match (crate::chrome::statusext::space_name(app, space), space) {
+        (Some(name), _) => name,
+        (None, Space::Block(name)) => name.clone(),
+        _ => crate::tl!("Model").to_string(),
+    };
+    app.session.tile_spaces().iter().map(name).collect()
+}
+
+/// The part of the screen ray from `from` along `dir` inside `r`.
+fn ray_in(r: Rect, from: Pos2, dir: egui::Vec2) -> Option<[Pos2; 2]> {
+    let (mut t0, mut t1) = (0.0f32, f32::INFINITY);
+    for (o, d, range) in [(from.x, dir.x, r.x_range()), (from.y, dir.y, r.y_range())] {
+        if d.abs() < 1e-6 {
+            if !range.contains(o) {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((range.min - o) / d, (range.max - o) / d);
+        (t0, t1) = (t0.max(a.min(b)), t1.min(a.max(b)));
+    }
+    (t0 < t1 && t1.is_finite()).then(|| [from + dir * t0, from + dir * t1])
+}
+
+/// Where the lines of `track` that come from other views run in the tiles they come from, each with
+/// that tile's index: from the point towards tile `on`, where the cursor is, so each reads as one
+/// line across the divider. A line running along the divider never reaches it and has none.
+pub(super) fn source_lines(app: &CadApp, tiles: &[(Rect, ModelTile)], rots: &[f64], on: usize, track: &Track) -> Vec<(usize, [Pos2; 2])> {
+    // Which way `to` lies from `from`, along one axis.
+    let side = |from: Rangef, to: Rangef| match () {
+        () if to.min >= from.max - 1.0 => 1.0,
+        () if to.max <= from.min + 1.0 => -1.0,
+        () => 0.0,
+    };
+    let screen_dir = |xf: &Xf, dir: Vec2| (xf.to_screen(xf.center + dir * (1000.0 / xf.scale)) - xf.to_screen(xf.center)).normalized();
+    let line = |path: &snap::tracking::Path| {
+        let c = path.cross?;
+        let (source, target) = (tiles.get(c.tile)?.0, tiles.get(on)?.0);
+        let xf = drawn_xf(app, tiles, rots, c.tile)?;
+        let dir = match (c.heading, path.shape) {
+            (Some(heading), _) => screen_dir(&xf, heading),
+            (None, PathShape::Line { dir, .. }) => screen_dir(&drawn_xf(app, tiles, rots, on)?, dir),
+            _ => return None,
+        };
+        let towards = dir.dot(vec2(side(source.x_range(), target.x_range()), side(source.y_range(), target.y_range())));
+        if !towards.is_finite() || towards.abs() < 1e-3 {
+            return None;
+        }
+        Some((c.tile, ray_in(source, xf.to_screen(c.at), dir * towards.signum())?))
+    };
+    track.paths.iter().filter_map(line).collect()
 }
 
 /// Each tile's display-only rotation (radians), one per `Session::model_tiles` entry; empty
@@ -160,7 +283,7 @@ pub(super) struct Hover {
 /// `None` off the tiles, or untiled.
 pub(super) fn hover_source(app: &CadApp, tiles: &[(Rect, ModelTile)], rots: &[f64], hover: Option<Pos2>) -> Option<Hover> {
     let hp = hover?;
-    let (h, (r, tile)) = tiles.iter().enumerate().find(|(_, (r, _))| r.width() >= 1.0 && r.height() >= 1.0 && r.contains(hp))?;
+    let (h, (r, tile)) = tile_at(tiles, hp)?;
     if tile.active {
         let cursor = app.canvas.cursor?;
         let prompting = app.session.current_prompt().as_ref().is_some_and(cadcraft_engine::pointmod::accepts);
@@ -174,6 +297,11 @@ pub(super) fn hover_source(app: &CadApp, tiles: &[(Rect, ModelTile)], rots: &[f6
         return Some(Hover { tile: h, point: hit.map_or(cursor, |hit| hit.point), snap: hit, at: hp });
     }
     let xf = tile_xf(*r, tile, rotation(rots, h));
+    if let Some((_, s)) = app.canvas.panes.over.as_ref().filter(|(i, _)| *i == h) {
+        // Grid snap holds the crosshair, as in the current tile.
+        let at = s.grid.map(|g| xf.to_screen(g)).filter(|p| p.is_finite()).unwrap_or(hp);
+        return Some(Hover { tile: h, point: s.point, snap: s.snap, at });
+    }
     let w = xf.to_world(hp);
     let space = app.session.tile_spaces().get(h).cloned()?;
     let st = app.session.state().ok()?;
@@ -223,6 +351,7 @@ pub(super) fn draw_hover(app: &CadApp, ui: &egui::Ui, tiles: &[(Rect, ModelTile)
     for (i, seg) in hover_lines(app, tiles, rots, &src) {
         ui.painter_at(tiles[i].0).line_segment(seg, stroke);
     }
+    draw_tile_tracking(app, ui, tiles, rots, src.tile);
     let (r, tile) = &tiles[src.tile];
     if tile.active {
         if let (Some(hit), Some(xf)) = (src.snap, app.canvas.xf) {
@@ -236,6 +365,33 @@ pub(super) fn draw_hover(app: &CadApp, ui: &egui::Ui, tiles: &[(Rect, ModelTile)
         draw_snap_marker(&p, tile_xf(*r, tile, rotation(rots, src.tile)).to_screen(hit.point), &hit);
     }
     draw_crosshair(app, &p, *r, src.at, false, Tokens::get().crosshair);
+}
+
+/// The tracking points acquired in the tiles that aren't current; the paths the cursor is on when
+/// it is in one of them (tile `on`), with the tooltip; and those paths in the tiles they come from.
+fn draw_tile_tracking(app: &CadApp, ui: &egui::Ui, tiles: &[(Rect, ModelTile)], rots: &[f64], on: usize) {
+    let tracking = &app.session.tracking;
+    let over = app.canvas.panes.over.as_ref();
+    let track = match over {
+        Some((_, s)) => s.track.as_ref(),
+        None => app.canvas.track.as_ref().filter(|_| app.canvas.cursor.is_some()),
+    };
+    if tracking.acquired.is_empty() && tracking.other.is_empty() && over.is_none() {
+        return;
+    }
+    let Ok(here) = app.session.state().map(|st| st.edit_space()) else { return };
+    let ucs = app.session.input_ucs().rotation();
+    for (i, ((r, tile), space)) in tiles.iter().zip(app.session.tile_spaces()).enumerate().filter(|(_, ((_, tile), _))| !tile.active) {
+        let track = track.filter(|_| over.is_some_and(|(o, _)| *o == i));
+        let views = view_names(app, track);
+        let xf = tile_xf(*r, tile, rotation(rots, i));
+        draw_tracking(&ui.painter_at(*r), &xf, tracking.points_in(&space, &here), track, tile.view.height * 4.0, ucs, &views);
+    }
+    for (i, seg) in track.map(|t| source_lines(app, tiles, rots, on, t)).unwrap_or_default() {
+        if let Some((r, _)) = tiles.get(i) {
+            ui.painter_at(*r).extend(Shape::dotted_line(&seg, Tokens::get().snap, 6.0, 1.0));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -446,6 +602,115 @@ mod tests {
         assert_eq!((app.session.state().unwrap().view(), app.session.model_tiles()), before);
         assert_eq!(app.session.state().unwrap().view().twist, 0.0);
         assert!(app.session.model_tiles().iter().all(|t| t.view.twist == 0.0));
+    }
+
+    /// One frame of the canvas at `time`, with `events`.
+    fn frame(app: &mut CadApp, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) {
+        let screen_rect = Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1600.0, 1000.0)));
+        let raw = egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| super::super::show(app, ui)).textures_delta.clear();
+    }
+
+    /// The pointer goes to `at` and rests there for a second.
+    fn rest(app: &mut CadApp, ctx: &egui::Context, time: &mut f64, at: Pos2) {
+        for _ in 0..4 {
+            *time += 0.3;
+            frame(app, ctx, *time, vec![egui::Event::PointerMoved(at)]);
+        }
+    }
+
+    /// [`app`] with LINE waiting for its first point in model space, whose tile shows the line's
+    /// start (100,100).
+    fn drawing() -> (CadApp, Vec<(Rect, ModelTile)>, egui::Context) {
+        register();
+        let (mut app, _) = app();
+        app.canvas.zoom_pending = false;
+        app.session.state_mut().unwrap().set_view_quiet(View { center: Vec2::new(105.0, 100.0), height: 20.0, twist: 0.0 });
+        let s = &mut app.session.settings;
+        (s.osmode, s.otrack, s.snapmode, s.polarmode, s.orthomode) = (snap::mode::END, true, false, false, false);
+        app.session.start("line").unwrap();
+        let rects = Rect::from_min_max(pos2(0.0, 0.0), pos2(1600.0, 1000.0));
+        let tiles = super::super::tile_rects(&app, rects);
+        (app, tiles, egui::Context::default())
+    }
+
+    #[test]
+    fn a_point_rested_on_here_is_tracked_and_clicked_in_the_other_view() {
+        let (mut app, tiles, ctx) = drawing();
+        let rots = rotations(&app);
+        let xf0 = tile_xf(tiles[0].0, &tiles[0].1, rotation(&rots, 0));
+        let xf1 = tile_xf(tiles[1].0, &tiles[1].1, rotation(&rots, 1));
+        let (start, mut time) = (Vec2::new(100.0, 100.0), 1.0);
+        rest(&mut app, &ctx, &mut time, xf1.to_screen(start));
+        assert_eq!(app.session.tracking.acquired.iter().map(|a| a.at()).collect::<Vec<_>>(), vec![start]);
+
+        // (100,100) lands on B's (0,0); its line along B's turned axes reads horizontal on screen.
+        let along = Vec2::from_angle(0.5);
+        let near = xf0.to_screen(along * 5.0) + vec2(0.0, 2.0);
+        rest(&mut app, &ctx, &mut time, near);
+        assert_eq!(app.session.space(), Space::Model, "hovering switches nothing");
+        assert_eq!(app.session.tracking.acquired.len(), 1, "the point is still the plan's");
+        let (i, over) = app.canvas.panes.over.clone().unwrap();
+        let track = over.track.clone().unwrap();
+        assert_eq!((i, track.paths.len()), (0, 1));
+        assert_eq!(track.paths[0].cross.map(|c| (c.tile, c.at)), Some((1, start)));
+        assert!(over.point.cross(along).abs() < 1e-9 && (over.point.len() - 5.0).abs() < 0.1, "{:?}", over.point);
+        assert_eq!(view_names(&app, Some(&track)), vec!["B".to_string(), "Model".to_string()]);
+
+        // In the plan it runs level from the point to the edge facing the section.
+        let lines = source_lines(&app, &tiles, &rots, 0, &track);
+        assert_eq!(lines.len(), 1);
+        let (tile, [near_end, far_end]) = lines[0];
+        let from = xf1.to_screen(start);
+        let edge = if tiles[0].0.left() < tiles[1].0.left() { tiles[1].0.left() } else { tiles[1].0.right() };
+        assert_eq!(tile, 1);
+        assert!(near_end.distance(from) < 0.1 && (far_end.x - edge).abs() < 0.1 && (far_end.y - from.y).abs() < 0.1, "{near_end:?} {far_end:?}");
+
+        // The click takes LINE there, on the line.
+        for pressed in [true, false] {
+            time += 0.05;
+            let button = egui::PointerButton::Primary;
+            frame(&mut app, &ctx, time, vec![egui::Event::PointerButton { pos: near, button, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert_eq!(app.session.space(), b());
+        assert!(app.session.last_point.dist(over.point) < 1e-9, "{:?}", app.session.last_point);
+        assert!(app.session.tracking.acquired.is_empty() && app.session.tracking.other.len() == 1);
+
+        // The command over, every point goes, wherever the pointer is.
+        app.session.cancel();
+        rest(&mut app, &ctx, &mut time, xf1.to_screen(Vec2::new(105.0, 105.0)));
+        assert!(app.session.tracking.acquired.is_empty() && app.session.tracking.other.is_empty());
+    }
+
+    #[test]
+    fn a_point_rested_on_in_the_other_view_is_tracked_here() {
+        let (mut app, tiles, ctx) = drawing();
+        let rots = rotations(&app);
+        let xf0 = tile_xf(tiles[0].0, &tiles[0].1, rotation(&rots, 0));
+        let xf1 = tile_xf(tiles[1].0, &tiles[1].1, rotation(&rots, 1));
+        // The far end of B's line maps to x = 10 in model space, off this view: look there.
+        let end = Vec2::new(10.0, 0.0);
+        let mut time = 1.0;
+        rest(&mut app, &ctx, &mut time, xf0.to_screen(end) + vec2(1.0, 1.0));
+        assert_eq!(app.session.tracking.points_in(&b(), &Space::Model).iter().map(|a| a.at()).collect::<Vec<_>>(), vec![end]);
+        assert!(app.session.tracking.acquired.is_empty());
+        app.session.state_mut().unwrap().set_view_quiet(View { center: Vec2::new(10.0, 100.0), height: 20.0, twist: 0.0 });
+        let xf1 = Xf { center: Vec2::new(10.0, 100.0), ..xf1 };
+        rest(&mut app, &ctx, &mut time, xf1.to_screen(Vec2::new(10.0, 104.0)) + vec2(3.0, 0.0));
+        let track = app.canvas.track.clone().unwrap();
+        assert_eq!(app.canvas.cursor.map(|c| c.x), Some(10.0));
+        assert_eq!(track.along(), None, "the point has no place along the line");
+        // It runs along the divider between tiles side by side.
+        assert!(source_lines(&app, &tiles, &rots, 1, &track).is_empty());
+
+        // A command with a point in model space stays there: over B only its snaps count.
+        app.session.input(cadcraft_engine::Input::Point(Vec2::new(0.0, 100.0))).unwrap();
+        rest(&mut app, &ctx, &mut time, xf0.to_screen(Vec2::new(5.0, 5.0)));
+        let (_, over) = app.canvas.panes.over.clone().unwrap();
+        assert!(over.snap.is_none() && over.track.is_none());
+        // Resting on the point again releases it.
+        rest(&mut app, &ctx, &mut time, xf0.to_screen(end) + vec2(1.0, 1.0));
+        assert!(app.session.tracking.other.is_empty());
     }
 
     #[test]

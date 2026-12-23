@@ -13,6 +13,10 @@
 //! a path crossing an object, or the nearest point on one path. Everything here is plain data
 //! and pure functions over the drawing, so scripts and tests drive it without the UI
 //! ([`crate::Session::snap_cursor`]).
+//!
+//! LAMB (fork, T766): between tiles showing different spaces, a point acquired in one view sends
+//! whole lines into the others ([`Crossing`], by the registered pane relations), and the cursor
+//! rests and tracks in a tile that isn't current ([`crate::Session::snap_cursor_in_tile`]).
 
 use cadcraft_doc::{Drawing, Prim, Space};
 use cadcraft_geom::{Ellipse, Line, PI, Segment, TAU, Vec2, angle_in_sweep, intersect_ext, norm_angle};
@@ -168,6 +172,26 @@ pub struct Path {
     /// The tooltip name: the acquired point's snap ("Endpoint" …), "Polar", "Extension",
     /// "Parallel" or "Apparent Intersection".
     pub name: &'static str,
+    /// LAMB (fork, T766): set on a line sent by a point acquired in another view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross: Option<Crossing>,
+}
+
+/// LAMB (fork, T766): where a path sent by a point of another view comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Crossing {
+    /// The tile ([`crate::Session::model_tiles`] order) showing the view the point is in.
+    pub tile: usize,
+    /// The point, in that view.
+    pub at: Vec2,
+    /// The direction in that view this line follows, when it is one of the point's headings there;
+    /// `None` for a line the relation itself gives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<Vec2>,
+    /// Whether [`Path::from`] is where the point itself lands, so distances run from it. Otherwise
+    /// the point has no place along the line.
+    pub anchored: bool,
 }
 
 impl Path {
@@ -333,6 +357,9 @@ impl Track {
         if self.object.is_some() || matches!(p.shape, PathShape::Circle { .. } | PathShape::Ellipse { .. }) {
             return None;
         }
+        if p.cross.is_some_and(|c| !c.anchored) {
+            return None;
+        }
         let dir = (self.point - p.from).normalized();
         (dir != Vec2::ZERO && dir.is_finite()).then_some((p.from, dir))
     }
@@ -351,9 +378,54 @@ pub struct Tracker {
     toggled: Option<Acquired>,
     /// The result of the latest [`Tracker::track`] (direct distance entry follows its path).
     pub last: Option<Track>,
+    /// LAMB (fork, T766): the points acquired in views other than the current one, by view.
+    #[serde(skip)]
+    pub other: Vec<(Space, Vec<Acquired>)>,
+    /// The lines those points send into the view under the cursor, and what they were made from.
+    #[serde(skip)]
+    crossed: Vec<Path>,
+    #[serde(skip)]
+    crossed_for: Option<CrossKey>,
+    /// The view the cursor was last in: an acquisition in progress ends when it leaves.
+    #[serde(skip)]
+    over: Option<Space>,
+}
+
+/// What [`Tracker::crossed`] depends on.
+#[derive(Clone, Debug, PartialEq)]
+struct CrossKey {
+    drawing: (u64, u64),
+    spaces: Vec<Space>,
+    active: Option<usize>,
+    to: usize,
+    points: Vec<(Space, Vec<Acquired>)>,
+    otrack: bool,
+    ext: bool,
+    angles: Vec<f64>,
 }
 
 impl Tracker {
+    /// The current view goes from `from` to `to`: the points of `to` become the ordinary ones and
+    /// those of `from` points of another view.
+    pub(crate) fn change_view(&mut self, from: &Space, to: &Space) {
+        if from == to {
+            return;
+        }
+        let there = self.other.iter().position(|(sp, _)| sp == to).map(|i| self.other.remove(i).1).unwrap_or_default();
+        let here = std::mem::replace(&mut self.acquired, there);
+        if !here.is_empty() {
+            self.other.push((from.clone(), here));
+        }
+    }
+
+    /// The points acquired in the view `space`, `current` being the current one.
+    pub fn points_in<'a>(&'a self, space: &Space, current: &Space) -> &'a [Acquired] {
+        if space == current {
+            return &self.acquired;
+        }
+        self.other.iter().find(|(sp, _)| sp == space).map_or(&[], |(_, points)| points.as_slice())
+    }
+
     /// Forget every acquired point (a command ends, the prompt no longer wants a point).
     pub fn clear(&mut self) {
         *self = Tracker::default();
@@ -385,6 +457,10 @@ impl Tracker {
     /// Release the temporary tracking points (the command took a point).
     pub fn release_temporary(&mut self) {
         self.acquired.retain(|a| !matches!(a, Acquired::Temporary { .. }));
+        for (_, points) in &mut self.other {
+            points.retain(|a| !matches!(a, Acquired::Temporary { .. }));
+        }
+        self.other.retain(|(_, points)| !points.is_empty());
     }
 
     /// The cursor is over `cand` (or nothing) at `now` seconds: acquires or releases it once it
@@ -431,16 +507,22 @@ impl Tracker {
         let mut out = Vec::new();
         let ray = |origin: Vec2, a: f64| PathShape::Ray { origin, dir: Vec2::from_angle(a) };
         if let Some(b) = base.filter(|b| b.is_finite()) {
-            out.extend(cfg.polar_angles.iter().map(|a| Path { shape: ray(b, *a), kind: PathKind::Polar, from: b, name: "Polar" }));
+            out.extend(cfg.polar_angles.iter().map(|a| Path { shape: ray(b, *a), kind: PathKind::Polar, from: b, name: "Polar", cross: None }));
         }
         for acq in &self.acquired {
             match *acq {
                 Acquired::Point { at, name, ext } => {
                     if cfg.otrack {
-                        out.extend(cfg.track_angles.iter().map(|a| Path { shape: ray(at, *a), kind: PathKind::Alignment, from: at, name }));
+                        out.extend(cfg.track_angles.iter().map(|a| Path {
+                            shape: ray(at, *a),
+                            kind: PathKind::Alignment,
+                            from: at,
+                            name,
+                            cross: None,
+                        }));
                     }
                     if let Some(shape) = ext.filter(|_| cfg.running(mode::EXT)) {
-                        out.push(Path { shape, kind: PathKind::Extension, from: at, name: "Extension" });
+                        out.push(Path { shape, kind: PathKind::Extension, from: at, name: "Extension", cross: None });
                     }
                 }
                 Acquired::Parallel { dir, .. } => {
@@ -448,21 +530,28 @@ impl Tracker {
                         && cfg.running(mode::PAR)
                     {
                         for d in [dir, -dir] {
-                            out.push(Path { shape: PathShape::Ray { origin: b, dir: d }, kind: PathKind::Parallel, from: b, name: "Parallel" });
+                            out.push(Path {
+                                shape: PathShape::Ray { origin: b, dir: d },
+                                kind: PathKind::Parallel,
+                                from: b,
+                                name: "Parallel",
+                                cross: None,
+                            });
                         }
                     }
                 }
                 Acquired::Apparent { at, shape } => {
                     if cfg.running(mode::APP) {
-                        out.push(Path { shape, kind: PathKind::Apparent, from: at, name: "Apparent Intersection" });
+                        out.push(Path { shape, kind: PathKind::Apparent, from: at, name: "Apparent Intersection", cross: None });
                     }
                 }
                 Acquired::Temporary { at } => {
                     let name = "Temporary track point";
-                    out.extend(cfg.track_angles.iter().map(|a| Path { shape: ray(at, *a), kind: PathKind::Alignment, from: at, name }));
+                    out.extend(cfg.track_angles.iter().map(|a| Path { shape: ray(at, *a), kind: PathKind::Alignment, from: at, name, cross: None }));
                 }
             }
         }
+        out.extend(self.crossed.iter().copied());
         out.retain(|p| p.shape.is_finite() && p.from.is_finite());
         out
     }
@@ -524,8 +613,9 @@ impl Tracker {
             .filter_map(|p| {
                 let f = p.shape.foot(cursor)?;
                 let dd = f.dist(cursor);
-                // Not right at the point the path comes from: every path passes there.
-                (dd <= reach && f.dist(p.from) > tol).then_some((p, f, dd))
+                // Not right at the point the path comes from: every path passes there. A line from
+                // another view has no snap point there.
+                (dd <= reach && (p.cross.is_some() || f.dist(p.from) > tol)).then_some((p, f, dd))
             })
             .take(MAX_NEAR_PATHS)
             .collect();
@@ -541,7 +631,7 @@ impl Tracker {
         };
         for (i, (a, _, _)) in near.iter().enumerate() {
             for (b, _, _) in near.iter().skip(i + 1) {
-                if a.from.dist(b.from) <= cadcraft_geom::EPS {
+                if a.from.dist(b.from) <= cadcraft_geom::EPS && (a.cross.is_none() || b.cross.is_none()) {
                     continue;
                 }
                 for sa in a.shape.segments() {
@@ -577,7 +667,7 @@ impl Tracker {
                             let dd = x.dist(cursor);
                             if dd > aperture
                                 || !p.shape.holds(&ps, x)
-                                || x.dist(p.from) <= tol
+                                || (p.cross.is_none() && x.dist(p.from) <= tol)
                                 || !(on_object || extend)
                                 || !cfg.running(if apparent { mode::APP } else { mode::INT })
                             {
@@ -841,6 +931,96 @@ impl crate::Session {
     /// acquires it for tracking), then grid snap, then tracking paths (polar, object snap
     /// tracking, Extension, Parallel, Apparent Intersection), then ortho.
     pub fn snap_cursor(&mut self, raw: Vec2, q: &CursorQuery) -> CursorSnap {
+        let Ok(space) = self.state().map(|st| st.edit_space()) else { return CursorSnap { point: raw, ..Default::default() } };
+        self.snap_in(&space, None, raw, q)
+    }
+
+    /// LAMB (fork, T766): the cursor at `raw` in the view tile `index` shows, at a point prompt,
+    /// with that tile not current. Resting acquires there as in the current one. Where a click would
+    /// take the command there ([`crate::Session::tile_takes_pick`]) the answer is what
+    /// [`crate::Session::snap_cursor`] gives after it; elsewhere only object snaps count.
+    pub fn snap_cursor_in_tile(&mut self, index: usize, raw: Vec2, q: &CursorQuery) -> CursorSnap {
+        let there = self.tile_spaces().get(index).cloned();
+        let (Some(there), Ok(here)) = (there, self.state().map(|st| st.edit_space())) else {
+            return CursorSnap { point: raw, ..Default::default() };
+        };
+        let takes = self.tile_takes_pick(index);
+        // The base point and the path the cursor is on belong to the current view.
+        let q = if takes { *q } else { CursorQuery { base: None, deferred: false, ..*q } };
+        let last = self.tracking.last.clone();
+        self.tracking.change_view(&here, &there);
+        let mut r = self.snap_in(&there, Some(index), raw, &q);
+        self.tracking.change_view(&there, &here);
+        if !takes {
+            self.tracking.last = last;
+            r = CursorSnap { point: r.snap.map_or(raw, |h| h.point), track: None, grid: None, ..r };
+        }
+        r
+    }
+
+    /// Work out the lines the points of other views send into `to`, which tile `index` shows (the
+    /// current tile when `None`), unless nothing they depend on changed.
+    fn cross_views(&mut self, to: &Space, index: Option<usize>, cfg: &TrackConfig) {
+        let key = self.cross_key(to, index, cfg);
+        if key.is_some() && key == self.tracking.crossed_for {
+            return;
+        }
+        self.tracking.crossed = key.as_ref().map(|k| self.crossed_paths(k)).unwrap_or_default();
+        self.tracking.crossed_for = key;
+    }
+
+    /// `None` when no other view has a point, or no tile shows `to`.
+    fn cross_key(&self, to: &Space, index: Option<usize>, cfg: &TrackConfig) -> Option<CrossKey> {
+        if self.tracking.other.is_empty() {
+            return None;
+        }
+        let st = self.state().ok()?;
+        let active = self.model_tiles().iter().position(|t| t.active);
+        let spaces = self.tile_spaces();
+        let index = index.or(active)?;
+        (spaces.get(index) == Some(to)).then(|| CrossKey {
+            drawing: (st.uid, st.revision),
+            active,
+            to: index,
+            points: self.tracking.other.clone(),
+            otrack: cfg.otrack,
+            ext: cfg.running(mode::EXT),
+            angles: cfg.track_angles.clone(),
+            spaces,
+        })
+    }
+
+    fn crossed_paths(&self, key: &CrossKey) -> Vec<Path> {
+        let mut out: Vec<Path> = Vec::new();
+        let (Some(rel), Ok(d), Some(to)) = (crate::panes::pane_relations(), self.doc(), key.spaces.get(key.to)) else { return out };
+        let turn = self.tile_rotations().get(key.to).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
+        for (from, points) in &key.points {
+            let Some(tile) = key.spaces.iter().position(|sp| sp == from) else { continue };
+            for a in points {
+                let (at, name, ext) = match *a {
+                    Acquired::Point { at, name, ext } if key.otrack => (at, name, ext.filter(|_| key.ext)),
+                    Acquired::Temporary { at } => (at, "Temporary track point", None),
+                    _ => continue,
+                };
+                let mut headings: Vec<Vec2> = key.angles.iter().map(|a| Vec2::from_angle(*a)).collect();
+                if let Some(PathShape::Ray { dir, .. }) = ext {
+                    headings.push(dir);
+                }
+                for l in crate::panes::crossing_lines(rel, d, from, to, turn, at, &headings) {
+                    let shape = PathShape::Line { origin: l.through, dir: l.dir };
+                    if shape.is_finite() && !out.iter().any(|p| same_shape(&p.shape, &shape)) {
+                        let cross = Some(Crossing { tile, at, heading: l.heading, anchored: l.anchored });
+                        out.push(Path { shape, kind: PathKind::Alignment, from: l.through, name, cross });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// [`crate::Session::snap_cursor`] in `space`, whose points are the tracker's ordinary ones;
+    /// `tile` is the tile showing it when that isn't the current one.
+    fn snap_in(&mut self, space: &Space, tile: Option<usize>, raw: Vec2, q: &CursorQuery) -> CursorSnap {
         // Snap and grid spacing are the drawing's (SNAPUNIT/GRIDUNIT live in its header).
         let mut s = self.drafting_settings();
         // Holding Shift overrides ortho while it is held: on when ORTHOMODE is off, off when it
@@ -848,7 +1028,7 @@ impl crate::Session {
         s.orthomode ^= q.shift;
         let angbase = self.angle_settings().angbase;
         let Ok(st) = self.state() else { return CursorSnap { point: raw, ..Default::default() } };
-        let (doc, space, frozen) = (st.doc.clone(), st.edit_space(), st.viewport_frozen().to_vec());
+        let (doc, frozen) = (st.doc.clone(), st.viewport_frozen().to_vec());
         if !raw.is_finite() {
             return CursorSnap { point: raw, ..Default::default() };
         }
@@ -856,21 +1036,26 @@ impl crate::Session {
         let last = self.last_segment.filter(|(_, b)| q.base.is_some_and(|base| base.near(*b, 1e-9 * (1.0 + b.len())))).map(|(a, b)| a.angle_to(b));
         let cfg = TrackConfig::relative_to(&s, angbase, last);
         let osmode = s.osmode | if s.osnaphatch { mode::HATCH } else { 0 };
-        let ix = crate::spatial::index(&doc, &space);
-        let (hit, near_prims) = super::osnap_with_neighborhood(&doc, &space, &ix, raw, q.aperture, osmode, q.base, q.deferred, &frozen);
+        if self.tracking.over.as_ref() != Some(space) {
+            (self.tracking.pending, self.tracking.toggled) = (None, None);
+            self.tracking.over = Some(space.clone());
+        }
+        let ix = crate::spatial::index(&doc, space);
+        let (hit, near_prims) = super::osnap_with_neighborhood(&doc, space, &ix, raw, q.aperture, osmode, q.base, q.deferred, &frozen);
         let cand = match (osmode & mode::HATCH, near_prims.as_deref()) {
             (0, Some(prims)) => candidate_with_prims(raw, hit.as_ref(), q.aperture, &cfg, q.base, prims),
-            _ => candidate_with_frozen(&doc, &space, raw, hit.as_ref(), q.aperture, &cfg, q.base, &frozen),
+            _ => candidate_with_frozen(&doc, space, raw, hit.as_ref(), q.aperture, &cfg, q.base, &frozen),
         };
         let wait = self.tracking.hover(cand, q.now, cfg.shift_acquire, q.shift);
         // Grid snap (the isometric lattice with SNAPSTYL 1) moves the crosshair whatever snaps.
-        let grid = grid_point(&doc, &space, &s, raw);
+        let grid = grid_point(&doc, space, &s, raw);
         if let Some(h) = hit {
             self.tracking.last = None;
             return CursorSnap { point: h.point, snap: Some(h), track: None, wait, grid };
         }
+        self.cross_views(space, tile, &cfg);
         let mut p = grid.unwrap_or(raw);
-        if let Some(mut t) = self.tracking.track_with_frozen(&doc, &space, p, q.aperture, q.tol, &cfg, q.base, &frozen) {
+        if let Some(mut t) = self.tracking.track_with_frozen(&doc, space, p, q.aperture, q.tol, &cfg, q.base, &frozen) {
             // PolarSnap (SNAPTYPE 1): steps of POLARDIST, or of the snap X spacing when it is 0.
             let step = if s.polardist > 0.0 { s.polardist } else { s.snapunit.x };
             if s.snapmode

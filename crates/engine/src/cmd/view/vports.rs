@@ -471,10 +471,12 @@ impl Session {
         }
         let st = self.state_mut()?;
         st.tiles = ModelTiles { rects: tiles.iter().map(rect).collect(), views: tiles.iter().map(view_of).collect(), active: index };
+        let from = st.space.clone();
         crate::panes::on_activate(st, active, index);
         if let Some(t) = tiles.get(index) {
             st.set_view_quiet(view_of(t));
         }
+        self.exchange_tracking(&from);
         self.touch();
         Ok(())
     }

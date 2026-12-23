@@ -71,7 +71,8 @@ pub(super) fn tooltip_angle(from: Vec2, to: Vec2, ucs: f64) -> i64 {
 
 /// Acquired tracking points (small `+`, `//` for a Parallel line), the dotted paths the cursor
 /// is on and the tooltip naming them ("Endpoint: 5.0000 < 90°").
-/// `ucs`: the current UCS's X axis (radians), which the tooltips measure angles from.
+/// `ucs`: the current UCS's X axis (radians), which the tooltips measure angles from. `views`: each
+/// tile's view name, for a line from another view ("Endpoint, Section A"; LAMB T766).
 pub(super) fn draw_tracking(
     p: &egui::Painter,
     xf: &Xf,
@@ -79,6 +80,7 @@ pub(super) fn draw_tracking(
     track: Option<&snap::tracking::Track>,
     far: f64,
     ucs: f64,
+    views: &[String],
 ) {
     use snap::tracking::{Acquired, PathShape};
     let t = Tokens::get();
@@ -114,6 +116,11 @@ pub(super) fn draw_tracking(
             }
         };
         p.extend(Shape::dotted_line(&pts, t.snap, 6.0, 1.0));
+        if let Some(c) = path.cross {
+            let name = crate::i18n::t(path.name);
+            tips.push(views.get(c.tile).map_or_else(|| name.to_string(), |view| format!("{name}, {view}")));
+            continue;
+        }
         let (distance, angle) = (cadcraft_engine::units::format_distance(path.from.dist(tr.point), 2, 4), tooltip_angle(path.from, tr.point, ucs));
         tips.push(if path.name == "Polar" {
             crate::tf!("Polar: {distance} < {angle}°", distance = distance, angle = angle)

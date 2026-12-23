@@ -292,6 +292,48 @@ impl Session {
     }
 }
 
+/// A whole line a point of one view sends into another ([`crossing_lines`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CrossLine {
+    pub through: Vec2,
+    pub dir: Vec2,
+    /// The heading in the point's own view that gives it, if one does.
+    pub heading: Option<Vec2>,
+    /// `through` is where the point lands.
+    pub anchored: bool,
+}
+
+/// What `at`, a tracking point in `from`, sends into `to`, shown turned by `turn` (LAMB T766): the
+/// line it maps to; or, where it maps to a point, the lines through that along and square to the
+/// tile's turned axes, and along each of `headings` (directions in `from`) that maps to a direction.
+/// Nothing between unrelated views. Lines can repeat.
+pub(crate) fn crossing_lines(rel: &PaneRelations, d: &Drawing, from: &Space, to: &Space, turn: f64, at: Vec2, headings: &[Vec2]) -> Vec<CrossLine> {
+    let through = match (rel.map)(d, from, to, at) {
+        None => return Vec::new(),
+        Some(PaneMap::Line { through, dir }) => return vec![CrossLine { through, dir: dir.normalized(), heading: None, anchored: false }],
+        Some(PaneMap::Point(q)) => q,
+    };
+    let line = |dir: Vec2, heading: Option<Vec2>| CrossLine { through, dir, heading, anchored: true };
+    let mut out = vec![line(Vec2::from_angle(turn), None), line(Vec2::from_angle(turn + std::f64::consts::FRAC_PI_2), None)];
+    // Far enough along for the direction to keep its precision.
+    let step = 1.0 + at.len();
+    out.extend(headings.iter().filter_map(|h| match (rel.map)(d, from, to, at + *h * step)? {
+        PaneMap::Point(r) if r.dist(through) > 1e-9 * (1.0 + through.len()) => Some(line((r - through).normalized(), Some(*h))),
+        _ => None,
+    }));
+    out
+}
+
+impl Session {
+    /// Hook in `Session::activate_tile`, once the new tile's space is the edit space: the tracking
+    /// points acquired there become the ordinary ones, those of `from` points of another view.
+    pub(crate) fn exchange_tracking(&mut self, from: &Space) {
+        if let Ok(to) = self.state().map(|st| st.space.clone()) {
+            self.tracking.change_view(from, &to);
+        }
+    }
+}
+
 /// Whether a running command may still go to another tile's view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewHold {
