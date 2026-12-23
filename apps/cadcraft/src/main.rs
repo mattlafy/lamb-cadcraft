@@ -592,6 +592,7 @@ const LAMB_CHAT: cadcraft_ui_egui::chatpane::ChatBackend = cadcraft_ui_egui::cha
     resume: lamb_chat_resume,
     send: lamb_chat_send,
     models: lamb_cadcraft::provider::list_models,
+    unload: Some(lamb_cadcraft::provider::unload_model),
     label: lamb_chat_label,
     preview: lamb_chat_preview,
     take: lamb_chat_take,

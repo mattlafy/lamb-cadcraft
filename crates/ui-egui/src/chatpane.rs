@@ -1,7 +1,7 @@
 //! A generic chat palette (fork-only, LAMB T425): a server field, a model drop-down, a transcript
 //! and a composer over one registered [`ChatBackend`]. A turn's steps run on the UI thread against
-//! the session; only the model call ([`ChatBackend::send`]) and the model list run on a worker
-//! thread, so the window keeps painting while the server thinks. It knows nothing of what the
+//! the session; only the model call ([`ChatBackend::send`]), the model list and an unload run on a
+//! worker thread, so the window keeps painting while the server thinks. It knows nothing of what the
 //! backend is; the LAMB desktop app registers its assistant into it.
 
 use std::sync::OnceLock;
@@ -36,6 +36,9 @@ pub struct ChatBackend {
     pub send: fn(&str, &str, &Value) -> Result<String, String>,
     /// The models the server lists. Runs on a worker thread.
     pub models: fn(&str) -> Result<Vec<String>, String>,
+    /// Free the memory a model holds on the server: (base URL, model). The error is the whole
+    /// transcript note. Runs on a worker thread. `None` shows no button.
+    pub unload: Option<fn(&str, &str) -> Result<(), String>>,
     /// A candidate row's text (UI thread).
     pub label: fn(&Value) -> String,
     /// Show a candidate on the canvas, or clear it with `None` (UI thread).
@@ -67,6 +70,8 @@ pub struct ChatState {
     turn: Option<Value>,
     reply_rx: Option<Receiver<Result<String, String>>>,
     models_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    /// The model being unloaded, and its result.
+    unload_rx: Option<(String, Receiver<Result<(), String>>)>,
     /// Settings were read from egui memory and the model list requested.
     loaded: bool,
     /// The candidates the current query produced, and the highlighted one.
@@ -84,6 +89,14 @@ impl ChatState {
     /// The model list is being fetched.
     pub fn listing(&self) -> bool {
         self.models_rx.is_some()
+    }
+    /// A model is being unloaded.
+    pub fn unloading(&self) -> bool {
+        self.unload_rx.is_some()
+    }
+    /// A model is picked, and no reply or unload is running.
+    pub fn can_unload(&self) -> bool {
+        !self.busy() && !self.unloading() && !self.model.is_empty()
     }
     /// The candidate payloads, in the order they arrived.
     pub fn candidates(&self) -> &[Value] {
@@ -224,6 +237,24 @@ pub fn refresh_models(app: &mut CadApp) {
     }
 }
 
+/// Free the memory the picked model holds, on a worker thread; the next message loads it again.
+/// Ignored unless [`ChatState::can_unload`].
+pub fn unload(app: &mut CadApp) {
+    let Some(unload) = BACKEND.get().and_then(|b| b.unload) else { return };
+    if !app.chat.can_unload() {
+        return;
+    }
+    let (tx, rx) = channel();
+    let (base, model) = (app.chat.base_url.clone(), app.chat.model.clone());
+    let name = model.clone();
+    match std::thread::Builder::new().name("cadcraft-chat-unload".into()).spawn(move || {
+        let _ = tx.send(unload(&base, &model));
+    }) {
+        Ok(_) => app.chat.unload_rx = Some((name, rx)),
+        Err(e) => app.chat.push("note", format!("Could not unload {name}: could not start a thread: {e}")),
+    }
+}
+
 /// Take finished worker results. Called every frame; true while a worker is still running.
 pub fn poll(app: &mut CadApp) -> bool {
     if let Some(rx) = &app.chat.models_rx {
@@ -247,6 +278,18 @@ pub fn poll(app: &mut CadApp) -> bool {
             }
         }
     }
+    if let Some((model, rx)) = &app.chat.unload_rx {
+        let note = match rx.try_recv() {
+            Ok(Ok(())) => Some(format!("Unloaded {model}.")),
+            Ok(Err(e)) => Some(e),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(format!("Could not unload {model}: the request ended without an answer")),
+        };
+        if let Some(note) = note {
+            app.chat.unload_rx = None;
+            app.chat.push("note", note);
+        }
+    }
     if let Some(rx) = &app.chat.reply_rx {
         let reply = match rx.try_recv() {
             Ok(r) => Some(r),
@@ -265,7 +308,7 @@ pub fn poll(app: &mut CadApp) -> bool {
             }
         }
     }
-    app.chat.busy() || app.chat.listing()
+    app.chat.busy() || app.chat.listing() || app.chat.unloading()
 }
 
 const BASE_KEY: &str = "cadcraft-chat-base-url";
@@ -273,6 +316,23 @@ const MODEL_KEY: &str = "cadcraft-chat-model";
 
 fn persist(ctx: &egui::Context, key: &str, value: &str) {
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(key), value.to_string()));
+}
+
+/// The row under the model list; nothing when the backend cannot unload.
+fn unload_row(app: &mut CadApp, ui: &mut egui::Ui, b: &ChatBackend) {
+    if b.unload.is_none() {
+        return;
+    }
+    let mut go = false;
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        let tip = crate::i18n::t("Frees graphics memory; your conversation stays.");
+        let button = egui::Button::new(crate::i18n::t("Unload model"));
+        go = ui.add_enabled(app.chat.can_unload(), button).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
+    });
+    if go {
+        unload(app);
+    }
 }
 
 pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
@@ -324,6 +384,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     if refresh {
         refresh_models(app);
     }
+    unload_row(app, ui, &b);
     ui.separator();
     let rows_h = if app.chat.candidates.is_empty() { 0.0 } else { 30.0 + 20.0 * app.chat.candidates.len().min(5) as f32 };
     let composer_h = 64.0 + rows_h;
@@ -465,8 +526,20 @@ mod tests {
     fn models(_: &str) -> Result<Vec<String>, String> {
         Ok(vec!["m1".into(), "m2".into()])
     }
-    const STUB: ChatBackend =
-        ChatBackend { default_base_url: "http://stub/v1", start, resume, send: send_fn, models, label, preview: preview_fn, take: take_fn };
+    fn unload_fn(_: &str, model: &str) -> Result<(), String> {
+        if model == "stuck" { Err("This server cannot unload a model.".into()) } else { Ok(()) }
+    }
+    const STUB: ChatBackend = ChatBackend {
+        default_base_url: "http://stub/v1",
+        start,
+        resume,
+        send: send_fn,
+        models,
+        unload: Some(unload_fn),
+        label,
+        preview: preview_fn,
+        take: take_fn,
+    };
 
     fn app() -> CadApp {
         let _ = register_backend(STUB);
@@ -547,6 +620,70 @@ mod tests {
         refresh_models(&mut app);
         run_until_idle(&mut app);
         assert_eq!(app.chat.model, "m1");
+    }
+
+    #[test]
+    fn an_unload_adds_one_note_and_keeps_the_conversation() {
+        let mut app = app();
+        send(&mut app, "cand keep");
+        run_until_idle(&mut app);
+        app.chat.draft = "half typed".into();
+        let (before, candidates) = (app.chat.transcript.clone(), app.chat.candidates().to_vec());
+        assert_eq!(candidates.len(), 1);
+        unload(&mut app);
+        assert!(app.chat.unloading());
+        unload(&mut app);
+        run_until_idle(&mut app);
+        let note = |text: &str| ("note".to_string(), text.to_string());
+        assert_eq!(app.chat.transcript[..before.len()], before);
+        assert_eq!(app.chat.transcript[before.len()..], [note("Unloaded m1.")]);
+        assert_eq!((app.chat.candidates(), app.chat.draft.as_str(), app.chat.model.as_str()), (&candidates[..], "half typed", "m1"));
+        app.chat.model = "stuck".into();
+        unload(&mut app);
+        run_until_idle(&mut app);
+        assert_eq!(app.chat.transcript[before.len()..], [note("Unloaded m1."), note("This server cannot unload a model.")]);
+    }
+
+    #[test]
+    fn a_message_sent_during_an_unload_still_runs() {
+        let mut app = app();
+        unload(&mut app);
+        send(&mut app, "draw a line");
+        assert!(app.chat.busy() && app.chat.unloading());
+        run_until_idle(&mut app);
+        let mut roles = roles(&app);
+        roles.sort_unstable();
+        assert_eq!(roles, ["assistant", "note", "user"]);
+    }
+
+    #[test]
+    fn the_unload_button_is_disabled_while_working_or_with_no_model_and_absent_without_an_unload() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        /// `None`: no button; else whether it is enabled. `click` presses it.
+        fn button(app: CadApp, b: ChatBackend, click: bool) -> (Option<bool>, CadApp) {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(300.0, 60.0))
+                .build_ui_state(move |ui, app: &mut CadApp| unload_row(app, ui, &b), app);
+            h.run();
+            let on = h.query_by_label("Unload model").map(|n| !n.accesskit_node().is_disabled());
+            if click {
+                h.get_by_label("Unload model").click();
+                h.run();
+            }
+            (on, h.into_state())
+        }
+        let (on, mut idle) = button(app(), STUB, true);
+        assert_eq!(on, Some(true));
+        assert!(idle.chat.unloading(), "the click started it");
+        let (on, _) = button(std::mem::replace(&mut idle, app()), STUB, false);
+        assert_eq!(on, Some(false), "an unload is running");
+        send(&mut idle, "draw a line");
+        let (on, _) = button(idle, STUB, false);
+        assert_eq!(on, Some(false), "a reply is running");
+        let mut none = app();
+        none.chat.model.clear();
+        assert_eq!(button(none, STUB, false).0, Some(false), "no model is picked");
+        assert_eq!(button(app(), ChatBackend { unload: None, ..STUB }, false).0, None);
     }
 
     #[test]
