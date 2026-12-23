@@ -232,6 +232,7 @@ fn run_options(s: &mut Session, p: &Value) -> Result<Value> {
         s.settings = before;
         return Err(e);
     }
+    s.hatch_enforce_set(before.hatch_enforce);
     s.touch();
     Ok(profile(s))
 }

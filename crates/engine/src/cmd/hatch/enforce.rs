@@ -22,7 +22,7 @@ use cadcraft_doc::{Common, Drawing, Entity, EntityKind, EntityStore, Handle, Hat
 use cadcraft_geom::{Bounds2, PolyVertex, Vec2, Vec3, point_in_polygon, region, shoelace};
 
 use super::assoc::{Curves, MAX_SOURCES, changed, detach, exists, outline_of, same_shape};
-use super::{gap_tolerance, on_outline, outline_tol};
+use super::{gap_tolerance, on_outline, outline_tol, tie};
 use crate::cmd::helpers::lwpoly;
 use crate::cmd::props::elevation_of;
 
@@ -125,7 +125,7 @@ pub(super) fn unlinked(before: &Drawing, after: &Drawing, handle: Handle, h: &Ha
 }
 
 /// The height of an object that lies at one height, along its own normal for a flat curve.
-fn height(e: &Entity) -> Option<f64> {
+pub(super) fn height(e: &Entity) -> Option<f64> {
     let z = elevation_of(&e.kind)??;
     let turned = matches!(e.kind, EntityKind::LwPolyline(_) | EntityKind::Hatch(_)) && e.common.extrusion.z < 0.0;
     Some(if turned { -z } else { z })
@@ -232,9 +232,16 @@ impl Pieces {
     }
 
     /// [`Self::relink`] for a loop that has no object: only to pieces the command added, and only
-    /// where they have the loop's shape.
+    /// where they have the loop's shape. A single closed object comes first ([`tie::outlines`]).
     fn link(&self, d: &Drawing, l: &HatchLoop) -> Option<HatchLoop> {
         let near = Near::new(self, l, |p| p.added)?;
+        // A curve's box and that of its flattened loop differ by a little more than the outlines do.
+        let far = near.eps + 5e-3 * (near.bounds.width() + near.bounds.height());
+        let boxed = |p: &&&Piece| p.bounds.min.dist(near.bounds.min) <= far && p.bounds.max.dist(near.bounds.max) <= far;
+        let whole = near.all.iter().filter(boxed).find(|p| d.entity(p.handle).is_some_and(|e| tie::outlines(d, e, l)));
+        if let Some(p) = whole {
+            return Some(HatchLoop { sources: vec![p.handle], ..l.clone() });
+        }
         near.in_place(d).or_else(|| near.trace(d, near.all.iter().map(|p| p.handle), gap_tolerance(d), None, true))
     }
 }

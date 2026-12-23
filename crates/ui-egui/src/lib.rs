@@ -1314,6 +1314,8 @@ impl CadApp {
                 if let Some(path) = doc.and_then(|d| d.path.clone()) {
                     self.remember_recent(path);
                 }
+                // LAMB (fork, T780): with HATCHENFORCE on, its unbound hatches get their boundaries.
+                self.session.tie_opened_hatches();
                 // LAMB (fork, T770): what the file lost, in a window.
                 self.note_read_loss(&title, &v);
                 // A dynamic block's own drawing: ask whether to open it in the Block Editor.

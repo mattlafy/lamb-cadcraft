@@ -869,3 +869,21 @@ fn hatch_enforcement_ticks_the_associative_box() {
     let dlg = app.hatch_dlg.as_ref().unwrap();
     assert!(!dlg.fill.associative && ok_call(dlg).is_none());
 }
+
+/// LAMB (fork, T780): a drawing opened from the interface with HATCHENFORCE on has its unbound
+/// hatches tied; with it off it opens unchanged.
+#[test]
+fn opening_ties_unbound_hatches_when_they_are_enforced() {
+    for on in [false, true] {
+        let (mut app, rect) = app_with_rect();
+        app.session.execute("setvar", &json!({"name": "HPASSOC", "value": 0})).unwrap();
+        app.session.execute("hatch", &json!({"handles": [rect.hex()]})).unwrap();
+        let read = (*app.session.state().unwrap().doc).clone();
+        app.session.settings.hatch_enforce = on;
+        let i = app.session.open_drawing(read, "a.dxf", None);
+        app.opened(Ok(json!({ "index": i })));
+        let st = app.session.state().unwrap();
+        let tied = st.doc.model.iter().any(|e| matches!(&e.kind, EntityKind::Hatch(h) if h.loops[0].sources == [rect]));
+        assert_eq!((tied, st.is_dirty()), (on, on));
+    }
+}

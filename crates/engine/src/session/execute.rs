@@ -17,7 +17,9 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let handles = params.get("handles").and_then(Value::as_array).filter(|_| params.get("carryLinks") == Some(&Value::Bool(true)));
         let (Some(handles), Some(observer)) = (handles, crate::travel::box_observer()) else {
-            return self.execute_unwinding(id, params);
+            let result = self.execute_unwinding(id, params);
+            self.tie_hatches_if_due();
+            return result;
         };
         let handles: Vec<Handle> = handles.iter().filter_map(|h| Handle::parse_hex(h.as_str()?)).collect();
         let (held, uid) = (self.travel(), self.state().ok().map(|s| s.uid));
@@ -86,7 +88,10 @@ impl Session {
         // Opening or closing the Block Editor swaps the whole drawing. OPTIONS changes only
         // header spacing, so it must not re-solve constraints or update geometry either.
         if spec.id != "options" && self.state().is_ok_and(|s| s.block_edit.is_some()) == editing {
-            self.after_command(before.as_ref().map(|b| &b.0), before.as_ref().map(|b| b.2), spec.undoable && result.is_ok());
+            // HATCHTIE only links hatches where they are: no geometry is there to follow.
+            if spec.id != "hatchtie" {
+                self.after_command(before.as_ref().map(|b| &b.0), before.as_ref().map(|b| b.2), spec.undoable && result.is_ok());
+            }
             if spec.undoable
                 && result.is_ok()
                 && let Some((doc, _, uid)) = &before

@@ -176,9 +176,14 @@ fn run_dsettings(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_setvar(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").ok_or_else(|| bad("setvar", "`name` is required"))?;
     let v = p.get("value").ok_or_else(|| bad("setvar", "`value` is required"))?;
-    crate::sysvars::set(s, name, v)?;
+    crate::sysvars::set_by_command(s, name, v)?;
     s.touch();
     Ok(json!({ "name": name.to_ascii_uppercase(), "value": crate::sysvars::get(s, name) }))
+}
+
+/// SETVAR's value at its prompt, answered by a person, or by a script or a LISP routine.
+fn set_typed(s: &mut Session, name: &str, v: &Value) -> Result<()> {
+    if s.person_input() { crate::sysvars::set_by_command(s, name, v) } else { crate::sysvars::set(s, name, v) }
 }
 
 /// A system variable value as the command line shows it.
@@ -242,7 +247,7 @@ impl Interactive for SetvarM {
                     }
                 }
             }
-            (Some(n), Input::Text(t)) => match crate::sysvars::set(s, &n, &crate::sysvars::typed_value(&n, t)) {
+            (Some(n), Input::Text(t)) => match set_typed(s, &n, &crate::sysvars::typed_value(&n, t)) {
                 Ok(()) => {
                     s.touch();
                     Ok(Step::Done)

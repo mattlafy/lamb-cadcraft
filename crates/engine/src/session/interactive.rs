@@ -670,6 +670,7 @@ impl Session {
             st.drop_locked_from_selection();
         }
         self.clear_moved();
+        self.tie_hatches_if_due();
     }
 
     fn finish_guarded(&mut self, run: Running, cancelled: bool) {

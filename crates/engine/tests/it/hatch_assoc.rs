@@ -684,7 +684,8 @@ fn enforce_matchprop_from_an_unbound_hatch_keeps_the_target_bound() {
     let mut s = Session::new();
     let a = handle(&s.execute("rectang", &json!({ "p1": [20, 0], "p2": [24, 2] })).unwrap());
     let from = handle(&s.execute("hatch", &json!({ "handles": [a], "associative": false, "scale": 5 })).unwrap());
-    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 1 })).unwrap();
+    // Not with SETVAR, which ties the hatches there are.
+    s.settings.hatch_enforce = true;
     let (_, h) = square_of_lines(&mut s);
     s.execute("matchprop", &json!({ "source": from.clone(), "targets": [h.clone()] })).unwrap();
     let hh = hatch(&s, &h);
@@ -1063,4 +1064,225 @@ fn enforce_links_a_long_exploded_polyline() {
     s.execute("explode", &json!({ "handles": [p] })).unwrap();
     println!("EXPLODE of 2,000 segments with a hatch: {:?}", t.elapsed());
     assert_linked(&s, &h, want, &[2000], "explode");
+}
+
+// ---------------- HATCHTIE (LAMB T780) ----------------
+
+/// `d` written to DXF and read again: a file whose hatches have no boundary object.
+fn as_file(d: &cadcraft_engine::doc::Drawing) -> cadcraft_engine::doc::Drawing {
+    cadcraft_io::read(cadcraft_io::write_dxf(d).as_bytes(), "a.dxf").unwrap()
+}
+
+/// Rectangle and circle outlines with an unbound hatch each, a hatch over four loose lines on layer
+/// `Fill`, and one that is still tied to its rectangle.
+fn mixed() -> cadcraft_engine::doc::Drawing {
+    let mut s = Session::new();
+    s.execute("rectang", &json!({ "p1": [0, 0], "p2": [4, 2] })).unwrap();
+    handle(&s.execute("circle", &json!({ "center": [20, 5], "radius": 0.5 })).unwrap());
+    handle(&s.execute("ellipse", &json!({ "center": [40, 5], "major": [6, 1], "ratio": 0.4 })).unwrap());
+    let loose = [[60.0, 0.0], [64.0, 0.0], [64.0, 3.0], [60.0, 3.0]];
+    (0..4).for_each(|i| drop(line(&mut s, loose[i], loose[(i + 1) % 4])));
+    let tied = handle(&s.execute("rectang", &json!({ "p1": [80, 0], "p2": [84, 2] })).unwrap());
+    let unbound: Vec<String> =
+        [[2.0, 1.0], [20.0, 5.0], [40.0, 5.0], [62.0, 1.5]].iter().map(|p| handle(&s.execute("hatch", &json!({ "points": [p] })).unwrap())).collect();
+    s.execute("hatch", &json!({ "handles": [tied] })).unwrap();
+    s.execute("layer.new", &json!({ "name": "Fill" })).unwrap();
+    s.execute("chprop", &json!({ "handles": [unbound[3]], "layer": "Fill" })).unwrap();
+    s.execute("hatchedit", &json!({ "handles": unbound, "associative": false })).unwrap();
+    as_file(s.doc().unwrap())
+}
+
+/// In the order they were made.
+fn all_hatches(s: &Session) -> Vec<Hatch> {
+    let mut hs: Vec<_> = s.doc().unwrap().model.iter().filter(|e| matches!(e.kind, EntityKind::Hatch(_))).map(|e| e.handle).collect();
+    hs.sort();
+    hs.iter().map(|h| hatch(s, &h.hex())).collect()
+}
+
+#[test]
+fn opening_a_file_ties_its_unbound_hatches_in_one_undo_step() {
+    let mut s = enforced();
+    s.open_drawing(mixed(), "a.dxf", None);
+    let before = model(&s);
+    let was = all_hatches(&s);
+    assert_eq!(was.iter().map(|h| h.associative).collect::<Vec<_>>(), [false, false, false, false, true]);
+    assert!(!s.state().unwrap().is_dirty());
+    let from = s.log.len();
+    s.tie_opened_hatches();
+    assert_eq!(said(&s, from), ["4 hatches tied to their boundaries; 1 boundary drawn."]);
+    assert!(s.state().unwrap().is_dirty());
+    let now = all_hatches(&s);
+    assert_eq!(now[4], was[4], "one already bound is untouched");
+    let d = s.doc().unwrap();
+    assert_eq!(d.model.len(), before.len() + 1);
+    let kinds = now.iter().map(|h| {
+        assert!(h.associative && h.loops.len() == 1 && h.loops[0].sources.len() == 1);
+        d.entity(h.loops[0].sources[0]).unwrap()
+    });
+    let kinds: Vec<_> = kinds.collect();
+    assert!(matches!(kinds[0].kind, EntityKind::LwPolyline(_)) && matches!(kinds[1].kind, EntityKind::Circle(_)));
+    assert!(matches!(kinds[2].kind, EntityKind::Ellipse(_)));
+    let drawn = d.model.last().unwrap();
+    assert!(kinds[3].handle == drawn.handle && drawn.common.layer == "Fill" && matches!(&drawn.kind, EntityKind::LwPolyline(p) if p.closed));
+    assert_eq!(s.state().unwrap().undo.last().unwrap().label, "Tie hatches");
+
+    // The links hold: a hatch follows its outline, and once more has nothing to do.
+    let rect = now[0].loops[0].sources[0].hex();
+    s.execute("move", &json!({ "handles": [rect], "delta": [0, 10] })).unwrap();
+    assert!(close(bounds(&all_hatches(&s)[0]).min.y, 10.0));
+    s.execute("u", &json!({})).unwrap();
+    let from = s.log.len();
+    s.tie_opened_hatches();
+    assert!(said(&s, from).is_empty());
+    s.execute("u", &json!({})).unwrap();
+    assert_eq!(model(&s), before);
+    assert!(!s.state().unwrap().is_dirty(), "back to the file as read");
+}
+
+#[test]
+fn opening_with_enforcement_off_changes_nothing() {
+    let mut s = Session::new();
+    s.open_drawing(mixed(), "a.dxf", None);
+    let (before, from) = (model(&s), s.log.len());
+    s.tie_opened_hatches();
+    assert_eq!(model(&s), before);
+    assert!(!s.state().unwrap().is_dirty() && s.state().unwrap().undo.is_empty() && s.log.len() == from);
+}
+
+/// A program's own OPEN is not the interface's: nothing is tied by opening alone.
+#[test]
+fn opening_alone_ties_nothing() {
+    let mut s = enforced();
+    s.open_drawing(mixed(), "a.dxf", None);
+    assert!(!s.state().unwrap().is_dirty() && !all_hatches(&s)[0].associative);
+}
+
+#[test]
+fn turning_enforcement_on_ties_the_open_drawings_once_no_command_runs() {
+    for typed in [false, true] {
+        let mut s = Session::new();
+        s.open_drawing(mixed(), "a.dxf", None);
+        s.open_drawing(mixed(), "b.dxf", None);
+        let (active, from) = (s.active, s.log.len());
+        if typed {
+            // Typed inside LINE: it waits for the end of LINE.
+            s.start("line").unwrap();
+            s.cmdline("0,50").unwrap();
+            s.cmdline("'setvar").unwrap();
+            s.cmdline("HATCHENFORCE").unwrap();
+            s.cmdline("1").unwrap();
+            assert!(s.settings.hatch_enforce && !all_hatches(&s)[0].associative);
+            s.cmdline("5,50").unwrap();
+            s.cmdline("").unwrap();
+        } else {
+            s.execute("options", &json!({ "HATCHENFORCE": 1 })).unwrap();
+        }
+        assert_eq!(s.active, active);
+        let line = "4 hatches tied to their boundaries; 1 boundary drawn.";
+        assert_eq!(
+            said(&s, from).iter().filter(|l| l.contains("tied")).cloned().collect::<Vec<_>>(),
+            [format!("a.dxf: {line}"), format!("b.dxf: {line}")]
+        );
+        for st in s.docs.iter().filter(|st| st.title.ends_with(".dxf")) {
+            assert_eq!(st.undo.last().unwrap().label, "Tie hatches");
+            assert_eq!(st.undo.len(), if typed && st.title == "b.dxf" { 2 } else { 1 });
+        }
+        // Set again while on: nothing more.
+        let from = s.log.len();
+        s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 1 })).unwrap();
+        assert!(said(&s, from).iter().all(|l| !l.contains("tied")));
+    }
+}
+
+#[test]
+fn a_lisp_routine_that_turns_enforcement_on_ties_nothing() {
+    let mut s = Session::new();
+    s.open_drawing(mixed(), "a.dxf", None);
+    s.cmdline("(setvar \"HATCHENFORCE\" 1)").unwrap();
+    s.cmdline("(command \"SETVAR\" \"HATCHENFORCE\" 0 \"SETVAR\" \"HATCHENFORCE\" 1)").unwrap();
+    assert!(s.settings.hatch_enforce && !all_hatches(&s)[0].associative);
+}
+
+#[test]
+fn hatches_in_a_layout_are_tied_there_and_those_in_blocks_are_left() {
+    let mut s = Session::new();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [4, 2] })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r] })).unwrap());
+    s.execute("hatchedit", &json!({ "handles": [h.clone()], "associative": false })).unwrap();
+    s.execute("erase", &json!({ "handles": [r] })).unwrap();
+    let kind = s.doc().unwrap().entity(Handle::parse_hex(&h).unwrap()).unwrap().kind.clone();
+    let name = s.doc().unwrap().layouts[0].name.clone();
+    let mut d = (*s.state().unwrap().doc).clone();
+    let paper = cadcraft_engine::doc::Space::Paper(name);
+    d.add(&paper, Default::default(), kind.clone()).unwrap();
+    s.open_drawing(d, "a.dxf", None);
+    s.execute("block", &json!({ "name": "B", "base": [0, 0], "handles": [h] })).unwrap();
+    let block = |s: &Session| s.doc().unwrap().blocks["B"].entities.iter().map(|e| e.kind.clone()).collect::<Vec<_>>();
+    let was = block(&s);
+    assert_eq!(s.execute("hatchtie", &json!({})).unwrap()["drawn"], json!(1));
+    assert_eq!(block(&s), was);
+    let there: Vec<_> = s.doc().unwrap().space(&paper).unwrap().iter().cloned().collect();
+    let hx = there.iter().find_map(|e| if let EntityKind::Hatch(h) = &e.kind { Some(h.clone()) } else { None }).unwrap();
+    assert!(hx.associative && there.iter().any(|e| [e.handle] == hx.loops[0].sources[..]));
+}
+
+/// 5,000 unbound hatches, half of them over a polyline, among 100,000 other objects. Run it in release:
+/// `cargo test --release -p cadcraft-engine --test it -- --ignored --nocapture ties_five_thousand`.
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn ties_five_thousand_hatches_in_a_large_file() {
+    use cadcraft_engine::doc::{Common, Space};
+    let mut s = Session::new();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [1, 1] })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone()] })).unwrap());
+    let kind = |h: &str| s.doc().unwrap().entity(Handle::parse_hex(h).unwrap()).unwrap().kind.clone();
+    let (rect, fill) = (kind(&r), kind(&h));
+    let mut d = cadcraft_engine::doc::Drawing::new_imperial();
+    let put = |d: &mut cadcraft_engine::doc::Drawing, k: &EntityKind, i: usize| {
+        let at = Vec2::new((i % 320) as f64 * 3.0, (i / 320) as f64 * 3.0);
+        let mut k = k.clone();
+        match &mut k {
+            EntityKind::LwPolyline(p) => p.vertices.iter_mut().for_each(|v| v.p += at),
+            EntityKind::Hatch(h) => {
+                h.associative = false;
+                h.loops.iter_mut().for_each(|l| {
+                    l.sources.clear();
+                    l.vertices.iter_mut().for_each(|v| v.p += at);
+                });
+            }
+            _ => {}
+        }
+        d.add(&Space::Model, Common::default(), k).unwrap();
+    };
+    (0..100_000).for_each(|i| put(&mut d, &rect, i));
+    (97_500..102_500).for_each(|i| put(&mut d, &fill, i));
+    let mut s = Session::new();
+    s.settings.hatch_enforce = true;
+    s.open_drawing(d, "big.dxf", None);
+    let t = std::time::Instant::now();
+    s.tie_opened_hatches();
+    let took = t.elapsed();
+    println!("tied in {:.3} s: {}", took.as_secs_f64(), s.log.last().unwrap());
+    assert_eq!(s.log.last().unwrap(), "5000 hatches tied to their boundaries; 2500 boundaries drawn.");
+    assert!(took.as_secs_f64() < 2.0);
+}
+
+/// An import brings its hatches in tied, as part of the import's own step (LAMB T564's rule for new
+/// hatches, which also finds the loose lines that came with them).
+#[test]
+fn importing_a_file_ties_its_unbound_hatches() {
+    use cadcraft_engine::cmd::file::{IoHooks, base64_encode, set_io};
+    set_io(IoHooks {
+        read: |bytes, name| cadcraft_io::read(bytes, name).map_err(|e| e.to_string()),
+        write: |drawing, name| cadcraft_io::write(drawing, name).map_err(|e| e.to_string()),
+        plot: None,
+    });
+    let file = mixed();
+    let mut s = enforced();
+    s.execute("import", &json!({ "data": base64_encode(cadcraft_io::write_dxf(&file).as_bytes()), "name": "a.dxf" })).unwrap();
+    assert_eq!(s.doc().unwrap().model.len(), file.model.len(), "nothing had to be drawn");
+    let hs = all_hatches(&s);
+    assert!(hs.len() == 5 && hs.iter().all(|h| h.associative && h.loops.iter().all(|l| !l.sources.is_empty())));
+    s.execute("u", &json!({})).unwrap();
+    assert!(model(&s).is_empty());
 }

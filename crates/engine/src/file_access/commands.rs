@@ -255,6 +255,7 @@ pub const NO_FILES: &[&str] = &[
     "hatchedit",
     "hatchgenerateboundary",
     "hatchpick",
+    "hatchtie",
     "wblockpick",
     "overkill",
     "block",
