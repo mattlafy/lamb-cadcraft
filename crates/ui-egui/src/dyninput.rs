@@ -55,6 +55,10 @@ pub struct Frame {
     pub absolute: bool,
     /// The UCS the boxes read and show values in (the engine reads the sent text in it too).
     pub ucs: cadcraft_engine::ucs::UcsFrame,
+    /// LAMB fork: at an opposite-corner prompt in a tile turned to a section, the tile's rotation
+    /// (radians): X and Y measured from the base run along the tile's axes, as the engine reads
+    /// `x,y` typed there. 0 anywhere else.
+    pub corner_turn: f64,
 }
 
 impl Frame {
@@ -62,11 +66,21 @@ impl Frame {
     pub fn default_format(&self) -> Format {
         if self.base.is_some() && !self.cartesian { Format::Polar } else { Format::Cartesian }
     }
-    /// Where the typed values are measured from, in UCS coordinates: the last point, or the UCS
-    /// origin.
-    pub fn origin(&self) -> Vec2 {
+    /// The tile's axes, where `format`'s values run along them ([`Frame::corner_turn`]). Never for
+    /// a polar entry: an angle typed after `<` is the UCS's, as at the command line.
+    fn tile_axes(&self, format: Format) -> Option<cadcraft_engine::ucs::UcsFrame> {
+        (self.corner_turn != 0.0 && self.relative() && format == Format::Cartesian)
+            .then(|| cadcraft_engine::ucs::UcsFrame::WORLD.rotated_z(self.corner_turn))
+    }
+    /// The axes `format`'s values are read and shown in: the UCS, or the turned tile's.
+    fn axes(&self, format: Format) -> cadcraft_engine::ucs::UcsFrame {
+        self.tile_axes(format).unwrap_or(self.ucs)
+    }
+    /// Where the typed values are measured from, in the coordinates of `format`'s axes: the last
+    /// point, or the UCS origin.
+    fn origin(&self, format: Format) -> Vec2 {
         match self.base {
-            Some(b) if !self.absolute => self.ucs.to_ucs(b),
+            Some(b) if !self.absolute => self.axes(format).to_ucs(b),
             _ => Vec2::ZERO,
         }
     }
@@ -75,9 +89,10 @@ impl Frame {
         self.base.is_some() && !self.absolute
     }
 
-    /// The live (X, Y) or (distance, angle in radians) of `cursor` (a world point), in the UCS.
+    /// The live (X, Y) or (distance, angle in radians) of `cursor` (a world point), in the UCS,
+    /// or along a turned tile's axes ([`Frame::corner_turn`]).
     pub fn live(&self, format: Format, cursor: Vec2) -> (f64, f64) {
-        let d = self.ucs.to_ucs(cursor) - self.origin();
+        let d = self.axes(format).to_ucs(cursor) - self.origin(format);
         match format {
             Format::Cartesian => (d.x, d.y),
             Format::Polar => (d.len(), d.y.atan2(d.x)),
@@ -235,8 +250,9 @@ pub fn holds_cursor(entry: &Entry<'_>, second_locked: bool) -> bool {
 /// With the first box empty, a locked second value alone holds the cursor: Y stays at the typed
 /// value, or the cursor's distance is laid along the typed angle.
 pub fn constrain(entry: &Entry<'_>, frame: &Frame, p: Vec2, second_locked: bool) -> Vec2 {
-    // In UCS coordinates; `p` and the result are world points.
-    let (o, u) = (frame.origin(), frame.ucs.to_ucs(p));
+    // In the entry's axes; `p` and the result are world points.
+    let axes = frame.axes(entry.format);
+    let (o, u) = (frame.origin(entry.format), axes.to_ucs(p));
     let Some(v) = entry.first_locked() else {
         let held = match (second_locked, entry.second_value()) {
             (true, Some(w)) => match entry.format {
@@ -245,7 +261,7 @@ pub fn constrain(entry: &Entry<'_>, frame: &Frame, p: Vec2, second_locked: bool)
             },
             _ => return p,
         };
-        return if held.is_finite() { frame.ucs.to_wcs(held) } else { p };
+        return if held.is_finite() { axes.to_wcs(held) } else { p };
     };
     if second_locked && let Some(w) = entry.second_value() {
         let q = match entry.format {
@@ -253,7 +269,7 @@ pub fn constrain(entry: &Entry<'_>, frame: &Frame, p: Vec2, second_locked: bool)
             Format::Polar => o + Vec2::from_angle(w) * v,
         };
         if q.is_finite() {
-            return frame.ucs.to_wcs(q);
+            return axes.to_wcs(q);
         }
     }
     let q = match entry.format {
@@ -265,7 +281,7 @@ pub fn constrain(entry: &Entry<'_>, frame: &Frame, p: Vec2, second_locked: bool)
             o + dir * v
         }
     };
-    frame.ucs.to_wcs(q)
+    axes.to_wcs(q)
 }
 
 /// The command-line text to send for a finished entry, or `None` to send the text as typed
@@ -289,10 +305,13 @@ pub fn complete(entry: &Entry<'_>, frame: &Frame, cursor: Vec2, last: Vec2) -> O
             Format::Polar => format!("@{first}<<{}", second.to_degrees()),
         });
     }
+    let o = frame.origin(entry.format);
     let p = match entry.format {
-        Format::Cartesian => frame.origin() + Vec2::new(first, second),
-        Format::Polar => frame.origin() + Vec2::from_angle(second) * first,
+        Format::Cartesian => o + Vec2::new(first, second),
+        Format::Polar => o + Vec2::from_angle(second) * first,
     };
+    // `#` is read in the UCS, whatever axes the values ran along.
+    let p = frame.tile_axes(entry.format).map_or(p, |t| frame.ucs.to_ucs(t.to_wcs(p)));
     p.is_finite().then(|| format!("#{},{}", p.x, p.y))
 }
 
