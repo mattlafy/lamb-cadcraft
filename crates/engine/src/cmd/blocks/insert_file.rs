@@ -13,6 +13,7 @@ use cadcraft_doc::{Block, Drawing, Entity, EntityKind, Handle};
 use serde_json::{Value, json};
 
 use super::super::file::io;
+use super::super::file::read_loss::{self, ReadLoss};
 use super::super::modify::explode_kind;
 use super::purge::{Kind, candidates, is_arrow_override, leader_override_arrows, override_arrows, override_name, scan_reads_everything};
 use super::{referenced_block, references_block, valid_block_name};
@@ -36,10 +37,11 @@ impl FileRef {
         !self.explicit && s.doc().is_ok_and(|d| d.block(&self.name).is_some() && d.header.i64("EXPERT", 0) < 2)
     }
 
-    /// Read the file and (re)define its block. Returns the block's name.
-    pub fn define(&self, s: &mut Session) -> Result<String> {
+    /// Read the file and (re)define its block. Returns the block's name and what reading the file lost.
+    pub fn define(&self, s: &mut Session) -> Result<(String, ReadLoss)> {
         let src = read_drawing(&self.path)?;
-        define_from(s, &src, &self.name, false)
+        let name = define_from(s, &src, &self.name, false)?;
+        Ok((name, read_loss::of(&src)))
     }
 }
 
@@ -397,9 +399,11 @@ pub(super) fn explode_insert(s: &mut Session, h: Handle) -> Result<Vec<Handle>> 
     Ok(out)
 }
 
-/// The JSON INSERT parameters with `file` defined as a block and `*name` as `explode: true`.
-pub(super) fn json_params(s: &mut Session, p: &Value) -> Result<Value> {
+/// The JSON INSERT parameters with `file` defined as a block and `*name` as `explode: true`, and
+/// what reading that file lost.
+pub(super) fn json_params(s: &mut Session, p: &Value) -> Result<(Value, ReadLoss)> {
     let mut p = p.clone();
+    let mut loss = ReadLoss::default();
     let mut name = str_param(&p, "name").map(str::trim).map(str::to_string);
     if let Some(n) = name.as_deref().and_then(|n| n.strip_prefix('*')) {
         name = Some(n.trim().to_string());
@@ -407,12 +411,13 @@ pub(super) fn json_params(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(path) = str_param(&p, "file").map(str::to_string) {
         let n = name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| stem(&path));
-        name = Some(FileRef { name: n, path, explicit: true }.define(s)?);
+        let (defined, lost) = FileRef { name: n, path, explicit: true }.define(s)?;
+        (name, loss) = (Some(defined), lost);
     }
     if let Some(n) = name {
         p["name"] = json!(n);
     }
-    Ok(p)
+    Ok((p, loss))
 }
 
 #[cfg(test)]

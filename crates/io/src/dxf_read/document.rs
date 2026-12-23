@@ -463,7 +463,10 @@ pub(super) fn place_blocks(
         if let Some(path) = rx.xref_paths.remove(&up) {
             b.xref_path = Some(path);
         }
-        d.blocks.insert(name, std::sync::Arc::new(b));
+        // LAMB (fork, T770): a second definition replaces the first, whose objects are lost.
+        if d.blocks.insert(name, std::sync::Arc::new(b)).is_some_and(|old| !old.entities.is_empty()) {
+            count_skipped(&mut rx.skipped, "BLOCK", 1);
+        }
     }
     Ok(())
 }

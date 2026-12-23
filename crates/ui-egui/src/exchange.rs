@@ -24,7 +24,11 @@ pub fn route(app: &mut CadApp, id: &str) -> Result<Value, String> {
             Ok(Value::Null)
         }
         "import" | "imp" => app
-            .pick_then(Pick::Open, |app, path| app.run("import", json!({ "path": path })))
+            .pick_then(Pick::Open, |app, path| {
+                let r = app.run("import", json!({ "path": path }))?;
+                app.note_read_loss(&path, &r); // LAMB (fork): T770
+                Ok(r)
+            })
             .unwrap_or_else(|| no_picker(app, "IMPORT", r#"import {"path": "parts.dxf"}"#)),
         "pdfimport" | "pdfi" => app
             .pick_then(Pick::Open, |app, path| {
@@ -144,7 +148,10 @@ pub fn pdf_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             Some(_) => app.run("pdfimport", params),
         };
         match result {
-            Ok(_) => *open = false,
+            Ok(r) => {
+                app.note_read_loss(&state.path, &r); // LAMB (fork): T770
+                *open = false;
+            }
             Err(error) => state.error = Some(error),
         }
     }

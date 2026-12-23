@@ -94,6 +94,8 @@ struct Rx {
     curves: hatch::CurvePoints,
     /// LTYPE records read with only their first `MAX_LINETYPE_ELEMENTS` dash elements.
     linetypes_cut: usize,
+    /// Table records and block definitions left out, by record type (LAMB fork, T770).
+    skipped: std::collections::BTreeMap<String, usize>,
     /// IMAGE entity handle, as read (a repeated one reassigned) → its IMAGEDEF handle (upper case).
     image_defs: HashMap<Handle, String>,
     /// Tests: refuse room for more than this many entities in one list, to grow it or to move it
@@ -461,6 +463,9 @@ fn read_budgeted(
         d.read_notes.push(format!(
             "DXF: {n} {which} more boundary curve points than CADCraft reads from one file; past that, elliptic and spline edges were read coarsely."
         ));
+    }
+    for (kind, n) in &rx.skipped {
+        count_skipped(&mut skipped, kind, *n);
     }
     d.skipped_records = skipped;
     // Every record is placed now, and an object holding a reserved handle keeps it from new

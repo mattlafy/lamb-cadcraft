@@ -142,7 +142,13 @@ fn read_source_with(bytes: &[u8], name: &Path, control: &ReadControl) -> Result<
         })?;
         // As for the other formats below: a cancel after the reader's last check is still a cancel.
         stop()?;
+        // LAMB (fork, T770): what reading the converted DXF cut short is said too.
+        let cut = std::mem::take(&mut d.read_notes);
         d.read_notes = notes.into_iter().map(|note| cadcraft_dwg_message(&note)).collect();
+        d.read_notes.extend(cut.into_iter().map(|note| match note.strip_prefix("DXF: ") {
+            Some(rest) => format!("DWG: {rest}"),
+            None => note,
+        }));
         return Ok((d, Some(dxf)));
     }
     let d = match (Format::from_path(name), ext(name).as_str()) {

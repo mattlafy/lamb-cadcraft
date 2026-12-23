@@ -1,4 +1,5 @@
 use super::common::T;
+use super::document::count_skipped;
 use super::objects::MAX_OBJECTS;
 use super::{
     BlockProps, Color, DashElement, DimStyle, Drawing, HVal, HashMap, Layer, Linetype, Lineweight, NamedView, Rgb, Rx, Tag, TextStyle, Ucs, Vec2,
@@ -131,6 +132,7 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
             "LAYER" => {
                 let name = t.s(2).unwrap_or_default();
                 if name.is_empty() || d.layers.len() >= MAX_OBJECTS {
+                    count_skipped(&mut rx.skipped, "LAYER", 1);
                     continue;
                 }
                 let aci = t.i(62).unwrap_or(7);
@@ -175,7 +177,11 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
             }
             "LTYPE" => {
                 let name = t.s(2).unwrap_or_default();
-                if name.is_empty() || linetype_names.contains(&name.to_ascii_lowercase()) || d.linetypes.len() >= MAX_OBJECTS {
+                if linetype_names.contains(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if name.is_empty() || d.linetypes.len() >= MAX_OBJECTS {
+                    count_skipped(&mut rx.skipped, "LTYPE", 1);
                     continue;
                 }
                 linetype_names.insert(name.to_ascii_lowercase());
@@ -186,6 +192,10 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
             "STYLE" => {
                 let name = t.s(2).unwrap_or_default();
                 if name.is_empty() || d.text_styles.len() >= MAX_OBJECTS {
+                    // A shape file's record (70 bit 1) has no name; its linetypes are read.
+                    if t.i(70).unwrap_or(0) & 1 == 0 {
+                        count_skipped(&mut rx.skipped, "STYLE", 1);
+                    }
                     continue;
                 }
                 // 70 bit 4: vertical; 71 bits 2/4: backwards / upside down.
@@ -268,6 +278,7 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
             "DIMSTYLE" => {
                 let name = t.s(2).unwrap_or_default();
                 if name.is_empty() || d.dim_styles.len() >= MAX_OBJECTS {
+                    count_skipped(&mut rx.skipped, "DIMSTYLE", 1);
                     continue;
                 }
                 // Every variable with a DIMSTYLE group code; values the style can't take are

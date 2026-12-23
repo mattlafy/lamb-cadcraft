@@ -195,6 +195,7 @@ mod qleader;
 mod query_entities;
 mod quickcalc;
 mod rays_xlines_trim_fillet;
+mod read_loss;
 mod recent_commands;
 mod rectang_ortho;
 mod rectang_polygon_order;
