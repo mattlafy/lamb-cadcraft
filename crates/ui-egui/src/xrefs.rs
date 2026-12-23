@@ -45,6 +45,10 @@ fn open_palette(app: &mut CadApp) -> Result<Value, String> {
 /// Close the palette: Window ▸ Reference Manager while it is open, as Window ▸ QuickCalc closes
 /// QuickCalc (#2273).
 pub(crate) fn close_palette(app: &mut CadApp) -> Result<Value, String> {
+    // LAMB (fork, T795): open in the docks but not what the phone layout shows, it opens there.
+    if app.phone_layout() && !crate::docking::phone_shows(app, Panel::ExternalRefs) {
+        return open_palette(app);
+    }
     crate::docking::command(app, false, &json!({ "operation": "close", "panel": Panel::ExternalRefs.id() }))
 }
 
@@ -155,27 +159,35 @@ pub fn section(app: &mut CadApp, ui: &mut egui::Ui) {
             ui.label(RichText::new(crate::tl!("No external references are attached.")).color(t.text_dim));
         });
     } else {
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            egui::Grid::new("xref-grid").num_columns(4).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-                for h in [crate::tl!("Reference Name"), crate::tl!("Status"), crate::tl!("Type"), crate::tl!("Saved Path")] {
-                    ui.label(RichText::new(h).color(t.text_dim));
-                }
-                ui.end_row();
-                for r in &rows {
-                    let on = selected.as_deref() == Some(r.name.as_str());
-                    if ui.selectable_label(on, &r.name).clicked() {
-                        selected = Some(r.name.clone());
-                        ui.data_mut(|d| d.remove::<String>(path_id));
+        // LAMB (fork, T795): on a phone the table scrolls sideways by itself; the dock scrolls the whole palette.
+        let mut table = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                egui::Grid::new("xref-grid").num_columns(4).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                    for h in [crate::tl!("Reference Name"), crate::tl!("Status"), crate::tl!("Type"), crate::tl!("Saved Path")] {
+                        ui.label(RichText::new(h).color(t.text_dim));
                     }
-                    let bad = matches!(r.status.as_str(), "Not Found" | "Unresolved");
-                    ui.label(RichText::new(crate::i18n::t(&r.status)).color(if bad { t.warn } else { t.text }));
-                    ui.label(crate::i18n::t(if r.overlay { "Overlay" } else { "Attach" }));
-                    ui.label(&r.path).on_hover_text(crate::tf!("References: {n}", n = r.references));
                     ui.end_row();
-                }
+                    for r in &rows {
+                        let on = selected.as_deref() == Some(r.name.as_str());
+                        if ui.selectable_label(on, &r.name).clicked() {
+                            selected = Some(r.name.clone());
+                            ui.data_mut(|d| d.remove::<String>(path_id));
+                        }
+                        let bad = matches!(r.status.as_str(), "Not Found" | "Unresolved");
+                        ui.label(RichText::new(crate::i18n::t(&r.status)).color(if bad { t.warn } else { t.text }));
+                        ui.label(crate::i18n::t(if r.overlay { "Overlay" } else { "Attach" }));
+                        ui.label(&r.path).on_hover_text(crate::tf!("References: {n}", n = r.references));
+                        ui.end_row();
+                    }
+                });
             });
-        });
+        };
+        if app.phone_layout() {
+            egui::ScrollArea::horizontal().id_salt("xref-table").auto_shrink([false, true]).show(ui, table);
+        } else {
+            table(ui);
+        }
     }
     ui.data_mut(|d| match &selected {
         Some(s) => {

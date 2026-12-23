@@ -476,7 +476,9 @@ pub(super) fn show(
                 resize_handle(ui, rect, i, widths[i], &mut columns, fitted[i]);
             }
         });
-        egui::ScrollArea::vertical().id_salt("pstyle_rows_vertical").max_height(height - 30.0).auto_shrink([false, false]).show(ui, |ui| {
+        // LAMB (fork, T795): in the phone's panel the rows scroll with it, or a finger on them would never leave them.
+        let rows_scroll = egui::ScrollArea::vertical().id_salt("pstyle_rows_vertical").max_height(height - 30.0).auto_shrink([false, false]);
+        crate::phone::part(height.is_infinite(), ui, rows_scroll, |ui| {
             for st in &rows {
                 ui.push_id((&table.name, &st.name), |ui| {
                     ui.horizontal(|ui| {

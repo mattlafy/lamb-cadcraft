@@ -167,7 +167,11 @@ pub fn panel(app: &mut CadApp, ui: &mut egui::Ui) {
         return;
     }
     let ctx = ui.ctx().clone();
-    let action = egui::ScrollArea::vertical().id_salt("plot_panel").show(ui, |ui| content(app, &ctx, ui, None)).inner;
+    let mut action = None;
+    // On a phone the table is as tall as its rows.
+    let phone = app.phone_layout();
+    let table_height = phone.then_some(f32::INFINITY);
+    crate::phone::part(phone, ui, egui::ScrollArea::vertical().id_salt("plot_panel"), |ui| action = content(app, &ctx, ui, table_height));
     finish(app, &ctx, "stylesmanager", &mut true, action);
 }
 
