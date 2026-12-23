@@ -328,9 +328,11 @@ fn the_first_frame_fit_of_a_layout_fits_the_sheet_and_leaves_an_active_viewport_
     // The viewport is the drawing's own: a fit of the sheet is not an edit of it, and MSPACE stays.
     assert_eq!(format!("{:?}", s.doc().unwrap().entity(h).unwrap().kind), before);
     assert_eq!(s.state().unwrap().mspace, Some(h));
-    // The sheet itself is fitted to the line (the narrow canvas decides the height), not left at
-    // the default view, as back from PSPACE it would show.
+    // The sheet itself is fitted, not left at the default view, as back from PSPACE it would show.
+    // LAMB (fork, T668): the line lies on the sheet, so the whole sheet shows (the narrow canvas
+    // decides the height), not the line alone.
     let pv = s.state().unwrap().paper_view();
-    assert!((pv.center.x - 50.0).abs() < 1.0 && (pv.center.y - 25.0).abs() < 1.0, "{pv:?}");
-    assert!(pv.height >= 100.0 / 0.75 && pv.height < 400.0, "{pv:?}");
+    let sheet = cadcraft_render::paper::sheet(s.doc().unwrap(), "A").unwrap();
+    assert!((pv.center - sheet.bounds().center()).len() < 1.0, "{pv:?}");
+    assert!(pv.height >= sheet.size.x / 0.75 && pv.height < sheet.size.x / 0.75 * 1.2, "{pv:?}");
 }

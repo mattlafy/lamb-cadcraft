@@ -976,7 +976,8 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
         p.text(pos2(x, entry.center().y), egui::Align2::LEFT_CENTER, crate::tl!("Type a command"), egui::FontId::proportional(12.5), t.text_faint);
     }
     let input_painter = p.with_clip_rect(Rect::from_min_max(pos2(left, entry.top()), pos2(left + width + 2.0, entry.bottom())));
-    let (caret_in, shift) = caret_and_shift(app, &input, (input_width - width).max(0.0));
+    // The caret, 2 points wide with its gap, stays inside the bar too.
+    let (caret_in, shift) = caret_and_shift(app, &input, (input_width + 2.0 - width).max(0.0));
     let x = x - shift;
     let mut caret_x = x + caret_in;
     input_painter.galley(pos2(x, entry.center().y - input.size().y / 2.0), input, t.text);

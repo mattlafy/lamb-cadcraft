@@ -226,7 +226,7 @@ fn open(h: &mut App, dialog: &str) -> Id {
     };
     h.run_steps(8);
     // A window without an id of its own has its title's, which egui holds as an option.
-    let titled = ["preview", "ptype", "plot", "csettings", "battman", "battman_empty"];
+    let titled = ["preview", "ptype", "csettings", "battman", "battman_empty"];
     if titled.contains(&dialog) { Id::unique(Some(id)) } else { Id::unique(id) }
 }
 
@@ -377,7 +377,7 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 26]); 3] = [
             (524.3, 480.0),
             (340.0, 74.0),
             (340.0, 294.0),
-            (468.2, 453.5),
+            (468.2, 480.5),
             (340.0, 397.0),
             (350.0, 529.0),
             (340.0, 68.0),
@@ -408,7 +408,7 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 26]); 3] = [
             (630.0, 190.0),
             (340.0, 74.0),
             (340.0, 294.0),
-            (468.2, 453.5),
+            (468.2, 480.5),
             (340.0, 397.0),
             (460.0, 461.0),
             (340.0, 68.0),
@@ -439,7 +439,7 @@ const DESKTOP_SIZES: [(Vec2, [(f32, f32); 26]); 3] = [
             (640.0, 480.0),
             (340.0, 74.0),
             (340.0, 294.0),
-            (468.2, 453.5),
+            (468.2, 480.5),
             (340.0, 397.0),
             (460.0, 529.0),
             (340.0, 68.0),

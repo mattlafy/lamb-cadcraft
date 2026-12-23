@@ -85,6 +85,17 @@ pub(crate) enum CopyReach {
     Some(Vec<bool>),
 }
 
+impl CopyReach {
+    /// Whether the block's entity `k` can reach the window.
+    pub(crate) fn draws(&self, k: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Nothing => false,
+            Self::Some(s) => s.get(k) != Some(&false),
+        }
+    }
+}
+
 /// The entity bounds of `blk`, to cull its copies with [`BlockReach::copy`].
 pub(crate) fn block_reach(d: &Drawing, blk: &Arc<Block>) -> BlockReach {
     BlockReach(block_bounds(d, blk))

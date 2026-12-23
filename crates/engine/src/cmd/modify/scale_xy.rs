@@ -340,7 +340,10 @@ pub(super) fn apply(s: &mut Session, hs: &[Handle], base: Vec2, x: f64, y: f64, 
             s.doc_mut()?.modify_entity(new, |e| {
                 if let EntityKind::Hatch(fill) = &mut e.kind {
                     for src in fill.loops.iter_mut().flat_map(|l| &mut l.sources) {
-                        *src = map[src];
+                        // `edit_entities` may have pointed it at the copy already.
+                        if let Some(&copy) = map.get(src) {
+                            *src = copy;
+                        }
                     }
                     return;
                 }

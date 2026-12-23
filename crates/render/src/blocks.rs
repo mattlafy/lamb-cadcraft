@@ -112,6 +112,23 @@ fn draws_past_box(b: &Builder, ctx: &Ctx, e: &Entity) -> bool {
     })
 }
 
+/// Whether object `be`, the `at`th of block `blk`, is left out of the copy drawn with `sub`.
+/// Model space seen through a viewport builds only what can reach its window, not the whole block
+/// to clip it away afterwards (#1719). An object that draws past its box before the clip (a
+/// decorated linetype, a plot style's wide ends) is built and clipped as before.
+fn misses_viewport(b: &Builder, sub: &Ctx, blk: &std::sync::Arc<cadcraft_doc::Block>, at: usize, be: &Entity) -> bool {
+    let Some(c) = sub.cull else { return false };
+    // For a spline the cull may scan its controls and knots on every copy.
+    // An invisible one pays no geometry cost, as in the normal draw path.
+    if matches!(be.kind, EntityKind::Spline(_)) {
+        let (_, _, _, _, visible, _, _) = resolve(sub, be, b.plotting);
+        if !visible {
+            return true;
+        }
+    }
+    !c.reaches_in(blk, at, be, &sub.xf, sub.depth) && !draws_past_box(b, sub, be)
+}
+
 /// Draw block reference `e`. `own` is the reference's resolved transparency without its
 /// locked-layer fade: what ByBlock children inherit (a child fades only for its own layer).
 /// `shown`: the reference itself is visible; when not (its layer is off), only the block's objects
@@ -158,11 +175,10 @@ pub(crate) fn insert(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc:
             if b.straight {
                 sub.xf = ctx.xf.then_before_stable(m);
             }
-            let reached = match reach.as_ref().map(|(w, r)| r.copy(&sub.xf, w)) {
-                Some(cull::CopyReach::Nothing) => continue,
-                Some(cull::CopyReach::Some(s)) => Some(s),
-                Some(cull::CopyReach::All) | None => None,
-            };
+            let reached = reach.as_ref().map_or(cull::CopyReach::All, |(w, r)| r.copy(&sub.xf, w));
+            if matches!(reached, cull::CopyReach::Nothing) {
+                continue;
+            }
             // XCLIP: the copy is drawn on its own, then cut to the boundary.
             let clip = xclip_region(ins, &sub.xf);
             let mut part = clip.as_ref().map(|_| b.part());
@@ -200,22 +216,7 @@ pub(crate) fn insert(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc:
                     }
                     continue;
                 }
-                if reached.as_ref().is_some_and(|s| s.get(at) == Some(&false)) {
-                    continue;
-                }
-                // Model space seen through a viewport builds only what can reach its window,
-                // not the whole block to clip it away afterwards (#1719). An object that draws
-                // past its box before the clip (a decorated linetype, a plot style's wide ends)
-                // is built and clipped as before.
-                // For a spline the cull may scan its controls and knots on every copy.
-                // An invisible one pays no geometry cost, as in the normal draw path.
-                if sub.cull.is_some() && matches!(be.kind, EntityKind::Spline(_)) {
-                    let (_, _, _, _, visible, _, _) = resolve(&sub, be, target.plotting);
-                    if !visible {
-                        continue;
-                    }
-                }
-                if sub.cull.is_some_and(|c| !c.reaches_in(blk, at, be, &sub.xf, sub.depth)) && !draws_past_box(target, &sub, be) {
+                if !reached.draws(at) || misses_viewport(target, &sub, blk, at, be) {
                     continue;
                 }
                 entity(target, &sub, be);
