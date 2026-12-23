@@ -11,10 +11,14 @@ use cadcraft_engine::snap::{mode, osnap};
 use cadcraft_geom::Vec2;
 use lamb_cadcraft::{DrawingProject, lamb_overlay, project_to_drawing, register_providers, view_block_name};
 use lamb_core::derivation::markers::{
-    Marker, MarkerShape, compute_cut_lines_for_view, compute_markers_for_view, compute_plan_cut_lines_for_view, compute_vertical_cut_lines_for_view,
+    Marker, MarkerShape, compute_crossing_markers_for_vertical_view, compute_cut_lines_for_view, compute_link_markers_for_view,
+    compute_plan_cut_lines_for_view, compute_vertical_cut_lines_for_view,
 };
+use lamb_core::derivation::read::ProjectRead;
+use lamb_core::geometry::Point2;
+use lamb_core::geometry::polyline::line2;
 use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::model::{AnyView, Id, Project};
+use lamb_core::model::{AnyView, EntityGeometry, Id, Project};
 use lamb_core::persistence::files_to_project;
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -27,6 +31,21 @@ fn load(name: &str) -> Result<Project, Box<dyn std::error::Error>> {
 
 fn drawing(name: &str) -> Result<Drawing, Box<dyn std::error::Error>> {
     Ok(project_to_drawing(&load(name)?)?.0)
+}
+
+/// u-wall-two-sections, whose section lines are all upright, with a level line in each section for the
+/// other to mark (LAMB T772).
+fn leveled_u_wall() -> Result<Drawing, Box<dyn std::error::Error>> {
+    let mut project = load("u-wall-two-sections")?;
+    for (v, id) in project.views.iter_mut().zip(900_001..) {
+        if let AnyView::Vertical(v) = v {
+            let mut level = v.entities.first().ok_or("an empty section")?.clone();
+            level.id = Id(id);
+            level.geometry = EntityGeometry::Polyline { geometry: line2(Point2 { x: -50_000.0, y: 2000.0 }, Point2 { x: 50_000.0, y: 2000.0 }) };
+            v.entities.push(level);
+        }
+    }
+    Ok(project_to_drawing(&project)?.0)
 }
 
 fn block(id: Id) -> Space {
@@ -80,14 +99,14 @@ fn check_markers(name: &str, l: &DisplayList, markers: &[Marker], crossings: &[I
 #[test]
 fn markers_and_cut_lines_overlay_and_snap() -> R {
     // u-wall-two-sections: plan with two section cut lines, each section with the plan's cut line.
-    let d = drawing("u-wall-two-sections")?;
+    let d = leveled_u_wall()?;
     let dp = DrawingProject::new(&d)?;
     let opts = Options::default();
-    let (mut plans, mut verticals) = (0, 0);
+    let (mut plans, mut verticals, mut crossed) = (0, 0, 0);
     for v in &dp.document().views {
         let id = v.id();
         let l = lamb_overlay(&d, &block(id), &opts);
-        let markers = compute_markers_for_view(&dp, id)?;
+        let markers = compute_link_markers_for_view(&dp, id)?;
         let crossings: Vec<Id> = compute_vertical_cut_lines_for_view(&dp, id).iter().map(|c| c.source_view_id).collect();
         check_markers("u-wall", &l, &markers, &crossings);
         let lines = l.prims.iter().filter(|p| p.kind == Kind::Polyline && p.len == 2).count();
@@ -102,6 +121,8 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
             }
             AnyView::Vertical(_) => {
                 verticals += 1;
+                let view = dp.view(id).ok_or("no view")?;
+                crossed += compute_crossing_markers_for_vertical_view(&dp, &view)?.len();
                 let cuts = compute_plan_cut_lines_for_view(&dp, id);
                 assert_eq!(crossings.len(), 1, "the two sections cross");
                 assert_eq!(infinite, cuts.len() + crossings.len(), "section: one infinite line per plan cut and crossing section");
@@ -113,13 +134,14 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
             AnyView::Detail(_) => {}
         }
     }
+    assert!(crossed > 0, "the crossing sections mark each other's lines (LAMB T772)");
     assert!(plans >= 1 && verticals >= 2, "fixture shape: {plans} plans, {verticals} verticals");
     assert!(lamb_overlay(&d, &Space::Model, &opts).prims.is_empty(), "model space: empty");
     assert!(lamb_overlay(&d, &Space::Block("LAMB_VIEW_999999".into()), &opts).prims.is_empty(), "unknown view: empty");
 
     // Marker size follows the visible height.
     let plan = dp.document().views.iter().find(|v| matches!(v, AnyView::Plan(_))).map(AnyView::id).ok_or("no plan")?;
-    let pm = compute_markers_for_view(&dp, plan)?;
+    let pm = compute_link_markers_for_view(&dp, plan)?;
     if let Some(m) = pm.iter().find(|m| m.shape == MarkerShape::Circle) {
         let big = lamb_overlay(&d, &block(plan), &Options { view_height: 15_000.0, ..Options::default() });
         let ring =
@@ -134,7 +156,7 @@ fn markers_and_cut_lines_overlay_and_snap() -> R {
         let d = drawing(name)?;
         let dp = DrawingProject::new(&d)?;
         for v in &dp.document().views {
-            let markers = compute_markers_for_view(&dp, v.id())?;
+            let markers = compute_link_markers_for_view(&dp, v.id())?;
             let l = lamb_overlay(&d, &block(v.id()), &opts);
             let crossings: Vec<Id> = compute_vertical_cut_lines_for_view(&dp, v.id()).iter().map(|c| c.source_view_id).collect();
             check_markers(name, &l, &markers, &crossings);

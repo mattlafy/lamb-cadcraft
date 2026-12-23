@@ -3,7 +3,8 @@
 //! segment translated by the correctly projected delta, its neighbours stretched to reconnect.
 //! Plan → vertical shifts the partner by the exact crossing distance along the cut, (d·n)/(c·n)
 //! (LAMB T541); vertical → plan translates the plan partner by du along the cut, which moves its
-//! crossing by exactly du whatever its angle.
+//! crossing by exactly du whatever its angle; vertical → vertical shifts the partner in z only, by
+//! how far the moved line's height at the two cuts' crossing changed (LAMB T772).
 //!
 //! [`travel_faces`] (LAMB T752) is the translation case for whole faces: a linked pair of lines is one
 //! face in 3D, and every line drawn on it, in every view its links reach, takes the face's one
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use super::markers::{marked_u, plan_cut_elevation};
+use super::markers::{cut_crossing, marked_u, plan_cut_elevation, upright_hits};
 use super::projection::{
     VerticalBasis, plan_global_to_local_xy, plan_local_to_global_xy, project_to_u, vertical_basis, vertical_local_to_global3, vertical_local_to_uz,
 };
@@ -134,6 +135,18 @@ pub fn travel_segment_move(
         }
         let d = local_to_world_dir2(t, delta);
         world_to_local_dir2(vt, Point2 { x: dot2(d, n) / cn, y: 0.0 })
+    } else if moved_view.kind == ViewKind::Vertical && partner_view.kind == ViewKind::Vertical {
+        let Some(moved_poly) = moved.polyline.as_deref() else { return Ok(None) };
+        let Some(seg) = resolved_segments(moved_poly).into_iter().nth(mine.segment_index) else { return Ok(None) };
+        let (t, _) = vertical_frame(project, &moved_view)?;
+        let (vt, _) = vertical_frame(project, &partner_view)?;
+        // The two views share only the upright where their cuts cross: the same rule, along z.
+        let dir = local_to_world_dir2(t, tangent_at_param(&seg, mine.segment_param));
+        let n = Point2 { x: -dir.y, y: dir.x };
+        if n.y.abs() < 1e-9 {
+            return Ok(None); // upright: it runs along the crossing
+        }
+        world_to_local_dir2(vt, Point2 { x: 0.0, y: dot2(local_to_world_dir2(t, delta), n) / n.y })
     } else {
         let global_delta = moved_delta_to_global3(project, &moved_view, delta)?;
         global3_to_local_delta(project, &partner_view, global_delta)?
@@ -290,10 +303,15 @@ impl<P: ProjectRead> Walker<'_, P> {
     }
 
     /// The local shift of `other`'s segment when a face moves by `offset` along `normal`: along the
-    /// cut line of the vertical view at either end.
+    /// cut line of the vertical view at either end, or in z between two vertical views, which share
+    /// only the upright where their cuts cross.
     fn shift(&self, mine: &LinkAnchor, other: &LinkAnchor, normal: Point3, offset: f64) -> Option<Point2> {
         let (_, from) = self.entities.get(&mine.entity_id)?;
         let (_, to) = self.entities.get(&other.entity_id)?;
+        if from.kind == ViewKind::Vertical && to.kind == ViewKind::Vertical {
+            let up = Point3 { x: 0.0, y: 0.0, z: offset / normal.z };
+            return (normal.z.abs() >= 1e-9).then(|| global3_to_local_delta(self.project, to, up).ok()).flatten();
+        }
         let (_, c) = vertical_frame(self.project, if to.kind == ViewKind::Vertical { to } else { from }).ok()?;
         let nc = dot3(normal, Point3 { x: c.x, y: c.y, z: 0.0 });
         if nc.abs() < 1e-9 {
@@ -305,7 +323,8 @@ impl<P: ProjectRead> Walker<'_, P> {
 
     /// Where the face through `at` puts `other`'s segment. A vertical view's line keeps its heading
     /// and shifts along u to the wall's new crossing, and is not reached when the wall makes no
-    /// marker there any more; a straight plan line goes onto the face's cut by its plane, and an arc
+    /// marker there any more; reached from another vertical view, it shifts in z to that view's line at
+    /// the crossing of the two cuts; a straight plan line goes onto the face's cut by its plane, and an arc
     /// shifts along the section's cut line.
     fn turned_target(&self, mine: &LinkAnchor, other: &LinkAnchor, normal: Point3, at: Point3, now: &ResolvedSegment) -> Option<Target> {
         let (_, from) = self.entities.get(&mine.entity_id)?;
@@ -315,6 +334,20 @@ impl<P: ProjectRead> Walker<'_, P> {
 
         if to.kind == ViewKind::Vertical {
             let (t, basis) = placed_basis(self.project, to).ok()?;
+            if from.kind == ViewKind::Vertical {
+                let (_, theirs) = placed_basis(self.project, from).ok()?;
+                let at = cut_crossing(&basis, &theirs)?;
+                // The line's own z at the crossing; a curve is taken where the link sits on it.
+                let (a, b, own) = (vertical_local_to_uz(to, seg.from), vertical_local_to_uz(to, seg.to), vertical_local_to_uz(to, seated));
+                let was = if is_arc(seg.bulge) || (b.u - a.u).abs() <= TOLERANCE.coincidence_mm {
+                    own.z
+                } else {
+                    a.z + (b.z - a.z) * (at.t_a - a.u) / (b.u - a.u)
+                };
+                let near = |z: f64| (z - was).abs();
+                let z = upright_hits(from, at.t_b, now).into_iter().map(|(_, z, _)| z).min_by(|p, q| near(*p).total_cmp(&near(*q)))?;
+                return Some(Target::Shift(world_to_local_dir2(t, Point2 { x: 0.0, y: z - was })));
+            }
             let z = plan_cut_elevation(from)?;
             let global = |p: Point2| plan_local_to_global_xy(from, p).ok();
             let wall = ResolvedSegment { from: global(now.from)?, to: global(now.to)?, ..*now };
@@ -369,13 +402,13 @@ impl<P: ProjectRead> Walker<'_, P> {
     }
 
     /// Two shifts put `at`'s segment in the same place. Views on one plan line give shifts along
-    /// their own cut lines, so on a straight plan line only the offset across it counts.
+    /// their own cut lines, and a plan and a crossing section shift a section line along u and in z,
+    /// so on a straight line only the offset across it counts.
     fn same_shift(&self, at: Segment, a: Point2, b: Point2) -> bool {
         let d = Point2 { x: a.x - b.x, y: a.y - b.y };
         let apart = self
             .entities
             .get(&at.0)
-            .filter(|(_, v)| v.kind == ViewKind::Plan)
             .and_then(|(e, _)| resolved_segments(e.polyline.as_deref()?).into_iter().nth(at.1))
             .filter(|seg| seg.bulge.abs() <= 1e-12)
             .and_then(|seg| {
@@ -490,10 +523,12 @@ pub fn travel_faces(project: &impl ProjectRead, moves: &[SegmentMove], carried: 
 ///
 /// The face through a translated line and its partner has one normal N and one offset N·D; a line
 /// reached over a link with vertical view V shifts along V's cut direction c by (N·D)/(N·c), and a
-/// face the cut runs along (N·c = 0) is not followed there. A turned line's face becomes the plane
+/// face the cut runs along (N·c = 0) is not followed there; between two vertical views it shifts in z
+/// by (N·D)/N.z, both views holding only the upright where their cuts cross (LAMB T772). A turned line's face becomes the plane
 /// through it that holds the partner's unchanged 3D direction. A line in a vertical view then shifts
 /// to the new crossing with its heading kept, and stays, with nothing reached through it, where the
-/// wall no longer makes a marker; a plan line goes onto the face's cut by that plan's plane.
+/// wall no longer makes a marker (from another vertical view, to that view's line at the crossing, in
+/// z); a plan line goes onto the face's cut by that plan's plane.
 ///
 /// Never entered: an entity the command `changed`, an unaccepted AI line, a line on a locked layer, an
 /// unplaced view.
@@ -694,6 +729,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// LAMB T772: a second section, along Y at x = 5000, crosses the first at u = 5000 there and u =
+    /// 3000 in itself; its level line meets the first's slope at z = 1000.
+    #[test]
+    fn a_crossing_sections_line_shifts_in_z_by_the_slopes_change_at_the_crossing() {
+        let mut p = serde_json::to_value(sloped([[4000.0, 0.0], [6000.0, 2000.0]])).unwrap();
+        let mut other = p["views"][1].clone();
+        other["id"] = json!(3);
+        other["entities"][0]["id"] = json!(22);
+        other["entities"][0]["viewId"] = json!(3);
+        other["entities"][0]["geometry"]["geometry"] =
+            json!({"closed": false, "start": {"x": 0, "y": 1000}, "segments": [{"bulge": 0, "to": {"x": 6000, "y": 1000}}]});
+        other["placement"]["cutLine"] =
+            json!({"closed": false, "start": {"x": 5000, "y": -3000}, "segments": [{"bulge": 0, "to": {"x": 5000, "y": 3000}}]});
+        p["views"].as_array_mut().unwrap().push(other);
+        p["links"][0]["a"] = json!({"entityId": 22, "segmentIndex": 0, "segmentParam": 0.5});
+        let p: Project = serde_json::from_value(p).unwrap();
+        let link = &p.links[0];
+        for (from, to, delta, want) in [
+            (21, 22, (0.0, 100.0), 1100.0),
+            (21, 22, (100.0, 0.0), 900.0),
+            (21, 22, (50.0, 50.0), 1000.0),
+            (22, 21, (0.0, 100.0), 100.0),
+            (22, 21, (100.0, 0.0), 0.0),
+        ] {
+            let mine = if link.a.entity_id == Id(from) { &link.a } else { &link.b };
+            let one = travel_segment_move(&p, link, mine, Point2 { x: delta.0, y: delta.1 }).unwrap().unwrap().geometry;
+            assert!((one.start.y - want).abs() < 1e-6, "{from} by {delta:?}: {one:?}");
+            let w = travel_faces(&p, &[mv(from, 0, delta.0, delta.1)], |_| true, |id| id == Id(from));
+            let was = p.entity(Id(to)).unwrap().polyline.unwrap().start.y;
+            assert!((w.moved.first().map_or(was, |t| t.geometry.start.y) - want).abs() < 1e-6, "{w:?}");
+        }
+        // Turned to 1 in 2 about its lower end: 500 at the crossing.
+        let mut turned = serde_json::to_value(&p).unwrap();
+        turned["views"][1]["entities"][0]["geometry"]["geometry"]["segments"][0]["to"]["y"] = json!(1000);
+        let turned: Project = serde_json::from_value(turned).unwrap();
+        let w = travel_turned_faces(&turned, &[], &[(Id(21), 0)], |_| true, |id| id == Id(21));
+        assert!((w.moved[0].geometry.start.y - 500.0).abs() < 1e-6 && w.held.is_empty(), "{w:?}");
     }
 
     /// An elevation sees the wall end-on: its line follows the turned wall's near end, and stays once

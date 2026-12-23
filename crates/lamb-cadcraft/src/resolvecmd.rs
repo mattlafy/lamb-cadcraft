@@ -1,7 +1,9 @@
 //! RESOLVE — LAMB ▸ Walls & Framing ▸ Review Issues — (LAMB T351, TS `resolveCommand.ts`, T158): step through
 //! conflicting data in the drawing, then the gaps in its drawing set. Reported: lamb-core's
 //! [`find_issues`] conflicts and stale links, each plan polyline whose linked lines disagree on its
-//! height ([`polyline_height_conflict`], which takes a sloped line as a plane), each marker with more
+//! height ([`polyline_height_conflict`], which takes a sloped line as a plane), each pair of
+//! same-layer lines two crossing sections draw at different heights where they cross
+//! ([`crossing_conflicts`], LAMB T772; a line the other section does not show is no conflict), each marker with more
 //! than one same-layer line through it ([`crowded_marker_issues`], LAMB T650), each view the 3D does
 //! not reproduce when sliced there ([`view_mismatch_issues`], LAMB T751), then the assembly
 //! plans' own gaps ([`wall_issues`], LAMB T393: width conflicts and junctions with no corner
@@ -22,15 +24,19 @@ use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step,
 use cadcraft_geom::Vec2;
 use lamb_core::derivation::consistency::view_mismatches;
 use lamb_core::derivation::issues::{Issue, IssueKind, find_issues};
-use lamb_core::derivation::read::{ProjectRead, ViewKind};
+use lamb_core::derivation::markers::{Marker, compute_crossing_markers_for_vertical_view};
+use lamb_core::derivation::projection::vertical_local_to_uz;
+use lamb_core::derivation::read::{ProjectRead, ViewKind, ViewRef};
 use lamb_core::derivation::resolve::polyline_height_conflict;
 use lamb_core::derivation::synthesis::synthesize;
-use lamb_core::model::LineRole;
+use lamb_core::geometry::tolerance::TOLERANCE;
+use lamb_core::model::{Id, LineRole};
 use serde_json::{Value, json};
 
 use crate::assembly::wall_issues;
 use crate::commands::{enter_space, other};
 use crate::linkcmds::crowded_marker_issues;
+use crate::maintain::is_proposal;
 use crate::overlays::halo::set_attention;
 use crate::project::DrawingProject;
 use crate::schema::view_block_name;
@@ -42,6 +48,8 @@ fn issues(s: &Session) -> Result<Vec<Issue>> {
     list.retain(|i| !matches!(i.kind, IssueKind::DefaultedExtent | IssueKind::AmbiguousExtent));
     let conflicts = polyline_conflicts(&dp, &list)?;
     list.extend(conflicts);
+    let crossings = crossing_conflicts(&dp, &list)?;
+    list.extend(crossings);
     list.extend(crowded_marker_issues(d).map_err(other)?);
     list.extend(view_mismatch_issues(&dp)?);
     list.sort_by_key(|i| i.priority);
@@ -97,6 +105,78 @@ fn polyline_conflicts(dp: &DrawingProject<'_>, listed: &[Issue]) -> Result<Vec<I
                 priority: kind.priority(),
                 note,
             });
+        }
+    }
+    Ok(found)
+}
+
+/// The one line on `layer` among `markers`, the marks a view makes where it is crossed, and its
+/// height, the markers being in `view`. `None` with no line or several; a corner on the crossing is
+/// one line, and an unaccepted AI line is none.
+fn sole_line(dp: &DrawingProject<'_>, view: &ViewRef<'_>, markers: &[&Marker], layer: &str) -> Option<(Id, f64)> {
+    let mut found: Option<(Id, f64)> = None;
+    for m in markers {
+        if dp.entity(m.source_entity_id).is_none_or(|e| e.layer_id != layer || is_proposal(&e)) {
+            continue;
+        }
+        let z = vertical_local_to_uz(view, m.position).z;
+        match found {
+            Some((id, at)) if id != m.source_entity_id || (at - z).abs() > TOLERANCE.coincidence_mm => return None,
+            _ => found = Some((m.source_entity_id, z)),
+        }
+    }
+    found
+}
+
+/// One issue per pair of crossing vertical views and layer where each view has exactly one line at
+/// the crossing, the two are not linked and their heights differ. With several on either side,
+/// nothing says which belongs to which. Left out: a pair `listed` already holds a conflict for,
+/// itself or through the plan line both are linked to.
+fn crossing_conflicts(dp: &DrawingProject<'_>, listed: &[Issue]) -> Result<Vec<Issue>> {
+    let mut marked = Vec::new();
+    for view in dp.views().filter(|v| v.kind == ViewKind::Vertical) {
+        let markers = compute_crossing_markers_for_vertical_view(dp, &view).map_err(other)?;
+        if !markers.is_empty() {
+            marked.push((view, markers));
+        }
+    }
+    let linked = |a: Id, b: Id| dp.links_touching(a).iter().any(|l| l.a.entity_id == b || l.b.entity_id == b);
+    let known = |a: Id, b: Id| {
+        listed.iter().filter(|i| i.kind == IssueKind::ConflictedExtent || i.kind == IssueKind::ConflictedSeenZ).any(|i| {
+            let at = |line: Id| i.entity_ids.contains(&line);
+            (at(a) && at(b)) || i.entity_ids.iter().any(|&plan| linked(a, plan) && linked(b, plan))
+        })
+    };
+    let height = |z: f64| (z * 10.0).round() / 10.0 + 0.0;
+    let mut found = Vec::new();
+    for (i, (view, theirs)) in marked.iter().enumerate() {
+        for (crossing, ours) in marked.iter().skip(i + 1) {
+            // A view's markers are the other view's lines.
+            let theirs: Vec<&Marker> = theirs.iter().filter(|m| m.source_view_id == crossing.id).collect();
+            let ours: Vec<&Marker> = ours.iter().filter(|m| m.source_view_id == view.id).collect();
+            let mut layers: Vec<String> = theirs.iter().filter_map(|m| dp.entity(m.source_entity_id).map(|e| e.layer_id.to_owned())).collect();
+            layers.sort();
+            layers.dedup();
+            for layer in layers {
+                let (Some((a, za)), Some((b, zb))) = (sole_line(dp, crossing, &ours, &layer), sole_line(dp, view, &theirs, &layer)) else {
+                    continue;
+                };
+                if (za - zb).abs() <= TOLERANCE.height_agreement_mm || linked(a, b) || known(a, b) {
+                    continue;
+                }
+                let Some(location) = theirs.iter().find(|m| m.source_entity_id == b).map(|m| m.position) else { continue };
+                let name = dp.layers().iter().find(|l| l.id == layer).map_or(layer.as_str(), |l| l.name.as_str());
+                let kind = IssueKind::ConflictedExtent;
+                found.push(Issue {
+                    id: format!("conflicted_extent:crossing:{a}:{b}"),
+                    kind,
+                    view_id: view.id,
+                    location,
+                    entity_ids: vec![a, b],
+                    priority: kind.priority(),
+                    note: format!("{name}: {} in {}, {} in {}.", height(za), view.name, height(zb), crossing.name),
+                });
+            }
         }
     }
     Ok(found)
@@ -204,7 +284,7 @@ mod tests {
     use crate::overlays::lamb_overlay;
     use crate::schema::{read_document, write_document};
     use cadcraft_render::Options;
-    use lamb_core::model::{Actor, Id, LinkAnchor, LinkOrigin, LinkRecord};
+    use lamb_core::model::{Actor, LinkAnchor, LinkOrigin, LinkRecord};
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
     type E = Box<dyn std::error::Error>;
@@ -323,6 +403,26 @@ mod tests {
             assert_eq!(g["entityIds"], json!(i.entity_ids.iter().map(|e| e.0).collect::<Vec<_>>()));
             assert_eq!(g["note"], json!(i.note));
         }
+        Ok(())
+    }
+
+    /// LAMB T772: a slope and a level line that miss each other are one issue, and none of their own
+    /// once a plan line linked to both is listed for them.
+    #[test]
+    fn a_crossing_pair_a_plan_line_already_lists_is_listed_once() -> R {
+        let _g = crate::overlays::underlay::tests::lock();
+        let (mut s, plan) = new_project()?;
+        let line = new_line(&mut s, plan, json!([[0, 0], [10000, 10000]]))?;
+        let a = new_section(&mut s, plan, "a", [0.0, 3000.0], [10000.0, 3000.0])?;
+        let b = new_section(&mut s, plan, "b", [5000.0, 0.0], [5000.0, 10000.0])?;
+        // Crossing at (5000, 3000): the slope is at 3250 there.
+        let slope = new_line(&mut s, a, json!([[0, 2000], [10000, 4500]]))?;
+        let level = new_line(&mut s, b, json!([[0, 2600], [10000, 2600]]))?;
+        let notes = |s: &Session| -> std::result::Result<Vec<String>, E> { Ok(issues(s)?.into_iter().map(|i| i.note).collect()) };
+        assert_eq!(notes(&s)?, ["0: 3250 in a, 2600 in b."]);
+        link(&mut s, (line, 0, 0.3), (slope, 0.3))?;
+        link(&mut s, (line, 0, 0.5), (level, 0.5))?;
+        assert_eq!(notes(&s)?, ["This polyline's linked lines disagree on its height."]);
         Ok(())
     }
 
