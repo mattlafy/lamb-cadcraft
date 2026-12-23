@@ -222,6 +222,8 @@ pub struct CanvasState {
     /// The layers frozen in the active viewport when the object and the cycling badge under the
     /// cursor were last worked out ([`cadcraft_engine::DocState::viewport_frozen`]).
     hover_frozen: Vec<String>,
+    /// Whether the prompt it was looked for at takes objects on locked layers (LAMB fork patch 67).
+    hover_locked: bool,
     /// The drawing (`DocState::uid`) and its revision `hover` was picked in: another drawing made
     /// active (a keyboard switch) or an edit (undo, a typed MOVE) while the pointer rests repicks,
     /// so `hover` never names another drawing's object or one that is no longer under it.
@@ -1183,6 +1185,9 @@ fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option
         }
         _ => false,
     };
+    // And whether locked layers' objects count: TRIM's edges prompt takes them, its next one does not.
+    let takes_locked = app.session.prompt_takes_locked();
+    let switched = std::mem::replace(&mut app.canvas.hover_locked, takes_locked) != takes_locked || switched;
     if inside && selecting && app.session.pending_window.is_none() {
         let view = raw_world.map(|w| (w, scale));
         if (hover_pos != app.canvas.hover_at || view != app.canvas.hover_world || refrozen || switched)
@@ -1190,7 +1195,9 @@ fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option
         {
             let filter = app.session.settings.previewfilter;
             let ap = app.session.settings.pickbox.max(1.0) * 1.5 / scale;
-            app.canvas.hover = cadcraft_engine::select::pick_in(&st.doc, &st.edit_space(), st.viewport_frozen(), w, ap)
+            app.canvas.hover = app
+                .session
+                .pick_under(w, ap)
                 .filter(|h| st.doc.entity(*h).is_none_or(|e| !cadcraft_engine::select::preview_filtered(&st.doc, e, filter)));
             app.canvas.hover_at = hover_pos;
             app.canvas.hover_world = view;

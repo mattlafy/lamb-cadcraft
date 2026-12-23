@@ -96,6 +96,13 @@ impl Session {
             }
             self.drop_travel_if_unselected();
         }
+        // LAMB fork patch 67: locking a layer deselects its objects.
+        if let Some((doc, _, uid)) = &before
+            && let Some(st) = self.docs.iter_mut().find(|d| d.uid == *uid)
+            && !Arc::ptr_eq(doc, &st.doc)
+        {
+            st.drop_locked_from_selection();
+        }
         let result = match (result, &before) {
             (Ok(v), Some((doc, sel, uid))) if spec.undoable => self.refuse_non_finite(Some(*uid), doc, sel, spec.id).map(|()| v),
             (r, _) => r,

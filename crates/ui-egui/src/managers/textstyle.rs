@@ -14,10 +14,10 @@ use cadcraft_fonts::ttf::FontEntry;
 use egui::{RichText, vec2};
 use serde_json::{Value, json};
 
-use crate::CadApp;
 use crate::icons::{self, Icon};
 use crate::parametric::expr_commit;
 use crate::theme::Tokens;
+use crate::{CadApp, phone};
 
 const STATE: &str = "textstyle_dialog";
 
@@ -320,6 +320,7 @@ fn face_of<'a>(font: &str, fonts: &'a [FontEntry]) -> Option<&'a FontEntry> {
 }
 
 pub(super) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::Action {
+    let phone = app.phone_layout();
     let used = in_use(ctx, app);
     let fonts = fonts(ctx);
     let Ok(doc_state) = app.session.state() else {
@@ -386,21 +387,22 @@ pub(super) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> 
     let mut actions: Vec<(&'static str, Value)> = Vec::new();
     let mut keep = true;
     let page_before = page(&st);
-    let shown = egui::Window::new(crate::tl!("Text Style"))
+    let window = egui::Window::new(crate::tl!("Text Style"))
         .id(egui::Id::unique(STATE))
         .open(&mut keep)
         .default_size(vec2(720.0, 400.0))
         .resizable(true)
-        .collapsible(false)
-        .show(ctx, |ui| {
-            if let Some(after) = st.confirm.clone() {
-                confirm_page(ui, d, &mut st, &saved, after, &mut actions, open);
-            } else if st.new_name.is_some() {
-                new_page(ui, d, &mut st, &saved, &mut actions);
-            } else {
-                main_page(ui, d, &mut st, &saved, &current, &used, &fonts, &mut actions, open);
-            }
-        });
+        .collapsible(false);
+    let shown = phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        if let Some(after) = st.confirm.clone() {
+            confirm_page(ui, d, &mut st, &saved, after, &mut actions, open);
+        } else if st.new_name.is_some() {
+            new_page(ui, d, &mut st, &saved, &mut actions);
+        } else {
+            main_page(phone, ui, d, &mut st, &saved, &current, &used, &fonts, &mut actions, open);
+        }
+        phone::follow_focus(phone, ui);
+    });
     if let Some(window) = &shown {
         st.layer = Some(window.response.layer_id);
     }
@@ -600,6 +602,7 @@ fn new_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State, saved: &TextStyle, a
 
 #[allow(clippy::too_many_arguments)]
 fn main_page(
+    phone: bool,
     ui: &mut egui::Ui,
     d: &Drawing,
     st: &mut State,
@@ -622,12 +625,17 @@ fn main_page(
     let before = st.selected.clone();
     let mut deleted = false;
     let mut pending = None;
-    ui.horizontal_top(|ui| {
+    phone::panes(
+        phone,
+        ui,
+        &mut (&mut *st, &mut v, &mut pending, &mut deleted, &mut *actions),
         // The styles and the preview.
-        ui.vertical(|ui| {
-            ui.set_width(200.0);
+        |ui, (st, v, pending, _, actions)| {
+            if !phone {
+                ui.set_width(200.0);
+            }
             let styles = ui.label(RichText::new(crate::tl!("Styles")).strong());
-            let focus_target = style_list(ui, d, st, current, used, actions, &mut pending);
+            let focus_target = style_list(phone, ui, d, st, current, used, actions, pending);
             let filter = egui::ComboBox::from_id_salt("textstyle_list_filter")
                 .selected_text(if st.in_use_only { crate::tl!("Styles in use") } else { crate::tl!("All styles") })
                 .show_ui(ui, |ui| {
@@ -648,44 +656,51 @@ fn main_page(
             }
             ui.add_space(6.0);
             ui.label(RichText::new(crate::tl!("Preview")).strong());
-            preview(ui, d, &v, vec2(200.0, 70.0));
-        });
-        ui.add_space(12.0);
-        // The font, size and effects.
-        ui.vertical(|ui| {
-            ui.set_width(330.0);
-            font_group(ui, st, &mut v, fonts);
-            ui.add_space(6.0);
-            size_group(ui, d, &mut v, st.doc_uid, &mut st.bad_input);
-            ui.add_space(6.0);
-            effects_group(ui, &mut v, st.doc_uid, &mut st.bad_input);
-            if let Some(why) = &st.bad_input {
-                // The field went back to its value: say why. Focus stays in the field's row, so
-                // a screen reader is told through a live region.
-                let shown = ui.label(RichText::new(why.as_str()).color(t.warn));
-                ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+            preview(ui, d, v, vec2(200.0, 70.0));
+        },
+        |ui, (st, v, pending, deleted, actions)| {
+            if !phone {
+                ui.add_space(12.0);
             }
-        });
-        // The buttons.
-        ui.vertical(|ui| {
-            let w = vec2(110.0, 22.0);
-            if ui.add_enabled(!st.selected.eq_ignore_ascii_case(current), egui::Button::new(crate::tl!("Set Current")).min_size(w)).clicked() {
-                pending = Some(After::SetCurrent(st.selected.clone()));
-            }
-            if ui.add(egui::Button::new(crate::tl!("New...")).min_size(w)).clicked() {
-                pending = Some(After::New);
-            }
-            // The list's context menu has Rename for the pointer; this is the way by the keyboard.
-            if ui.add_enabled(!st.selected.eq_ignore_ascii_case("Standard"), egui::Button::new(crate::tl!("Rename")).min_size(w)).clicked() {
-                st.renaming = Some((st.selected.clone(), st.selected.clone()));
-                st.rename_focus = true;
-            }
-            if ui.add_enabled(deletable(&st.selected, current, used), egui::Button::new(crate::tl!("Delete")).min_size(w)).clicked() {
-                actions.push(("style.delete", json!({ "name": st.selected })));
-                deleted = true;
-            }
-        });
-    });
+            // The font, size and effects.
+            ui.vertical(|ui| {
+                if !phone {
+                    ui.set_width(330.0);
+                }
+                font_group(phone, ui, st, v, fonts);
+                ui.add_space(6.0);
+                size_group(ui, d, v, st.doc_uid, &mut st.bad_input);
+                ui.add_space(6.0);
+                effects_group(phone, ui, v, st.doc_uid, &mut st.bad_input);
+                if let Some(why) = &st.bad_input {
+                    // The field went back to its value: say why. Focus stays in the field's row, so
+                    // a screen reader is told through a live region.
+                    let shown = ui.label(RichText::new(why.as_str()).color(t.warn));
+                    ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                }
+            });
+            // The buttons.
+            phone::buttons(phone, ui, |ui| {
+                let w = vec2(110.0, 22.0);
+                if ui.add_enabled(!st.selected.eq_ignore_ascii_case(current), egui::Button::new(crate::tl!("Set Current")).min_size(w)).clicked() {
+                    **pending = Some(After::SetCurrent(st.selected.clone()));
+                }
+                if ui.add(egui::Button::new(crate::tl!("New...")).min_size(w)).clicked() {
+                    **pending = Some(After::New);
+                }
+                // The list's context menu has Rename for the pointer; this is the way by the keyboard.
+                if ui.add_enabled(!st.selected.eq_ignore_ascii_case("Standard"), egui::Button::new(crate::tl!("Rename")).min_size(w)).clicked() {
+                    st.renaming = Some((st.selected.clone(), st.selected.clone()));
+                    st.rename_focus = true;
+                }
+                if ui.add_enabled(deletable(&st.selected, current, used), egui::Button::new(crate::tl!("Delete")).min_size(w)).clicked() {
+                    actions.push(("style.delete", json!({ "name": st.selected })));
+                    **deleted = true;
+                }
+            });
+        },
+        phone::beside,
+    );
     // An edit made this frame, or none when it is back to the saved style (kept as it was when
     // another style was chosen or a question is waiting).
     if deleted {
@@ -718,7 +733,9 @@ fn main_page(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn style_list(
+    phone: bool,
     ui: &mut egui::Ui,
     d: &Drawing,
     st: &mut State,
@@ -729,14 +746,18 @@ fn style_list(
 ) -> Option<egui::Response> {
     let mut chosen = None;
     let mut first = None;
+    let height = phone::list_height(phone, ui.ctx(), 170.0);
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        egui::ScrollArea::vertical().id_salt("textstyle_list").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("textstyle_list").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             for s in &d.text_styles {
                 let is_current = s.name.eq_ignore_ascii_case(current);
                 if st.in_use_only && !is_current && !is_used(used, &s.name) {
                     continue;
                 }
                 ui.horizontal(|ui| {
+                    if phone {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    }
                     // Annotative styles are marked, as AutoCAD marks them.
                     let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
                     if s.annotative {
@@ -820,7 +841,7 @@ fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong());
 }
 
-fn font_group(ui: &mut egui::Ui, st: &mut State, v: &mut TextStyle, fonts: &[FontEntry]) {
+fn font_group(phone: bool, ui: &mut egui::Ui, st: &mut State, v: &mut TextStyle, fonts: &[FontEntry]) {
     heading(ui, crate::tl!("Font"));
     let face = face_of(&v.font, fonts).cloned();
     let mut families: Vec<&str> = Vec::new();
@@ -829,7 +850,7 @@ fn font_group(ui: &mut egui::Ui, st: &mut State, v: &mut TextStyle, fonts: &[Fon
             families.push(&e.family);
         }
     }
-    egui::Grid::new("textstyle_font").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+    phone::rows(phone, ui, egui::Grid::new("textstyle_font").num_columns(2).spacing(vec2(10.0, 6.0)), |ui| {
         let font_label = ui.label(crate::tl!("Font Name"));
         let shown = match &face {
             Some(f) => f.family.clone(),
@@ -838,11 +859,9 @@ fn font_group(ui: &mut egui::Ui, st: &mut State, v: &mut TextStyle, fonts: &[Fon
             None if cadcraft_fonts::ttf::available(&v.font) => v.font.clone(),
             None => crate::tf!("{font} (not installed)", font = v.font),
         };
-        let font_name = egui::ComboBox::from_id_salt("textstyle_font_name")
-            .selected_text(shown)
-            .width(220.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show_ui(ui, |ui| {
+        let font_name = egui::ComboBox::from_id_salt("textstyle_font_name").selected_text(shown).width(220.0);
+        let font_name =
+            if phone { font_name.truncate() } else { font_name }.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut st.font_filter).hint_text(crate::tl!("Search fonts")).desired_width(200.0))
                     .accessible_name(crate::tl!("Search fonts"));
                 let filter = st.font_filter.trim().to_lowercase();
@@ -954,9 +973,9 @@ fn trimmed(v: f64) -> String {
     if s == "-0" { "0".into() } else { s.to_string() }
 }
 
-fn effects_group(ui: &mut egui::Ui, v: &mut TextStyle, doc_uid: u64, note: &mut Option<String>) {
+fn effects_group(phone: bool, ui: &mut egui::Ui, v: &mut TextStyle, doc_uid: u64, note: &mut Option<String>) {
     heading(ui, crate::tl!("Effects"));
-    egui::Grid::new("textstyle_effects").num_columns(2).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
+    phone::rows(phone, ui, egui::Grid::new("textstyle_effects").num_columns(2).spacing(vec2(16.0, 6.0)), |ui| {
         ui.checkbox(&mut v.upside_down, crate::tl!("Upside down"));
         ui.horizontal(|ui| {
             let label = ui.label(crate::tl!("Width Factor"));

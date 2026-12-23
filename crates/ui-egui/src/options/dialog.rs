@@ -7,9 +7,10 @@
 use egui::{Color32, RichText, Sense, Stroke, vec2};
 use serde_json::{Map, Value, json};
 
-use crate::CadApp;
 use crate::animation::AnimationPref;
+use crate::dialogs::row;
 use crate::theme::{ThemePref, Tokens};
+use crate::{CadApp, phone};
 
 /// The tabs: (id in the dialog name, label).
 pub(super) const TABS: [(&str, &str); 7] = [
@@ -33,46 +34,57 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
     let mut start = None;
     let mut close = false;
     let center = ctx.content_rect().center();
-    egui::Window::new(crate::tl!("Options"))
+    let phone = app.phone_layout();
+    let width = phone::fit_width(phone, ctx, &egui::Frame::window(&ctx.global_style()), WIDTH);
+    let window = egui::Window::new(crate::tl!("Options"))
         .id(egui::Id::unique("cc_options"))
         .open(open)
         .resizable(false)
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(center)
-        .show(ctx, |ui| {
-            ui.set_width(WIDTH);
-            ui.horizontal_wrapped(|ui| {
-                for (id, label) in TABS {
-                    if ui.selectable_label(tab == id, crate::i18n::t(label)).clicked() {
-                        next_tab = Some(id);
-                    }
+        .default_pos(center);
+    phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.horizontal_wrapped(|ui| {
+            for (id, label) in TABS {
+                if ui.selectable_label(tab == id, crate::i18n::t(label)).clicked() {
+                    next_tab = Some(id);
+                }
+            }
+        });
+        ui.separator();
+        ui.add_space(4.0);
+        let top = ui.cursor().top();
+        match tab {
+            "files" => files(app, ui, &mut changes),
+            "drafting" => drafting(app, ui, &mut changes, &mut start),
+            "selection" => selection(app, ui, &mut changes),
+            "preferences" => preferences(app, ui, &mut changes),
+            "profiles" => profiles(app, ui, &mut changes),
+            "agents" => agents(app, ui),
+            _ => display(app, ui, &mut changes),
+        }
+        // The same height on every tab, so switching tabs doesn't move the buttons.
+        ui.add_space((MIN_TAB_HEIGHT - (ui.cursor().top() - top)).max(8.0));
+        ui.separator();
+        let note = |ui: &mut egui::Ui| {
+            ui.label(RichText::new(crate::tl!("Changes apply at once and are kept for next time.")).small().color(Tokens::get().text_faint));
+        };
+        if phone {
+            note(ui);
+        }
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(crate::tl!("Close")).clicked() {
+                    close = true;
+                }
+                if !phone {
+                    note(ui);
                 }
             });
-            ui.separator();
-            ui.add_space(4.0);
-            let top = ui.cursor().top();
-            match tab {
-                "files" => files(app, ui, &mut changes),
-                "drafting" => drafting(app, ui, &mut changes, &mut start),
-                "selection" => selection(app, ui, &mut changes),
-                "preferences" => preferences(app, ui, &mut changes),
-                "profiles" => profiles(app, ui, &mut changes),
-                "agents" => agents(app, ui),
-                _ => display(app, ui, &mut changes),
-            }
-            // The same height on every tab, so switching tabs doesn't move the buttons.
-            ui.add_space((MIN_TAB_HEIGHT - (ui.cursor().top() - top)).max(8.0));
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(crate::tl!("Close")).clicked() {
-                        close = true;
-                    }
-                    ui.label(RichText::new(crate::tl!("Changes apply at once and are kept for next time.")).small().color(Tokens::get().text_faint));
-                });
-            });
         });
+        phone::follow_focus(phone, ui);
+    });
     if close {
         *open = false;
     }
@@ -135,8 +147,8 @@ fn agents(_: &mut CadApp, ui: &mut egui::Ui) {
 #[cfg(not(target_arch = "wasm32"))]
 const AGENTS_PAGE: &str = "agents";
 
-fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Grid::new(id).num_columns(2).spacing(vec2(14.0, 8.0)).show(ui, add);
+fn grid(phone: bool, ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    phone::rows(phone, ui, egui::Grid::new(id).num_columns(2).spacing(vec2(14.0, 8.0)), add);
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
@@ -188,7 +200,7 @@ fn preview_square(ui: &mut egui::Ui, side: f32, color: Color32) {
 
 /// Display tab: interface theme, animation preference and scale, drawing-area colours, crosshair size, history length and the system-cursor option; edits accumulate in `changes`.
 fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
-    grid(ui, "options_display", |ui| {
+    grid(app.phone_layout(), ui, "options_display", |ui| {
         let theme_caption = ui.label(crate::tl!("Interface theme"));
         let mut theme = app.ui.theme;
         let theme_combo = egui::ComboBox::from_id_salt("options_theme").selected_text(theme_label(theme)).show_ui(ui, |ui| {
@@ -281,7 +293,7 @@ fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
 
 /// Files tab: save format and default version, new-drawing units, autosave interval and autosave file location; edits accumulate in `changes`.
 fn files(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
-    grid(ui, "options_files", |ui| {
+    grid(app.phone_layout(), ui, "options_files", |ui| {
         save_format_row(ui, app, changes);
         ui.end_row();
         save_version_row(ui, app, changes);
@@ -368,7 +380,7 @@ fn save_version_row(ui: &mut egui::Ui, app: &CadApp, changes: &mut Map<String, V
 
 fn units_row(ui: &mut egui::Ui, app: &CadApp, changes: &mut Map<String, Value>) {
     ui.label(crate::tl!("Units of new drawings"));
-    ui.horizontal(|ui| {
+    row(app.phone_layout(), ui, |ui| {
         let metric = app.session.settings.measureinit;
         if ui.radio(!metric, crate::tl!("Imperial (inches)")).clicked() && metric {
             changes.insert("MEASUREINIT".into(), json!(0));
@@ -437,7 +449,7 @@ fn savefile_row(ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
 /// Drafting tab: object-snap marker size and aperture previews plus the Drafting Settings entry; edits accumulate in `changes` and the entry may request a command through `start`.
 fn drafting(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>, start: &mut Option<&'static str>) {
     let t = Tokens::get();
-    grid(ui, "options_drafting", |ui| {
+    grid(app.phone_layout(), ui, "options_drafting", |ui| {
         let marker_caption = ui.label(crate::tl!("Object snap marker size"));
         ui.horizontal(|ui| {
             let mut size = app.options.snap_marker_size;
@@ -464,7 +476,7 @@ fn drafting(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>, s
     });
     hint(ui, crate::tl!("The aperture is how near the cursor must come to a point for an object snap to find it."));
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    row(app.phone_layout(), ui, |ui| {
         ui.label(crate::tl!("Snap, grid, polar tracking and Dynamic Input:"));
         if ui.button(crate::tl!("Drafting Settings...")).clicked() {
             *start = Some("dsettings");
@@ -477,8 +489,9 @@ fn selection(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) 
     let t = Tokens::get();
     let st = &app.session.settings;
     let mut effects = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(VISUAL_EFFECTS)).unwrap_or(false));
-    ui.columns(2, |cols| {
-        let [left, right] = cols else { return };
+    let phone = app.phone_layout();
+    type Shared<'a> = (&'a mut Map<String, Value>, &'a mut bool);
+    let picking = |left: &mut egui::Ui, (changes, _): &mut Shared<'_>| {
         // Left: how objects are picked.
         let pickbox_caption = heading(left, crate::tl!("Pickbox size"));
         left.horizontal(|ui| {
@@ -526,7 +539,8 @@ fn selection(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) 
             changes,
             selection_caption.id,
         );
-
+    };
+    let showing = |right: &mut egui::Ui, (changes, effects): &mut Shared<'_>| {
         // Right: grips and the preview under the cursor.
         let grip_caption = heading(right, crate::tl!("Grip size"));
         right.horizontal(|ui| {
@@ -544,7 +558,7 @@ fn selection(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) 
         if right.checkbox(&mut grips, crate::tl!("Show grips")).changed() {
             changes.insert("GRIPS".into(), json!(u8::from(grips)));
         }
-        right.horizontal(|ui| {
+        row(phone, right, |ui| {
             let mut limit = st.gripobjlimit;
             let field = ui.add_enabled(st.grips > 0, egui::DragValue::new(&mut limit).range(0..=32_767));
             let caption = ui.label(crate::tl!("Object selection limit for display of grips"));
@@ -566,11 +580,12 @@ fn selection(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) 
             changes.insert("hoverDetails".into(), json!(details));
         }
         if right.button(crate::tl!("Visual Effect Settings...")).clicked() {
-            effects = true;
+            **effects = true;
         }
-    });
+    };
+    phone::panes(phone, ui, &mut (&mut *changes, &mut effects), picking, showing, phone::columns);
     if effects {
-        visual_effects(ui.ctx(), st, &mut effects, changes);
+        visual_effects(phone, ui.ctx(), st, &mut effects, changes);
     }
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(VISUAL_EFFECTS), effects));
 }
@@ -588,81 +603,83 @@ fn heading(ui: &mut egui::Ui, text: &str) -> egui::Response {
 /// or redrawn in the selection colour), the selection area (window and crossing fills) and the
 /// objects the cursor never highlights (PREVIEWFILTER). Changes apply at once, as on the Options
 /// tabs.
-fn visual_effects(ctx: &egui::Context, st: &cadcraft_engine::Settings, open: &mut bool, changes: &mut Map<String, Value>) {
+fn visual_effects(phone: bool, ctx: &egui::Context, st: &cadcraft_engine::Settings, open: &mut bool, changes: &mut Map<String, Value>) {
     let mut close = false;
-    egui::Window::new(crate::tl!("Visual Effect Settings"))
+    let window = egui::Window::new(crate::tl!("Visual Effect Settings"))
         .id(egui::Id::unique("cc_visual_effects"))
         .open(open)
         .resizable(false)
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .show(ctx, |ui| {
-            ui.columns(2, |cols| {
-                let [left, right] = cols else { return };
-                heading(left, crate::tl!("Selection Preview Effect"));
-                left.horizontal(|ui| {
-                    for (v, label) in [(0u8, crate::tl!("Dash")), (1, crate::tl!("Thicken")), (2, crate::tl!("Both"))] {
-                        if ui.radio(st.previeweffect == v, label).clicked() {
-                            changes.insert("PREVIEWEFFECT".into(), json!(v));
-                        }
-                    }
-                });
-                heading(left, crate::tl!("Selected Objects Effect"));
-                left.horizontal(|ui| {
-                    for (v, label) in [(0u8, crate::tl!("Dashed")), (1, crate::tl!("Selection color"))] {
-                        if ui.radio(st.selectioneffect == v, label).clicked() {
-                            changes.insert("SELECTIONEFFECT".into(), json!(v));
-                        }
-                    }
-                });
-                left.add_space(6.0);
-                heading(left, crate::tl!("Selection Area Effect"));
-                let mut area = st.selectionarea;
-                if left.checkbox(&mut area, crate::tl!("Indicate selection area")).changed() {
-                    changes.insert("SELECTIONAREA".into(), json!(i32::from(area)));
-                }
-                left.add_enabled_ui(st.selectionarea, |ui| {
-                    let window_caption = ui.label(crate::tl!("Window selection color:"));
-                    aci_row(ui, st.windowareacolor, "WINDOWAREACOLOR", changes, window_caption.id);
-                    let crossing_caption = ui.label(crate::tl!("Crossing selection color:"));
-                    aci_row(ui, st.crossingareacolor, "CROSSINGAREACOLOR", changes, crossing_caption.id);
-                    let opacity_caption = ui.label(crate::tl!("Selection area opacity:"));
-                    ui.horizontal(|ui| {
-                        let mut opacity = st.selectionareaopacity;
-                        let slider = ui.add(egui::Slider::new(&mut opacity, 0..=100).show_value(false)).labelled_by(opacity_caption.id);
-                        let field = ui.add(egui::DragValue::new(&mut opacity).range(0..=100)).labelled_by(opacity_caption.id);
-                        if slider.changed() || field.changed() {
-                            changes.insert("SELECTIONAREAOPACITY".into(), json!(opacity));
-                        }
-                    });
-                });
-
-                heading(right, crate::tl!("Selection Preview Filter"));
-                right.label(crate::tl!("Exclude:"));
-                for (bit, label) in [
-                    (1u8, crate::tl!("Objects on locked layers")),
-                    (2, crate::tl!("Xrefs")),
-                    (4, crate::tl!("Tables")),
-                    (32, crate::tl!("Groups")),
-                    (8, crate::tl!("Multiline text")),
-                    (16, crate::tl!("Hatches")),
-                ] {
-                    let mut on = st.previewfilter & bit != 0;
-                    if right.checkbox(&mut on, label).changed() {
-                        changes.insert("PREVIEWFILTER".into(), json!(if on { st.previewfilter | bit } else { st.previewfilter & !bit }));
+        .default_pos(ctx.content_rect().center());
+    phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        let effects = |left: &mut egui::Ui, changes: &mut Map<String, Value>| {
+            heading(left, crate::tl!("Selection Preview Effect"));
+            left.horizontal(|ui| {
+                for (v, label) in [(0u8, crate::tl!("Dash")), (1, crate::tl!("Thicken")), (2, crate::tl!("Both"))] {
+                    if ui.radio(st.previeweffect == v, label).clicked() {
+                        changes.insert("PREVIEWEFFECT".into(), json!(v));
                     }
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(crate::tl!("Close")).clicked() {
-                        close = true;
+            heading(left, crate::tl!("Selected Objects Effect"));
+            left.horizontal(|ui| {
+                for (v, label) in [(0u8, crate::tl!("Dashed")), (1, crate::tl!("Selection color"))] {
+                    if ui.radio(st.selectioneffect == v, label).clicked() {
+                        changes.insert("SELECTIONEFFECT".into(), json!(v));
+                    }
+                }
+            });
+            left.add_space(6.0);
+            heading(left, crate::tl!("Selection Area Effect"));
+            let mut area = st.selectionarea;
+            if left.checkbox(&mut area, crate::tl!("Indicate selection area")).changed() {
+                changes.insert("SELECTIONAREA".into(), json!(i32::from(area)));
+            }
+            left.add_enabled_ui(st.selectionarea, |ui| {
+                let window_caption = ui.label(crate::tl!("Window selection color:"));
+                aci_row(ui, st.windowareacolor, "WINDOWAREACOLOR", changes, window_caption.id);
+                let crossing_caption = ui.label(crate::tl!("Crossing selection color:"));
+                aci_row(ui, st.crossingareacolor, "CROSSINGAREACOLOR", changes, crossing_caption.id);
+                let opacity_caption = ui.label(crate::tl!("Selection area opacity:"));
+                ui.horizontal(|ui| {
+                    let mut opacity = st.selectionareaopacity;
+                    let slider = ui.add(egui::Slider::new(&mut opacity, 0..=100).show_value(false)).labelled_by(opacity_caption.id);
+                    let field = ui.add(egui::DragValue::new(&mut opacity).range(0..=100)).labelled_by(opacity_caption.id);
+                    if slider.changed() || field.changed() {
+                        changes.insert("SELECTIONAREAOPACITY".into(), json!(opacity));
                     }
                 });
+            });
+        };
+        let filter = |right: &mut egui::Ui, changes: &mut Map<String, Value>| {
+            heading(right, crate::tl!("Selection Preview Filter"));
+            right.label(crate::tl!("Exclude:"));
+            for (bit, label) in [
+                (1u8, crate::tl!("Objects on locked layers")),
+                (2, crate::tl!("Xrefs")),
+                (4, crate::tl!("Tables")),
+                (32, crate::tl!("Groups")),
+                (8, crate::tl!("Multiline text")),
+                (16, crate::tl!("Hatches")),
+            ] {
+                let mut on = st.previewfilter & bit != 0;
+                if right.checkbox(&mut on, label).changed() {
+                    changes.insert("PREVIEWFILTER".into(), json!(if on { st.previewfilter | bit } else { st.previewfilter & !bit }));
+                }
+            }
+        };
+        phone::panes(phone, ui, changes, effects, filter, phone::columns);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(crate::tl!("Close")).clicked() {
+                    close = true;
+                }
             });
         });
+        phone::follow_focus(phone, ui);
+    });
     if close {
         *open = false;
     }
@@ -684,7 +701,7 @@ fn aci_row(ui: &mut egui::Ui, current: u8, key: &str, changes: &mut Map<String, 
 /// Preferences tab: interface language, largest-array limit, time-sensitive right-click and the Right-Click Customization window; edits accumulate in `changes`.
 fn preferences(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
     let mut right_click = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(RIGHT_CLICK)).unwrap_or(false));
-    grid(ui, "options_preferences", |ui| {
+    grid(app.phone_layout(), ui, "options_preferences", |ui| {
         let language_caption = ui.label(crate::tl!("Interface language"));
         let mut lang = app.ui.interface_language;
         let language_combo = egui::ComboBox::from_id_salt("options_language").selected_text(lang.name()).show_ui(ui, |ui| {
@@ -720,7 +737,7 @@ fn preferences(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>
         right_click = true;
     }
     if right_click {
-        right_click_window(&app.options, ui.ctx(), &mut right_click, changes);
+        right_click_window(app.phone_layout(), &app.options, ui.ctx(), &mut right_click, changes);
     }
     // The web build is always the latest: there is nothing to check for there.
     if !cfg!(target_arch = "wasm32") {
@@ -740,88 +757,83 @@ const RIGHT_CLICK: &str = "cc_options_right_click";
 /// Right-Click Customization (Options ▸ User Preferences): the time-sensitive right-click and its
 /// duration, and what a right-click does in Default, Edit and Command modes. Changes apply at
 /// once, as on the Options tabs.
-fn right_click_window(o: &super::UiOptions, ctx: &egui::Context, open: &mut bool, changes: &mut Map<String, Value>) {
+fn right_click_window(phone: bool, o: &super::UiOptions, ctx: &egui::Context, open: &mut bool, changes: &mut Map<String, Value>) {
     use super::{CommandClick, IdleClick};
     let mut close = false;
-    egui::Window::new(crate::tl!("Right-Click Customization"))
+    let width = phone::fit_width(phone, ctx, &egui::Frame::window(&ctx.global_style()), 460.0);
+    let window = egui::Window::new(crate::tl!("Right-Click Customization"))
         .id(egui::Id::unique("cc_right_click"))
         .open(open)
         .resizable(false)
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .show(ctx, |ui| {
-            ui.set_width(460.0);
-            let mut timed = o.time_sensitive_right_click;
-            if ui.checkbox(&mut timed, crate::tl!("Turn on time-sensitive right-click")).changed() {
-                changes.insert("timeSensitiveRightClick".into(), json!(timed));
-            }
-            ui.add_enabled_ui(o.time_sensitive_right_click, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(20.0);
-                    let caption = ui.label(crate::tl!("Longer click duration:"));
-                    let mut ms = o.right_click_hold_ms;
-                    let range = super::RIGHT_CLICK_DURATIONS;
-                    if ui.add(egui::DragValue::new(&mut ms).range(range).speed(10.0)).labelled_by(caption.id).changed() {
-                        changes.insert("rightClickDuration".into(), json!(ms));
-                    }
-                    ui.label(crate::tl!("milliseconds"));
-                });
-                hint(ui, crate::tl!("While a command runs, a quick click is Enter and a longer click opens the shortcut menu."));
-                hint(ui, crate::tl!("With no command running, a quick click repeats the last command or runs what was typed."));
-            });
-            ui.add_space(6.0);
-            // Like Command mode, Default and Edit modes decide only with the time-sensitive
-            // right-click off: with it on, a quick click is Enter and a longer one the menu.
-            ui.add_enabled_ui(!o.time_sensitive_right_click, |ui| {
-                for (title, note, key, current) in [
-                    (
-                        crate::tl!("Default Mode"),
-                        crate::tl!("No objects selected and no command running:"),
-                        "rightClickDefault",
-                        o.right_click_default,
-                    ),
-                    (crate::tl!("Edit Mode"), crate::tl!("Objects selected and no command running:"), "rightClickEdit", o.right_click_edit),
-                ] {
-                    heading(ui, title);
-                    ui.group(|ui| {
-                        ui.set_width(ui.available_width());
-                        hint(ui, note);
-                        for (choice, label) in
-                            [(IdleClick::Repeat, crate::tl!("Repeat last command")), (IdleClick::Menu, crate::tl!("Shortcut Menu"))]
-                        {
-                            if ui.radio(current == choice, label).clicked() && current != choice {
-                                changes.insert(key.into(), json!(choice.as_str()));
-                            }
-                        }
-                    });
+        .default_pos(ctx.content_rect().center());
+    phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        ui.set_width(width);
+        let mut timed = o.time_sensitive_right_click;
+        if ui.checkbox(&mut timed, crate::tl!("Turn on time-sensitive right-click")).changed() {
+            changes.insert("timeSensitiveRightClick".into(), json!(timed));
+        }
+        ui.add_enabled_ui(o.time_sensitive_right_click, |ui| {
+            row(phone, ui, |ui| {
+                ui.add_space(20.0);
+                let caption = ui.label(crate::tl!("Longer click duration:"));
+                let mut ms = o.right_click_hold_ms;
+                let range = super::RIGHT_CLICK_DURATIONS;
+                if ui.add(egui::DragValue::new(&mut ms).range(range).speed(10.0)).labelled_by(caption.id).changed() {
+                    changes.insert("rightClickDuration".into(), json!(ms));
                 }
+                ui.label(crate::tl!("milliseconds"));
             });
-            ui.add_enabled_ui(!o.time_sensitive_right_click, |ui| {
-                heading(ui, crate::tl!("Command Mode"));
+            hint(ui, crate::tl!("While a command runs, a quick click is Enter and a longer click opens the shortcut menu."));
+            hint(ui, crate::tl!("With no command running, a quick click repeats the last command or runs what was typed."));
+        });
+        ui.add_space(6.0);
+        // Like Command mode, Default and Edit modes decide only with the time-sensitive
+        // right-click off: with it on, a quick click is Enter and a longer one the menu.
+        ui.add_enabled_ui(!o.time_sensitive_right_click, |ui| {
+            for (title, note, key, current) in [
+                (crate::tl!("Default Mode"), crate::tl!("No objects selected and no command running:"), "rightClickDefault", o.right_click_default),
+                (crate::tl!("Edit Mode"), crate::tl!("Objects selected and no command running:"), "rightClickEdit", o.right_click_edit),
+            ] {
+                heading(ui, title);
                 ui.group(|ui| {
                     ui.set_width(ui.available_width());
-                    hint(ui, crate::tl!("While a command runs:"));
-                    for (choice, label) in [
-                        (CommandClick::Enter, crate::tl!("ENTER")),
-                        (CommandClick::Menu, crate::tl!("Shortcut Menu: always enabled")),
-                        (CommandClick::MenuWithOptions, crate::tl!("Shortcut Menu: enabled when command options are present")),
-                    ] {
-                        if ui.radio(o.right_click_command == choice, label).clicked() && o.right_click_command != choice {
-                            changes.insert("rightClickCommand".into(), json!(choice.as_str()));
+                    hint(ui, note);
+                    for (choice, label) in [(IdleClick::Repeat, crate::tl!("Repeat last command")), (IdleClick::Menu, crate::tl!("Shortcut Menu"))] {
+                        if ui.radio(current == choice, label).clicked() && current != choice {
+                            changes.insert(key.into(), json!(choice.as_str()));
                         }
                     }
                 });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(crate::tl!("Close")).clicked() {
-                        close = true;
+            }
+        });
+        ui.add_enabled_ui(!o.time_sensitive_right_click, |ui| {
+            heading(ui, crate::tl!("Command Mode"));
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                hint(ui, crate::tl!("While a command runs:"));
+                for (choice, label) in [
+                    (CommandClick::Enter, crate::tl!("ENTER")),
+                    (CommandClick::Menu, crate::tl!("Shortcut Menu: always enabled")),
+                    (CommandClick::MenuWithOptions, crate::tl!("Shortcut Menu: enabled when command options are present")),
+                ] {
+                    if ui.radio(o.right_click_command == choice, label).clicked() && o.right_click_command != choice {
+                        changes.insert("rightClickCommand".into(), json!(choice.as_str()));
                     }
-                });
+                }
             });
         });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(crate::tl!("Close")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        phone::follow_focus(phone, ui);
+    });
     if close {
         *open = false;
     }
@@ -832,7 +844,7 @@ fn profiles(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
         "CADCraft keeps these preferences, object snap modes and drafting toggles for your user account and restores them when it starts."
     ));
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    row(app.phone_layout(), ui, |ui| {
         if ui.button(crate::tl!("Reset to Defaults")).clicked() {
             changes.insert("reset".into(), json!(true));
         }

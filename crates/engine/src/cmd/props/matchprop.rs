@@ -339,7 +339,7 @@ impl Interactive for MatchPropM {
     }
     fn prompt(&self, _s: &Session) -> Prompt {
         match self.stage {
-            Stage::Source => Prompt::new("Select source object", Accept::SELECT),
+            Stage::Source => Prompt::new("Select source object", Accept::SELECT).takes_locked(),
             Stage::Dest => Prompt::new("Select destination object(s)", Accept::SELECT).kw(&["Settings"]),
             Stage::Settings => {
                 let mut kws: Vec<&str> = FIELDS.iter().map(|f| f.0).collect();

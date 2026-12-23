@@ -11,9 +11,10 @@ use cadcraft_engine::properties::{DIM_PROPS, DimProp, DimPropKind, dim_options, 
 use egui::{RichText, vec2};
 use serde_json::{Map, Value, json};
 
-use crate::CadApp;
+use crate::dialogs::row;
 use crate::parametric::expr_field;
 use crate::theme::Tokens;
+use crate::{CadApp, phone};
 
 /// The current style's overrides in the list.
 const OVERRIDES: &str = "<style overrides>";
@@ -137,6 +138,7 @@ fn in_use(d: &Drawing) -> Vec<String> {
 }
 
 pub(super) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::Action {
+    let phone = app.phone_layout();
     let Ok(d) = app.session.doc() else {
         super::no_drawing(ctx, crate::tl!("Dimension Style Manager"), open);
         return None;
@@ -164,15 +166,20 @@ pub(super) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> 
         (Page::Edit, Target::Create) => crate::tf!("New Dimension Style: {style}", style = st.editing),
         (Page::Compare, _) => crate::tl!("Compare Dimension Styles").to_string(),
     };
-    egui::Window::new(title).id(egui::Id::unique(STATE)).open(open).default_size(vec2(720.0, 480.0)).resizable(true).collapsible(false).show(
-        ctx,
-        |ui| match st.page {
-            Page::List => list_page(ui, d, &mut st, &current, &overrides, &mut actions),
-            Page::New => new_page(ui, d, &mut st),
-            Page::Edit => edit_page(ui, d, &mut st, &mut actions),
-            Page::Compare => compare_page(ui, d, &mut st, &current, &overrides),
-        },
-    );
+    let window = egui::Window::new(title).id(egui::Id::unique(STATE)).open(open).default_size(vec2(720.0, 480.0)).resizable(true).collapsible(false);
+    phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        if phone {
+            // The title may be wider than a page's contents.
+            ui.set_min_width(ui.available_width());
+        }
+        match st.page {
+            Page::List => list_page(phone, ui, d, &mut st, &current, &overrides, &mut actions),
+            Page::New => new_page(phone, ui, d, &mut st),
+            Page::Edit => edit_page(phone, ui, d, &mut st, &mut actions),
+            Page::Compare => compare_page(phone, ui, d, &mut st, &current, &overrides),
+        }
+        phone::follow_focus(phone, ui);
+    });
     // Errors are echoed on the command line by `run`; a failed step stops the rest. A value the
     // command left out (`ignored`, such as a text height of 0) counts as refused too, so the page
     // stays open with the edits and says which values were not taken.
@@ -217,6 +224,7 @@ fn left_out(r: &Value) -> Option<String> {
 }
 
 fn list_page(
+    phone: bool,
     ui: &mut egui::Ui,
     d: &Drawing,
     st: &mut State,
@@ -228,13 +236,19 @@ fn list_page(
     ui.label(RichText::new(crate::tf!("Current dimension style: {style}", style = current)).color(t.text_dim));
     ui.add_space(4.0);
     let used = in_use(d);
-    ui.horizontal_top(|ui| {
+    phone::panes(
+        phone,
+        ui,
+        &mut (st, actions),
         // The styles, the current style's overrides under it.
-        ui.vertical(|ui| {
-            ui.set_width(190.0);
+        |ui, (st, actions)| {
+            if !phone {
+                ui.set_width(190.0);
+            }
             ui.label(RichText::new(crate::tl!("Styles")).strong());
+            let height = phone::list_height(phone, ui.ctx(), 260.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("dimstyle_list").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("dimstyle_list").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     for s in &d.dim_styles {
                         if st.in_use_only && !used.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) && !s.name.eq_ignore_ascii_case(current) {
                             continue;
@@ -316,61 +330,70 @@ fn list_page(
                     st.renaming = None;
                 }
             }
-        });
-        // The preview and description of the chosen style.
-        ui.vertical(|ui| {
-            let shown = if st.selected == OVERRIDES {
-                d.dim_style(current).cloned().unwrap_or_default().with_overrides(overrides)
-            } else {
-                d.dim_style(&st.selected).cloned().unwrap_or_default()
-            };
-            let label = if st.selected == OVERRIDES {
-                crate::tf!("Preview of: {style} (overrides)", style = current)
-            } else {
-                crate::tf!("Preview of: {style}", style = st.selected)
-            };
-            ui.label(RichText::new(label).strong());
-            preview(ui, d, &shown, vec2(320.0, 240.0));
-            ui.label(RichText::new(crate::tl!("Description")).strong());
-            ui.label(description(d, &st.selected, current, overrides));
-        });
-        // The buttons.
-        ui.vertical(|ui| {
-            let w = vec2(110.0, 22.0);
-            let is_style = st.selected != OVERRIDES;
-            if ui
-                .add_enabled(is_style && !st.selected.eq_ignore_ascii_case(current), egui::Button::new(crate::tl!("Set Current")).min_size(w))
-                .clicked()
-            {
-                actions.push(("dimstyle.current", json!({ "name": st.selected })));
-            }
-            if ui.add(egui::Button::new(crate::tl!("New...")).min_size(w)).clicked() {
-                st.start_with = if is_style { st.selected.clone() } else { current.to_string() };
-                st.new_name = new_name(d, &st.start_with);
-                st.new_annotative = d.dim_style(&st.start_with).is_some_and(|s| s.annotative);
-                st.page = Page::New;
-            }
-            if ui.add_enabled(is_style, egui::Button::new(crate::tl!("Modify...")).min_size(w)).clicked()
-                && let Some(s) = d.dim_style(&st.selected)
-            {
-                start_edit(st, s.name.clone(), Target::Modify, style_json(s));
-            }
-            if ui.add(egui::Button::new(crate::tl!("Override...")).min_size(w)).clicked()
-                && let Some(s) = d.dim_style(current)
-            {
-                // The current settings: the style with the overrides it already has.
-                start_edit(st, s.name.clone(), Target::Override, style_json(&s.with_overrides(overrides)));
-                st.original = style_json(s);
-            }
-            if ui.add(egui::Button::new(crate::tl!("Compare...")).min_size(w)).clicked() {
-                st.compare_with = current.to_string();
-                st.page = Page::Compare;
-            }
-            if ui.add_enabled(is_style && deletable(&st.selected, current, &used), egui::Button::new(crate::tl!("Delete")).min_size(w)).clicked() {
-                actions.push(("dimstyle.delete", json!({ "name": st.selected })));
-            }
-        });
-    });
+        },
+        |ui, (st, actions)| {
+            // The preview and description of the chosen style.
+            ui.vertical(|ui| {
+                let shown = if st.selected == OVERRIDES {
+                    d.dim_style(current).cloned().unwrap_or_default().with_overrides(overrides)
+                } else {
+                    d.dim_style(&st.selected).cloned().unwrap_or_default()
+                };
+                let label = if st.selected == OVERRIDES {
+                    crate::tf!("Preview of: {style} (overrides)", style = current)
+                } else {
+                    crate::tf!("Preview of: {style}", style = st.selected)
+                };
+                ui.label(RichText::new(label).strong());
+                preview(ui, d, &shown, fit(phone, ui, vec2(320.0, 240.0)));
+                ui.label(RichText::new(crate::tl!("Description")).strong());
+                ui.label(description(d, &st.selected, current, overrides));
+            });
+            // The buttons.
+            phone::buttons(phone, ui, |ui| {
+                let w = vec2(110.0, 22.0);
+                let is_style = st.selected != OVERRIDES;
+                if ui
+                    .add_enabled(is_style && !st.selected.eq_ignore_ascii_case(current), egui::Button::new(crate::tl!("Set Current")).min_size(w))
+                    .clicked()
+                {
+                    actions.push(("dimstyle.current", json!({ "name": st.selected })));
+                }
+                if ui.add(egui::Button::new(crate::tl!("New...")).min_size(w)).clicked() {
+                    st.start_with = if is_style { st.selected.clone() } else { current.to_string() };
+                    st.new_name = new_name(d, &st.start_with);
+                    st.new_annotative = d.dim_style(&st.start_with).is_some_and(|s| s.annotative);
+                    st.page = Page::New;
+                }
+                if ui.add_enabled(is_style, egui::Button::new(crate::tl!("Modify...")).min_size(w)).clicked()
+                    && let Some(s) = d.dim_style(&st.selected)
+                {
+                    start_edit(st, s.name.clone(), Target::Modify, style_json(s));
+                }
+                if ui.add(egui::Button::new(crate::tl!("Override...")).min_size(w)).clicked()
+                    && let Some(s) = d.dim_style(current)
+                {
+                    // The current settings: the style with the overrides it already has.
+                    start_edit(st, s.name.clone(), Target::Override, style_json(&s.with_overrides(overrides)));
+                    st.original = style_json(s);
+                }
+                if ui.add(egui::Button::new(crate::tl!("Compare...")).min_size(w)).clicked() {
+                    st.compare_with = current.to_string();
+                    st.page = Page::Compare;
+                }
+                if ui.add_enabled(is_style && deletable(&st.selected, current, &used), egui::Button::new(crate::tl!("Delete")).min_size(w)).clicked()
+                {
+                    actions.push(("dimstyle.delete", json!({ "name": st.selected })));
+                }
+            });
+        },
+        phone::beside,
+    );
+}
+
+/// LAMB (fork, T784): `size`, or as much of it as a phone's screen has the width for, in the same shape.
+fn fit(phone: bool, ui: &egui::Ui, size: egui::Vec2) -> egui::Vec2 {
+    if phone { size * (ui.available_width() / size.x).min(1.0) } else { size }
 }
 
 /// A name no new dimension style can have: the engine's rule (-DIMSTYLE's; `~` is its Restore's
@@ -428,8 +451,8 @@ fn shown(p: &DimProp, values: &Value) -> String {
     }
 }
 
-fn new_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State) {
-    egui::Grid::new("dimstyle_new").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+fn new_page(phone: bool, ui: &mut egui::Ui, d: &Drawing, st: &mut State) {
+    phone::rows(phone, ui, egui::Grid::new("dimstyle_new").num_columns(2).spacing(vec2(10.0, 8.0)), |ui| {
         let name_label = ui.label(crate::tl!("New style name"));
         ui.add(egui::TextEdit::singleline(&mut st.new_name).desired_width(220.0)).labelled_by(name_label.id);
         ui.end_row();
@@ -441,7 +464,9 @@ fn new_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State) {
         });
         start.response.labelled_by(start_label.id);
         ui.end_row();
-        ui.label("");
+        if !phone {
+            ui.label("");
+        }
         ui.checkbox(&mut st.new_annotative, crate::tl!("Annotative"));
         ui.end_row();
     });
@@ -465,26 +490,33 @@ fn new_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State) {
     });
 }
 
-fn edit_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State, actions: &mut Vec<(&'static str, Value)>) {
-    ui.horizontal(|ui| {
+fn edit_page(phone: bool, ui: &mut egui::Ui, d: &Drawing, st: &mut State, actions: &mut Vec<(&'static str, Value)>) {
+    row(phone, ui, |ui| {
         for i in 0..TABS {
             ui.selectable_value(&mut st.tab, i, tab_label(i));
         }
     });
     ui.separator();
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
+    let values = |ui: &mut egui::Ui, st: &mut State| {
+        if !phone {
             ui.set_width(360.0);
-            egui::ScrollArea::vertical().id_salt(("dimstyle_tab", st.tab)).max_height(330.0).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new(("dimstyle_fields", st.tab)).num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-                    fields(ui, d, st);
-                });
+        }
+        let scroll = egui::ScrollArea::vertical().id_salt(("dimstyle_tab", st.tab)).max_height(330.0).auto_shrink([false, true]);
+        phone::part(phone, ui, scroll, |ui| {
+            let grid = egui::Grid::new(("dimstyle_fields", st.tab)).num_columns(2).spacing(vec2(10.0, 6.0));
+            // LAMB (fork, T784): a label wraps where a phone's screen leaves it too little beside its field.
+            let grid = if phone { grid.max_col_width((ui.available_width() - 180.0).max(80.0)) } else { grid };
+            grid.show(ui, |ui| {
+                fields(ui, d, st);
             });
         });
+    };
+    let sample = |ui: &mut egui::Ui, st: &mut State| {
         ui.vertical(|ui| {
-            preview(ui, d, &from_json(&st.values), vec2(300.0, 225.0));
+            preview(ui, d, &from_json(&st.values), fit(phone, ui, vec2(300.0, 225.0)));
         });
-    });
+    };
+    phone::panes(phone, ui, st, values, sample, phone::beside);
     ui.separator();
     if let Some(e) = &st.error {
         ui.label(RichText::new(e.as_str()).color(Tokens::get().warn));
@@ -691,7 +723,7 @@ fn combo(ui: &mut egui::Ui, id: egui::Id, cur: &Value, options: Vec<(Value, Stri
     out
 }
 
-fn compare_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State, current: &str, overrides: &Map<String, Value>) {
+fn compare_page(phone: bool, ui: &mut egui::Ui, d: &Drawing, st: &mut State, current: &str, overrides: &Map<String, Value>) {
     let mut names: Vec<String> = d.dim_styles.iter().map(|s| s.name.clone()).collect();
     // The current settings can be compared too: the current style with its overrides.
     if !overrides.is_empty() {
@@ -700,7 +732,7 @@ fn compare_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State, current: &str, o
     if !names.contains(&st.selected) {
         st.selected = current.to_string();
     }
-    ui.horizontal(|ui| {
+    row(phone, ui, |ui| {
         let compare_label = ui.label(crate::tl!("Compare"));
         let a = egui::ComboBox::from_id_salt("dimstyle_compare_a").selected_text(st.selected.clone()).show_ui(ui, |ui| {
             for n in &names {
@@ -728,7 +760,9 @@ fn compare_page(ui: &mut egui::Ui, d: &Drawing, st: &mut State, current: &str, o
     let same = st.selected == st.compare_with;
     let rows: Vec<&DimProp> = DIM_PROPS.iter().filter(|p| same || dim_value(p, &a) != dim_value(p, &b)).collect();
     ui.label(if same { crate::tf!("All properties of {style}", style = st.selected) } else { crate::tf!("{count} differences", count = rows.len()) });
-    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+    // LAMB (fork, T784): on a phone the table scrolls sideways, and up and down with the window.
+    let scroll = if phone { egui::ScrollArea::horizontal() } else { egui::ScrollArea::vertical().max_height(300.0) };
+    scroll.show(ui, |ui| {
         egui::Grid::new("dimstyle_compare").num_columns(4).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
             ui.label(RichText::new(crate::tl!("Description")).strong());
             ui.label(RichText::new(crate::tl!("Variable")).strong());

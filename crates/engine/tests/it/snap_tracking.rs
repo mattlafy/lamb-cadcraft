@@ -390,3 +390,45 @@ fn hostile_inputs_never_panic() {
     assert!(polar_angles(1e-9, &[f64::NAN], f64::NAN).len() <= 360);
     assert!(polar_angles(1e-4, &[], 0.0).len() <= 360);
 }
+
+#[test]
+fn extension_from_a_circle_or_arc_runs_through_its_centre() {
+    let edge = |a: f64| Vec2::polar(v(5.0, 5.0), 3.0, a);
+    let diagonal = edge(std::f64::consts::FRAC_PI_4);
+    for (cmd, args) in
+        [("circle", json!({ "center": [5, 5], "radius": 3 })), ("arc", json!({ "center": [5, 5], "radius": 3, "start": 0, "end": 90 }))]
+    {
+        let mut s = session(mode::EXT);
+        s.settings.otrack = false;
+        s.execute(cmd, &args).unwrap();
+        rest(&mut s, diagonal, None);
+        assert_eq!(s.tracking.acquired.iter().map(Acquired::at).collect::<Vec<_>>(), vec![v(5.0, 5.0)], "{cmd}");
+        let t = at(&mut s, v(5.05, 12.0), None).track.expect("a line up from the centre");
+        assert!(t.point.near(v(5.0, 12.0), 1e-9), "{:?}", t.point);
+        assert!(t.paths.iter().all(|p| p.kind == PathKind::Extension && p.name == "Extension" && p.from == v(5.0, 5.0)), "{:?}", t.paths);
+        // Resting on it again, anywhere on the curve, releases it.
+        rest(&mut s, edge(1.0), None);
+        assert!(s.tracking.acquired.is_empty(), "{cmd}");
+        // Without Extension nothing is acquired.
+        setvar(&mut s, "OSMODE", json!(mode::END));
+        rest(&mut s, diagonal, None);
+        assert!(s.tracking.acquired.is_empty(), "{cmd}");
+    }
+}
+
+#[test]
+fn extension_and_object_snap_tracking_acquire_a_centre_once() {
+    // With Center running the edge finds the centre itself; without it, Extension does.
+    for (osmode, name) in [(mode::EXT | mode::CEN, "Center"), (mode::EXT, "Extension")] {
+        let mut s = session(osmode);
+        assert!(s.settings.otrack);
+        s.execute("circle", &json!({ "center": [5, 5], "radius": 3 })).unwrap();
+        rest(&mut s, Vec2::polar(v(5.0, 5.0), 3.0, 0.7), None);
+        assert_eq!(s.tracking.acquired.len(), 1);
+        let t = at(&mut s, v(5.05, 12.0), None).track.expect("a line up from the centre");
+        assert!(t.point.near(v(5.0, 12.0), 1e-9) && t.paths.len() == 1 && t.paths[0].name == name, "{t:?}");
+        // The centre released from the edge, whichever way it was acquired.
+        rest(&mut s, Vec2::polar(v(5.0, 5.0), 3.0, 1.0), None);
+        assert!(s.tracking.acquired.is_empty());
+    }
+}

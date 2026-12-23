@@ -45,7 +45,9 @@
 //! `result = {dryRun: true, steps, created, modified, erased, summary}` (handles; `summary` as TS
 //! `summarizeDiff`). Taking the candidate is `assistant.apply {steps}`. `assistant.ghost {steps?}`
 //! dry-runs `steps` and shows the would-be created and modified entities as the green ghost
-//! overlay (`overlays::halo`); with no steps it clears it. Session UI state, never saved.
+//! overlay (`overlays::halo`), over a red one of the erased entities and the old shapes of the
+//! reshaped ones, answering `{shown, removed}` (green and red counts); with no steps it clears it.
+//! Session UI state, never saved.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -136,6 +138,9 @@ pub(crate) struct DryRun {
     pub created: Vec<(String, Entity)>,
     pub modified: Vec<(String, Entity)>,
     pub erased: Vec<Handle>,
+    /// The shapes that would go, with their view block's name: every erased entity, and every
+    /// modified one as it was if its shape changes. A change of properties only is not here.
+    pub removed: Vec<(String, Entity)>,
 }
 
 impl DryRun {
@@ -164,35 +169,43 @@ pub(crate) fn dry_run(s: &mut Session, steps: &[Value]) -> Result<DryRun> {
     applied?;
     let before = view_entries(&snapshot);
     let after = view_entries(&after);
-    let mut out = DryRun { created: Vec::new(), modified: Vec::new(), erased: Vec::new() };
+    let mut out = DryRun { created: Vec::new(), modified: Vec::new(), erased: Vec::new(), removed: Vec::new() };
     for (h, (block, e)) in &after {
         match before.get(h) {
             None => out.created.push(((*block).to_owned(), (**e).clone())),
-            Some((_, old)) if !Arc::ptr_eq(old, e) && **old != **e => out.modified.push(((*block).to_owned(), (**e).clone())),
+            Some((old_block, old)) if !Arc::ptr_eq(old, e) && **old != **e => {
+                out.modified.push(((*block).to_owned(), (**e).clone()));
+                if old.kind != e.kind {
+                    out.removed.push(((*old_block).to_owned(), (**old).clone()));
+                }
+            }
             Some(_) => {}
         }
     }
-    out.erased = before.keys().filter(|h| !after.contains_key(h)).copied().collect();
+    for (h, (block, e)) in before.iter().filter(|(h, _)| !after.contains_key(h)) {
+        out.erased.push(*h);
+        out.removed.push(((*block).to_owned(), (**e).clone()));
+    }
     Ok(out)
 }
 
-/// `assistant.ghost {steps?}`: dry-runs `steps` and ghosts what they would create or modify;
-/// none or null clears the ghost. A failing script clears it too, and errs.
+/// `assistant.ghost {steps?}`: dry-runs `steps` and ghosts what they would create or modify, and
+/// what they would remove; none or null clears the ghost. A failing script clears it too, and errs.
 pub(crate) fn ghost_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = match p.get("steps") {
         None | Some(Value::Null) => {
             crate::overlays::halo::set_ghost(None);
-            return Ok(json!({ "shown": 0 }));
+            return Ok(json!({ "shown": 0, "removed": 0 }));
         }
         Some(Value::Array(a)) => a.clone(),
         Some(_) => return Err(bad(GHOST_ID, "`steps` must be an array of {command, params}")),
     };
     match dry_run(s, &steps) {
         Ok(d) => {
-            let ghost: Vec<(String, Entity)> = d.created.into_iter().chain(d.modified).collect();
-            let shown = ghost.len();
+            let ghost = crate::overlays::halo::Ghost { removed: d.removed, added: d.created.into_iter().chain(d.modified).collect() };
+            let answer = json!({ "shown": ghost.added.len(), "removed": ghost.removed.len() });
             crate::overlays::halo::set_ghost(Some(ghost));
-            Ok(json!({ "shown": shown }))
+            Ok(answer)
         }
         Err(e) => {
             crate::overlays::halo::set_ghost(None);

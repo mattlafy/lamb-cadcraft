@@ -169,6 +169,79 @@ pub(crate) fn dialog_height(ctx: &egui::Context, frame: &egui::Frame) -> f32 {
     (ctx.content_rect().height() - 2.0 * DIALOG_GAP - frame.total_margin().sum().y).max(0.0)
 }
 
+/// LAMB (fork, T784): a list and the details of what is chosen in it. Off the phone layout `desktop`
+/// places the two ([`beside`], [`columns`]); on a phone the list, as tall as [`list_height`] lets it
+/// be, is above the details, and both have the window's width. Both work on `state`.
+pub(crate) fn panes<S, L, D>(
+    app_is_phone: bool,
+    ui: &mut egui::Ui,
+    state: &mut S,
+    list: L,
+    details: D,
+    desktop: impl FnOnce(&mut egui::Ui, &mut S, L, D),
+) where
+    L: FnOnce(&mut egui::Ui, &mut S),
+    D: FnOnce(&mut egui::Ui, &mut S),
+{
+    if app_is_phone {
+        list(ui, state);
+        ui.add_space(6.0);
+        details(ui, state);
+    } else {
+        desktop(ui, state, list, details);
+    }
+}
+
+/// LAMB (fork, T784): [`panes`] off the phone: the list, then the details' own columns, in one row.
+pub(crate) fn beside<S>(ui: &mut egui::Ui, state: &mut S, list: impl FnOnce(&mut egui::Ui, &mut S), details: impl FnOnce(&mut egui::Ui, &mut S)) {
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| list(ui, state));
+        details(ui, state);
+    });
+}
+
+/// LAMB (fork, T784): [`panes`] off the phone: two columns of one width.
+pub(crate) fn columns<S>(ui: &mut egui::Ui, state: &mut S, list: impl FnOnce(&mut egui::Ui, &mut S), details: impl FnOnce(&mut egui::Ui, &mut S)) {
+    ui.columns(2, |cols| {
+        let [left, right] = cols else { return };
+        list(left, state);
+        details(right, state);
+    });
+}
+
+/// LAMB (fork, T784): how tall a list that scrolls by itself gets: `height`, or a third of a phone's screen.
+pub(crate) fn list_height(app_is_phone: bool, ctx: &egui::Context, height: f32) -> f32 {
+    if app_is_phone { ctx.content_rect().height() / 3.0 } else { height }
+}
+
+/// LAMB (fork, T784): a part of a dialog that scrolls by itself in `scroll`, except on a phone, where
+/// the window scrolls as a whole.
+pub(crate) fn part(app_is_phone: bool, ui: &mut egui::Ui, scroll: egui::ScrollArea, add: impl FnOnce(&mut egui::Ui)) {
+    if app_is_phone {
+        ui.vertical(add);
+    } else {
+        scroll.show(ui, add);
+    }
+}
+
+/// LAMB (fork, T784): the rows of `grid`, each a label and its field; on a phone the field is under its label.
+pub(crate) fn rows(app_is_phone: bool, ui: &mut egui::Ui, grid: egui::Grid, add: impl FnOnce(&mut egui::Ui)) {
+    if app_is_phone {
+        ui.vertical(add);
+    } else {
+        grid.show(ui, add);
+    }
+}
+
+/// LAMB (fork, T784): a column of buttons, or as many beside each other as a phone's screen takes.
+pub(crate) fn buttons(app_is_phone: bool, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    if app_is_phone {
+        ui.horizontal_wrapped(add);
+    } else {
+        ui.vertical(add);
+    }
+}
+
 /// Something to handle at the next [`CadApp::phone_hook`], in the order it came.
 #[derive(Debug)]
 enum Item {

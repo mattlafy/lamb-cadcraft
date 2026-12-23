@@ -555,7 +555,7 @@ impl Interactive for TrimM {
                 kw.push("Undo");
                 Prompt::new(msg, Accept::POINT).kw(&kw)
             }
-            Stage::Edges(_) => Prompt::new("Select objects or", Accept::SELECT).default("select all"),
+            Stage::Edges(_) => Prompt::new("Select objects or", Accept::SELECT).takes_locked().default("select all"),
             Stage::Erase(_) => Prompt::new("Select objects to erase or", Accept::SELECT).default("exit"),
             Stage::Fence(pts) => match pts.last() {
                 None => Prompt::new("Specify first fence point", Accept::POINT),

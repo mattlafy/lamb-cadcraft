@@ -6,9 +6,9 @@
 //! [`HALO_MIN_LW`] wide; CADCraft's renderer is unchanged. An entity in
 //! both draws the attention halo only (the TS rule).
 //!
-//! The assistant's candidate ghost ([`set_ghost`], `assistant.ghost`): clones of the entities a
-//! dry-run script would create or modify, keyed by view block, drawn last, solid in
-//! [`ADDED_COLOR`] (TS `HALO_COLOR.added`).
+//! The assistant's candidate ghost ([`set_ghost`], `assistant.ghost`): clones of the shapes a
+//! dry-run script would remove, in [`REMOVED_COLOR`], then of the entities it would create or
+//! modify, in [`ADDED_COLOR`] (TS `HALO_COLOR`), keyed by view block and drawn last.
 //!
 //! The attention and ghost states are session UI state, never saved; every change bumps
 //! [`cadcraft_render::bump_overlays`], since the drawing's revision doesn't move.
@@ -101,17 +101,26 @@ pub(crate) fn current_hover_blocks() -> Vec<(String, Vec<Handle>)> {
 
 /// TS `HALO_COLOR.added` (`#4caf50`): the assistant candidate ghost.
 pub(crate) const ADDED_COLOR: Rgb = Rgb(0x4c, 0xaf, 0x50);
+/// TS `HALO_COLOR.removed` (`#ff5252`): what the candidate takes away.
+pub(crate) const REMOVED_COLOR: Rgb = Rgb(0xff, 0x52, 0x52);
 const GHOST_TRANSPARENCY: u8 = 40;
 
 /// The candidate ghost: entity clones, each with its view block's name.
-static GHOST: Mutex<Option<Vec<(String, Entity)>>> = Mutex::new(None);
+pub(crate) struct Ghost {
+    /// Erased entities, and the old shapes of the reshaped ones.
+    pub removed: Vec<(String, Entity)>,
+    /// Created entities, and the modified ones as they would be.
+    pub added: Vec<(String, Entity)>,
+}
 
-fn ghost() -> std::sync::MutexGuard<'static, Option<Vec<(String, Entity)>>> {
+static GHOST: Mutex<Option<Ghost>> = Mutex::new(None);
+
+fn ghost() -> std::sync::MutexGuard<'static, Option<Ghost>> {
     GHOST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Ghost these entities (a dry-run candidate), or nothing with `None`.
-pub(crate) fn set_ghost(to: Option<Vec<(String, Entity)>>) {
+/// Ghost this dry-run candidate, or nothing with `None`.
+pub(crate) fn set_ghost(to: Option<Ghost>) {
     *ghost() = to;
     cadcraft_render::bump_overlays();
 }
@@ -156,7 +165,8 @@ fn append(out: &mut DisplayList, src: &DisplayList, color: Option<Rgb>, transpar
 }
 
 /// The halos for `space` when it is a LAMB view's block: the tentative glow first, then the pale
-/// hover halo, then the attention halo when RESOLVE is pointing into this block. Empty anywhere else.
+/// hover halo, then the attention halo when RESOLVE is pointing into this block, then the candidate
+/// ghost, red under green. Empty anywhere else.
 pub(super) fn draw(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
     let mut out = DisplayList { bounds: Bounds2::EMPTY, ..DisplayList::default() };
     let Space::Block(name) = space else { return out };
@@ -181,9 +191,11 @@ pub(super) fn draw(d: &Drawing, space: &Space, opts: &Options) -> DisplayList {
         append(&mut out, &cadcraft_render::build_entities(d, ents, &opts), Some(ATTENTION_COLOR), ATTENTION_TRANSPARENCY);
     }
     if let Some(g) = &*ghost() {
-        let ents: Vec<&Entity> = g.iter().filter(|(b, _)| b == name).map(|(_, e)| e).collect();
-        if !ents.is_empty() {
-            append(&mut out, &cadcraft_render::build_entities(d, ents, &opts), Some(ADDED_COLOR), GHOST_TRANSPARENCY);
+        for (list, color) in [(&g.removed, REMOVED_COLOR), (&g.added, ADDED_COLOR)] {
+            let ents: Vec<&Entity> = list.iter().filter(|(b, _)| b == name).map(|(_, e)| e).collect();
+            if !ents.is_empty() {
+                append(&mut out, &cadcraft_render::build_entities(d, ents, &opts), Some(color), GHOST_TRANSPARENCY);
+            }
         }
     }
     out
@@ -325,7 +337,7 @@ mod tests {
                 { "command": "line", "params": { "points": [[0, 500], [1000, 500]] } },
             ] }),
         )?;
-        assert_eq!(r, json!({ "shown": 2 }));
+        assert_eq!(r, json!({ "shown": 2, "removed": 0 }));
         let g1 = cadcraft_render::overlays_generation();
         assert!(g1 > g0, "generation bumped");
         assert!(green(&s)? >= 2, "ghost prims in ADDED_COLOR");
@@ -338,9 +350,71 @@ mod tests {
         s.execute(crate::assistant::GHOST_ID, &json!({ "steps": [{ "command": "line", "params": { "points": [[0, 0], [10, 0]] } }] }))?;
         assert!(green(&s)? >= 1);
         let g2 = cadcraft_render::overlays_generation();
-        assert_eq!(s.execute(crate::assistant::GHOST_ID, &json!({}))?, json!({ "shown": 0 }));
+        assert_eq!(s.execute(crate::assistant::GHOST_ID, &json!({}))?, json!({ "shown": 0, "removed": 0 }));
         assert!(cadcraft_render::overlays_generation() > g2, "clearing bumps too");
         assert_eq!(green(&s)?, 0, "cleared");
+        Ok(())
+    }
+
+    /// Every shape drawn in `color` in draw order: its handle and its corners, rounded.
+    fn shapes(list: &DisplayList, color: Rgb) -> Vec<(Handle, Vec<[i64; 2]>)> {
+        let round = |p: &DPrim| list.points(p).iter().map(|q| [q.x.round() as i64, q.y.round() as i64]).collect();
+        list.prims.iter().filter(|p| p.color == color).map(|p| (p.handle, round(p))).collect()
+    }
+
+    #[test]
+    fn the_assistant_ghost_draws_what_goes_in_red_under_what_comes_in_green() -> R {
+        let _g = crate::overlays::underlay::tests::lock();
+        set_attention(None);
+        set_ghost(None);
+        set_hover_blocks(Vec::new());
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        let plan = Id(s.execute("lambproject", &json!({}))?["viewId"].as_u64().ok_or("no plan")?);
+        let name = view_block_name(plan);
+        let before: Vec<Handle> = handles(&s, &name)?;
+        s.execute("line", &json!({ "points": [[0, 0], [1000, 0]] }))?;
+        s.execute("line", &json!({ "points": [[0, 500], [1000, 500]] }))?;
+        let new: Vec<Handle> = handles(&s, &name)?.into_iter().filter(|h| !before.contains(h)).collect();
+        let [a, b] = new.as_slice() else { return Err("two lines".into()) };
+        let space = Space::Block(name.clone());
+        s.set_selection(vec![*b]);
+        let (snapshot, undo) = (std::sync::Arc::clone(&s.state()?.doc), s.state()?.undo.len());
+
+        let r = s.execute(
+            crate::assistant::GHOST_ID,
+            &json!({ "steps": [
+                { "command": "erase", "params": { "handles": [a.hex()] } },
+                { "command": "move", "params": { "handles": [b.hex()], "delta": [0, 100] } },
+                { "command": "line", "params": { "points": [[0, 900], [1000, 900]] } },
+            ] }),
+        )?;
+        assert_eq!(r, json!({ "shown": 2, "removed": 2 }));
+        let list = draw(s.doc()?, &space, &Options::default());
+        let mut red = shapes(&list, REMOVED_COLOR);
+        red.sort();
+        assert_eq!(red, [(*a, vec![[0, 0], [1000, 0]]), (*b, vec![[0, 500], [1000, 500]])], "the old places");
+        let mut green: Vec<Vec<[i64; 2]>> = shapes(&list, ADDED_COLOR).into_iter().map(|x| x.1).collect();
+        green.sort();
+        assert_eq!(green, [vec![[0, 600], [1000, 600]], vec![[0, 900], [1000, 900]]], "the new places");
+        let last_red = list.prims.iter().rposition(|p| p.color == REMOVED_COLOR);
+        assert!(last_red < list.prims.iter().position(|p| p.color == ADDED_COLOR), "green on top");
+        assert!(list.prims.iter().all(|p| p.transparency == GHOST_TRANSPARENCY && p.lw >= HALO_MIN_LW));
+        assert!(draw(s.doc()?, &Space::Model, &Options::default()).prims.is_empty(), "only its own block");
+
+        assert!(std::sync::Arc::ptr_eq(&s.state()?.doc, &snapshot), "the drawing is untouched");
+        assert_eq!((s.selection(), s.state()?.undo.len()), (vec![*b], undo), "and so are the selection and Undo");
+        s.execute(crate::assistant::GHOST_ID, &json!({}))?;
+        assert!(draw(s.doc()?, &space, &Options::default()).prims.is_empty(), "cleared");
+
+        s.execute("layer.new", &json!({ "name": "OTHER" }))?;
+        let steps = json!({ "steps": [{ "command": "properties.set", "params": { "handles": [a.hex()], "layer": "OTHER" } }] });
+        assert_eq!(s.execute(crate::assistant::GHOST_ID, &steps)?, json!({ "shown": 1, "removed": 0 }));
+        let list = draw(s.doc()?, &space, &Options::default());
+        assert!(shapes(&list, REMOVED_COLOR).is_empty(), "a layer change removes nothing");
+        assert_eq!(shapes(&list, ADDED_COLOR), [(*a, vec![[0, 0], [1000, 0]])]);
+        set_ghost(None);
         Ok(())
     }
 }

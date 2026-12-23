@@ -142,12 +142,20 @@ type Action = Option<(&'static str, Value)>;
 /// The manager, shown as dialog `name`: `stylesmanager`, or `stylesmanager:<dialog>` when it was
 /// opened from that dialog's plot style table menu ([`open_from`]), which comes back when it closes.
 pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool) {
-    let action = egui::Window::new(crate::tl!("Plot Style Manager"))
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Plot Style Manager"))
         .id(egui::Id::unique("Plot Style Manager"))
         .open(open)
         .default_size(vec2(760., 460.))
-        .resizable(true)
-        .show(ctx, |ui| content(app, ctx, ui, Some(DIALOG_GRID_HEIGHT)))
+        .resizable(true);
+    // LAMB (fork, T784): the table scrolls by itself, so a phone's screen keeps room beside it to scroll the window by.
+    let grid_height = if phone { (0.4 * ctx.content_rect().height()).clamp(100.0, DIALOG_GRID_HEIGHT) } else { DIALOG_GRID_HEIGHT };
+    let action = crate::phone::fit_window(phone, ctx, window)
+        .show(ctx, |ui| {
+            let action = content(app, ctx, ui, Some(grid_height));
+            crate::phone::follow_focus(phone, ui);
+            action
+        })
         .and_then(|r| r.inner)
         .flatten();
     finish(app, ctx, name, open, action);
@@ -297,14 +305,17 @@ fn pop_window(app: &mut CadApp, ctx: &egui::Context) -> Action {
             ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
         }
     };
+    // LAMB (fork, T784): on a phone the window fits its screen and scrolls.
+    let phone = app.phone_layout();
+    let frame = egui::Frame::popup(&ctx.global_style());
     crate::modal::instant(ctx, egui::Id::unique("cc_pstyle_pop")).show(ctx, |ui| {
-        ui.set_width(440.0);
-        match &mut next {
+        ui.set_width(crate::phone::fit_width(phone, ctx, &frame, 440.0));
+        let mut body = |ui: &mut egui::Ui| match &mut next {
             Pop::None => {}
             Pop::New(f) => {
                 ui.label(RichText::new(crate::tl!("New plot style table")).strong());
                 ui.add_space(6.0);
-                egui::Grid::new("pstyle_new_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+                crate::phone::rows(phone, ui, egui::Grid::new("pstyle_new_grid").num_columns(2).spacing(vec2(10.0, 6.0)), |ui| {
                     let l = ui.label(crate::tl!("Name"));
                     let r = ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(240.0).hint_text("studio")).labelled_by(l.id);
                     if !f.focused {
@@ -463,6 +474,15 @@ fn pop_window(app: &mut CadApp, ctx: &egui::Context) -> Action {
                     }
                 });
             }
+        };
+        if phone {
+            let room = crate::phone::dialog_height(ctx, &frame);
+            egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                body(ui);
+                crate::phone::follow_focus(phone, ui);
+            });
+        } else {
+            body(ui);
         }
         if crate::framework::escape_pressed(ui.ctx()) {
             close = true;
@@ -481,6 +501,7 @@ fn content(app: &mut CadApp, ctx: &egui::Context, ui: &mut egui::Ui, grid_height
         ui.label(crate::tl!("Open a drawing first."));
         return None;
     };
+    let phone = app.phone_layout();
     let mut edits = Vec::new();
     // Read the folder again every 2 s while the window is open, so a file added, removed or
     // edited outside CADCraft shows without closing it.
@@ -562,7 +583,8 @@ fn content(app: &mut CadApp, ctx: &egui::Context, ui: &mut egui::Ui, grid_height
         ui.horizontal_wrapped(|ui| {
             let table_label = ui.label(crate::tl!("Plot style table"));
             let shown = format!("{sel}  ({})", source(place));
-            let picker = egui::ComboBox::from_id_salt("pstyle_table").selected_text(shown).width(260.0).show_ui(ui, |ui| {
+            let picker = egui::ComboBox::from_id_salt("pstyle_table").selected_text(shown).width(260.0);
+            let picker = if phone { picker.truncate() } else { picker }.show_ui(ui, |ui| {
                 for (n, w) in &entries {
                     let on = n.eq_ignore_ascii_case(&sel) && *w == place;
                     if ui.selectable_label(on, format!("{n}  ({})", source(w))).clicked() {
@@ -606,7 +628,7 @@ fn content(app: &mut CadApp, ctx: &egui::Context, ui: &mut egui::Ui, grid_height
             }
         });
         if let Some((name, current, show)) = &layout {
-            ui.horizontal(|ui| {
+            crate::dialogs::row(phone, ui, |ui| {
                 ui.label(
                     RichText::new(crate::tf!(
                         "Layout {name}: {table}",
@@ -625,7 +647,7 @@ fn content(app: &mut CadApp, ctx: &egui::Context, ui: &mut egui::Ui, grid_height
             });
         }
         if let Some(current) = &model_table {
-            ui.horizontal(|ui| {
+            crate::dialogs::row(phone, ui, |ui| {
                 ui.label(
                     RichText::new(crate::tf!("Model: {table}", table = if current.is_empty() { crate::i18n::t("None") } else { current.as_str() }))
                         .color(t.text_dim),
