@@ -1194,6 +1194,109 @@ mod tests {
         assert_eq!(keys, vec![(F6, "ucsalign", true)]);
     }
 
+    /// LAMB (fork): the ordinary menus with LAMB's second entries in them (LAMB T773).
+    #[test]
+    fn lamb_commands_also_sit_in_the_ordinary_menus() {
+        use cadcraft_ui_egui::menus::{Entry, tree, tree_of};
+        type Tree = Vec<(String, Vec<Entry>)>;
+        assert!(lamb_cadcraft::commands::install_app().is_ok());
+        let ours: Vec<&str> = lamb_cadcraft::commands::commands().iter().map(|c| c.id).collect();
+        let app = cadcraft_ui_egui::CadApp::new(cadcraft_engine::Session::new(), cadcraft_ui_egui::Services::default());
+        /// Every item as (menu path, id, label), in menu order.
+        fn flat(path: &[String], es: &[Entry], out: &mut Vec<(Vec<String>, String, String)>) {
+            for e in es {
+                match e {
+                    Entry::Item { label, id, .. } => out.push((path.to_vec(), id.clone(), label.clone())),
+                    Entry::Sub { label, children } => flat(&[path, std::slice::from_ref(label)].concat(), children, out),
+                }
+            }
+        }
+        let items = |t: Tree| {
+            let mut out = Vec::new();
+            for (top, es) in t {
+                flat(&[top], &es, &mut out);
+            }
+            out
+        };
+        let all = items(tree(&app));
+        let table: &[(&[&str], &[&str])] = &[
+            (&["File", "Sheet Set"], &["sheetset", "sheetorder", "issue"]),
+            (
+                &["Insert", "Views"],
+                &[
+                    "makeview",
+                    "newplan",
+                    "newoffsetplan",
+                    "newplanline",
+                    "newsectionline",
+                    "newelevationline",
+                    "newoffsetsection",
+                    "newoffsetelevation",
+                    "newdetail",
+                    "duplicateview",
+                ],
+            ),
+            (&["Insert", "Sheets"], &["detailsheets", "enlargedsheet", "titleblock", "sheetsize"]),
+            (&["Insert", "Schedules"], &["bomtable", "openingschedule", "roomschedule", "walltypes"]),
+            (
+                &["View", "Building Views"],
+                &[
+                    "editview",
+                    "viewprops",
+                    "hideview",
+                    "unhideview",
+                    "placeview",
+                    "refpane",
+                    "panelock",
+                    "underlay",
+                    "viewhole",
+                    "ghosthide",
+                    "ghostshow",
+                    "showlinks",
+                ],
+            ),
+            (&["Format", "Levels & Cut Lines"], &["level", "levelline", "cutline", "gridname"]),
+            (&["Format", "Layer Tools"], &["layerrole", "layerhatch", "layerhatches", "layerfills"]),
+            (&["Tools", "Drafting Aids"], &["ucsalign", "detailsnap"]),
+            (&["Tools", "Drawing Check"], &["resolve", "wallconflicts", "detailtags"]),
+            (&["Draw", "Walls & Framing"], &["assemblyplan", "assemblyview", "wallrun", "studgrid"]),
+            (&["Draw", "Details"], &["detailtag", "detailref", "detaillibrary", "detailsave"]),
+            (&["Dimension"], &["autodim"]),
+            (&["Draw", "Text"], &["generalnote", "detailnotes", "room", "walltags", "revdelta"]),
+            (&["Modify", "Linked Lines"], &["link", "unlink", "setrole", "accept"]),
+            (&["Modify", "Walls & Details"], &["wallfit", "studmove", "detailflip", "repeat"]),
+            (&["Tools"], &["lambproject"]),
+        ];
+        for (path, ids) in table {
+            let mut got: Vec<&str> = all.iter().filter(|(p, id, _)| p == path && ours.contains(&id.as_str())).map(|(_, id, _)| id.as_str()).collect();
+            let mut want = ids.to_vec();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "{path:?}");
+        }
+        // Nothing of ours is in an ordinary menu the table lacks.
+        let outside = all.iter().filter(|(p, id, _)| p.first().is_some_and(|t| t != "LAMB") && ours.contains(&id.as_str())).count();
+        assert_eq!(outside, table.iter().map(|(_, ids)| ids.len()).sum::<usize>());
+
+        // The standard items are those of a tree without LAMB, in the same order, and in each menu
+        // that takes one of ours the standard commands come first.
+        let plain = items(tree_of(&app, cadcraft_engine::command_specs().iter().filter(|c| !ours.contains(&c.id))));
+        let standard: Vec<_> = all.iter().filter(|(_, id, _)| !ours.contains(&id.as_str())).cloned().collect();
+        assert_eq!(standard, plain);
+        for (path, _) in table {
+            let here: Vec<&str> = all.iter().filter(|(p, _, _)| p == path).map(|(_, id, _)| id.as_str()).collect();
+            let first = here.iter().position(|id| ours.contains(id));
+            let last = here.iter().rposition(|id| !ours.contains(id) && !id.starts_with("ui."));
+            assert!(last < first, "{path:?}: {here:?}");
+        }
+
+        // One label, one command, in every submenu that holds one of ours.
+        for (path, id, label) in all.iter().filter(|(_, id, _)| ours.contains(&id.as_str())) {
+            let same = all.iter().filter(|(p, _, l)| p == path && l == label).count();
+            assert_eq!(same, 1, "{path:?} ▸ {label} ({id})");
+        }
+    }
+
     #[test]
     fn save_dialog_offers_dwg_with_the_drawing_format_first() {
         let first = |name: &str| filters_for_save(name)[0].1;

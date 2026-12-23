@@ -881,11 +881,31 @@ const MENU_LINKS: &[&str] = &["LAMB", "Links", ""];
 const MENU_DETAILS: &[&str] = &["LAMB", "Details", ""];
 const MENU_WALLS: &[&str] = &["LAMB", "Walls & Framing", ""];
 const MENU_ROLES: &[&str] = &["LAMB", "Line Roles", ""];
+const MENU_SHEETS: &[&str] = &["LAMB", "Sheets", ""];
+const MENU_NOTES: &[&str] = &["LAMB", "Schedules & Notes", ""];
+
+/// Each menu command's second place: the ordinary menu a drafter would look in (LAMB T773).
+const ALSO_SHEET_SET: &[&str] = &["File", "Sheet Set", ""];
+const ALSO_INSERT_VIEWS: &[&str] = &["Insert", "Views", ""];
+const ALSO_INSERT_SHEETS: &[&str] = &["Insert", "Sheets", ""];
+const ALSO_INSERT_SCHEDULES: &[&str] = &["Insert", "Schedules", ""];
+const ALSO_BUILDING_VIEWS: &[&str] = &["View", "Building Views", ""];
+const ALSO_LEVEL_LINES: &[&str] = &["Format", "Levels & Cut Lines", ""];
+const ALSO_LAYER_TOOLS: &[&str] = &["Format", "Layer Tools", ""];
+const ALSO_DRAFTING_AIDS: &[&str] = &["Tools", "Drafting Aids", ""];
+const ALSO_DRAWING_CHECK: &[&str] = &["Tools", "Drawing Check", ""];
+const ALSO_DRAW_WALLS: &[&str] = &["Draw", "Walls & Framing", ""];
+const ALSO_DRAW_DETAILS: &[&str] = &["Draw", "Details", ""];
+const ALSO_DIMENSION: &[&str] = &["Dimension", ""];
+const ALSO_DRAW_TEXT: &[&str] = &["Draw", "Text", ""];
+const ALSO_LINKED_LINES: &[&str] = &["Modify", "Linked Lines", ""];
+const ALSO_MODIFY_WALLS: &[&str] = &["Modify", "Walls & Details", ""];
+const ALSO_TOOLS: &[&str] = &["Tools", ""];
 
 /// The LAMB commands, for `register_command_provider`.
 pub fn commands() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new("lambproject", "Start Project", lambproject).menu(MENU_PROJECT),
+        CommandSpec::new("lambproject", "Start Project", lambproject).menu(MENU_PROJECT).also(ALSO_TOOLS),
         CommandSpec::new("dxfimport", "Import DXF as View", crate::dxfimport::dxfimport)
             .params("{path | data: base64, fileName?, name?, unitScale?} → {viewId, imported, skipped: {TYPE: n}}")
             .interactive(crate::dxfimport::dxfimport_machine),
@@ -893,133 +913,180 @@ pub fn commands() -> Vec<CommandSpec> {
             .alias(&["mkv"])
             .params("{handles: [hex], viewId?, name?} → {viewId, moved}")
             .menu(MENU_PROJECT)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(crate::makeview::makeview_machine),
-        CommandSpec::new("newplan", "New Plan", newplan).alias(&["npl"]).params("{name}").menu(MENU_NEW_VIEW).interactive(newviews::newplan_machine),
+        CommandSpec::new("newplan", "New Plan", newplan).alias(&["npl"]).params("{name}").menu(MENU_NEW_VIEW).also(ALSO_INSERT_VIEWS).interactive(newviews::newplan_machine),
         CommandSpec::new("newoffsetplan", "New Offset Plan", newviews::newoffsetplan)
             .alias(&["np"])
             .params("{mode: \"offset\"|\"height\", fromViewId, floorToFloorMm | floorElevationMm, name?, cutHeightMm?, inferLines?}")
             .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(newviews::newoffsetplan_machine),
         CommandSpec::new("newplanline", "Plan Here", newviews::newplanline)
             .alias(&["npln"])
             .params("{fromVerticalViewId, localPoint:{x,y}, name?, cutHeightMm?, inferLines?}")
             .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(newviews::newplanline_machine),
         CommandSpec::new("newsectionline", "New Section Line", newsectionline)
             .alias(&["nsl"])
             .params("{name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}")
             .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(newsectionline_machine),
         CommandSpec::new("newelevationline", "New Elevation Line", newelevationline)
             .alias(&["nel"])
             .params("{name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}")
             .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(newelevationline_machine),
         CommandSpec::new("newoffsetsection", "New Offset Section", crate::offsetviews::newoffsetsection)
             .alias(&["nos"])
             .params("{fromViewId, offsetMm, name?, inferLines?}")
             .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(crate::offsetviews::newoffsetsection_machine),
         CommandSpec::new("newoffsetelevation", "New Offset Elevation", crate::offsetviews::newoffsetelevation)
             .alias(&["noe"])
             .params("{fromViewId, offsetMm, name?, inferLines?}")
             .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(crate::offsetviews::newoffsetelevation_machine),
-        CommandSpec::new("newdetail", "New Detail", newdetail).params("{name, cutDirection?}").menu(MENU_NEW_VIEW).interactive(newdetail_machine),
+        CommandSpec::new("newdetail", "New Detail", newdetail).params("{name, cutDirection?}").menu(MENU_NEW_VIEW).also(ALSO_INSERT_VIEWS).interactive(newdetail_machine),
         CommandSpec::new("duplicateview", "Duplicate View", crate::viewlife::duplicateview)
             .params("{viewId?, name?}")
             .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
             .interactive(crate::viewlife::duplicateview_machine),
         CommandSpec::new("newsheet", "New Sheet", newsheet).alias(&["nsh"]).params("{name, viewIds?, assemblyIds?}").interactive(newsheet_machine),
         CommandSpec::new("detailsheets", "Detail Sheets", crate::detailsheets::detailsheets)
             .alias(&["dsh"])
             .params("{prefix?, perSheet?}")
+            .menu(MENU_SHEETS)
+            .also(ALSO_INSERT_SHEETS)
             .interactive(crate::detailsheets::detailsheets_machine),
-        CommandSpec::new("sheetset", "Sheet Set", crate::sheetset::sheetset).alias(&["sset"]).params("{pdf?}"),
+        CommandSpec::new("sheetset", "Sheet Set", crate::sheetset::sheetset).alias(&["sset"]).params("{pdf?}").menu(MENU_SHEETS).also(ALSO_SHEET_SET),
         CommandSpec::new("sheetorder", "Sheet Order", crate::sheetset::sheetorder)
             .alias(&["sord"])
             .params("{layout, step?, before?, after?} → {order, message}")
+            .menu(MENU_SHEETS)
+            .also(ALSO_SHEET_SET)
             .interactive(crate::sheetset::sheetorder_machine),
         CommandSpec::new("enlargedsheet", "Enlarged Sheet", crate::sheetset::enlargedsheet)
             .alias(&["esheet"])
             .params("{viewId, from, to, scale?, show?} → {layout, viewId, scale, show, viewport, message}")
+            .menu(MENU_SHEETS)
+            .also(ALSO_INSERT_SHEETS)
             .interactive(crate::sheetset::enlargedsheet_machine),
-        CommandSpec::new("autodim", "Dimension Plan", crate::autodim::autodim)
-            .alias(&["adim"])
-            .params("{view?, off?, interior?, locate?} → {view, dimensions, interior, locate, message}")
-            .interactive(crate::autodim::autodim_machine),
-        CommandSpec::new("layerhatch", "Layer Hatch", crate::layerhatch::layerhatch)
-            .alias(&["lhatch"])
-            .params("{layer, pattern?, scale?, angle?, transparency?, off?} → {layer, hatch, message}")
-            .interactive(crate::layerhatch::layerhatch_machine),
-        CommandSpec::new("layerhatches", "Layer Hatches", crate::layerhatch::layerhatches)
-            .alias(&["lhs"])
-            .params("{view?, on} → {view, on, fills, message}")
-            .interactive(crate::layerhatch::layerhatches_machine),
-        CommandSpec::new("layerfills", "Layer Fills", crate::layerhatch::layerfills)
-            .params("{view?} → {view, on, fills: [{layer, pattern, loop, holes}]}")
-            .noundo(),
-        CommandSpec::new("detailnotes", "Detail Notes", crate::detailnotes::detailnotes)
-            .alias(&["dnote"])
-            .params("{viewId?, off?} → {viewId, notes, message}")
-            .interactive(crate::detailnotes::detailnotes_machine),
         CommandSpec::new("sheetsize", "Sheet Size", crate::sheetset::sheetsize)
             .alias(&["ssize"])
             .params("{paper} → {paper, widthMm, heightMm, message}")
+            .menu(MENU_SHEETS)
+            .also(ALSO_INSERT_SHEETS)
             .interactive(crate::sheetset::sheetsize_machine),
         CommandSpec::new("titleblock", "Title Block", crate::titleblock::titleblock)
             .alias(&["tblock"])
             .params("{project?, client?, address?, drawnBy?, date?, north?} → {project, client, address, drawnBy, date, north}")
+            .menu(MENU_SHEETS)
+            .also(ALSO_INSERT_SHEETS)
             .interactive(crate::titleblock::titleblock_machine),
         CommandSpec::new("issue", "Issue", crate::titleblock::issue)
             .alias(&["iss"])
             .params("{description, date?, revision?, sheets?} | {remove} → {issues, message}")
+            .menu(MENU_SHEETS)
+            .also(ALSO_SHEET_SET)
             .interactive(crate::titleblock::issue_machine),
-        CommandSpec::new("revdelta", "Revision Delta", crate::titleblock::revdelta)
-            .alias(&["rdelta"])
-            .params("{issue, at, layout?} → {issue, layout, handle, message}")
-            .interactive(crate::titleblock::revdelta_machine),
-        CommandSpec::new("generalnote", "General Note", crate::titleblock::generalnote)
-            .alias(&["gnote"])
-            .params("{text} | {remove} | {text, at} → {notes, message}")
-            .interactive(crate::titleblock::generalnote_machine),
         CommandSpec::new("bomtable", "Framing BOM", crate::bom::bomtable)
             .alias(&["bom"])
             .params("{layout?, at?}")
+            .menu(MENU_NOTES)
+            .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::bom::bomtable_machine),
         CommandSpec::new("openingschedule", "Opening Schedule", crate::schedule::openingschedule)
             .alias(&["osch"])
             .params("{layout?, at?}")
+            .menu(MENU_NOTES)
+            .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::schedule::openingschedule_machine),
         CommandSpec::new("room", "Room", crate::rooms::room)
             .alias(&["rm"])
             .params("{viewId?, at, name, number?} → {id, name, number, area_m2, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DRAW_TEXT)
             .interactive(crate::rooms::room_machine),
         CommandSpec::new("roomschedule", "Room Schedule", crate::rooms::roomschedule)
             .alias(&["rsch"])
             .params("{layout?, at?} → {layout, handle, rows: [{number, name, level, area_m2}], message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::rooms::roomschedule_machine),
         CommandSpec::new("walltypes", "Wall Types", crate::walltypes::walltypes)
             .alias(&["wtype"])
             .params("{layout?, at?} → {layout, handle, rows: [{mark, detail, buildUp, thicknessMm, repeats, usedIn}], message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::walltypes::walltypes_machine),
         CommandSpec::new("walltags", "Wall Tags", crate::walltypes::walltags)
             .alias(&["wtag"])
             .params("{viewId?, off?} → {viewId, tags, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DRAW_TEXT)
             .interactive(crate::walltypes::walltags_machine),
+        CommandSpec::new("generalnote", "General Note", crate::titleblock::generalnote)
+            .alias(&["gnote"])
+            .params("{text} | {remove} | {text, at} → {notes, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DRAW_TEXT)
+            .interactive(crate::titleblock::generalnote_machine),
+        CommandSpec::new("detailnotes", "Detail Notes", crate::detailnotes::detailnotes)
+            .alias(&["dnote"])
+            .params("{viewId?, off?} → {viewId, notes, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DRAW_TEXT)
+            .interactive(crate::detailnotes::detailnotes_machine),
+        CommandSpec::new("revdelta", "Revision Delta", crate::titleblock::revdelta)
+            .alias(&["rdelta"])
+            .params("{issue, at, layout?} → {issue, layout, handle, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DRAW_TEXT)
+            .interactive(crate::titleblock::revdelta_machine),
+        CommandSpec::new("autodim", "Dimension Plan", crate::autodim::autodim)
+            .alias(&["adim"])
+            .params("{view?, off?, interior?, locate?} → {view, dimensions, interior, locate, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DIMENSION)
+            .interactive(crate::autodim::autodim_machine),
+        CommandSpec::new("layerhatch", "Layer Hatch", crate::layerhatch::layerhatch)
+            .alias(&["lhatch"])
+            .params("{layer, pattern?, scale?, angle?, transparency?, off?} → {layer, hatch, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_LAYER_TOOLS)
+            .interactive(crate::layerhatch::layerhatch_machine),
+        CommandSpec::new("layerhatches", "Layer Hatches", crate::layerhatch::layerhatches)
+            .alias(&["lhs"])
+            .params("{view?, on} → {view, on, fills, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_LAYER_TOOLS)
+            .interactive(crate::layerhatch::layerhatches_machine),
+        CommandSpec::new("layerfills", "Layer Fills", crate::layerhatch::layerfills)
+            .params("{view?} → {view, on, fills: [{layer, pattern, loop, holes}]}")
+            .noundo().menu(MENU_NOTES).also(ALSO_LAYER_TOOLS),
         CommandSpec::new("vpview", "Viewport View", vpview).params("{handle, viewId | null} → {handle, viewId}"),
-        CommandSpec::new("editview", "Edit View", editview).params("{viewId?}").noundo().menu(MENU_VIEW_SETUP).interactive(editview_machine),
+        CommandSpec::new("editview", "Edit View", editview).params("{viewId?}").noundo().menu(MENU_VIEW_SETUP).also(ALSO_BUILDING_VIEWS).interactive(editview_machine),
         CommandSpec::new("viewprops", "View Properties", crate::viewprops::viewprops)
             .params("{mode: rename|cutElevation|intent|flip|cutOffset, viewId, name | cutElevation | intent: section|elevation | flipped | offsetMm}")
             .menu(MENU_VIEW_SETUP)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::viewprops::viewprops_machine),
         CommandSpec::new("hideview", "Hide View", crate::hideview::hideview)
             .params("{viewId?} → {droppedLinks}")
             .menu(MENU_VIEW_SETUP)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::hideview::hideview_machine),
         CommandSpec::new("unhideview", "Unhide View", crate::hideview::unhideview)
             .params("{viewId} → {restoredLinks, droppedLinks}")
             .menu(MENU_VIEW_SETUP)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::hideview::unhideview_machine),
         CommandSpec::new("unplaceview", "Unplace View", crate::viewlife::unplaceview)
             .params("{viewId?}")
@@ -1027,46 +1094,54 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("level", "Level", crate::viewlife::level)
             .params("{mode: \"create\", name, floorElevationMm, order?} | {mode: \"rename\", levelId, name} | {mode: \"elevation\", levelId, floorElevationMm}")
             .menu(MENU_LEVELS)
+            .also(ALSO_LEVEL_LINES)
             .interactive(crate::viewlife::level_machine),
         CommandSpec::new("levelline", "Level Line", crate::levellinecmd::levelline)
             .alias(&["lvl"])
             .params("{levelId, elevation}")
             .menu(MENU_LEVELS)
+            .also(ALSO_LEVEL_LINES)
             .interactive(crate::levellinecmd::levelline_machine),
         CommandSpec::new("cutline", "Cut Line", crate::cutlinecmd::cutline)
             .alias(&["cl"])
             .params("{planViewId, elevation} | {viewId, offsetMm}")
             .menu(MENU_LEVELS)
+            .also(ALSO_LEVEL_LINES)
             .interactive(crate::cutlinecmd::cutline_machine),
         CommandSpec::new("viewhole", "View Hole", crate::holes::viewhole)
             .alias(&["vhole"])
             .params("{boundary?, source?, remove?: bool} → {holes} | {boundary, source, sourceName}")
             .menu(MENU_LEVELS)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::holes::viewhole_machine),
         CommandSpec::new("gridname", "Grid Name", crate::gridname::gridname)
             .alias(&["gn"])
             .params("{viewId?, entityId, segmentIndex, name} | {grid, name} → {grid, name, message}")
             .menu(MENU_LEVELS)
+            .also(ALSO_LEVEL_LINES)
             .interactive(crate::gridname::gridname_machine),
         CommandSpec::new("refpane", "Reference Pane", crate::refpane::refpane)
             .params("{on?: bool, viewId?}")
             .noundo()
             .menu(MENU_DISPLAY)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::refpane::refpane_machine),
         CommandSpec::new("underlay", "Underlay", crate::overlays::underlay::underlay)
             .params("{viewId?}")
             .noundo()
             .menu(MENU_DISPLAY)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::overlays::underlay::underlay_machine),
         CommandSpec::new("detailsnap", "Detail Snaps", crate::overlays::underlay::detailsnap)
             .params("{on?: bool}")
             .noundo()
             .menu(MENU_DISPLAY)
+            .also(ALSO_DRAFTING_AIDS)
             .interactive(crate::overlays::underlay::detailsnap_machine),
-        CommandSpec::new("panelock", "Pane Lock", panelock).params("{on?: bool}").noundo().menu(MENU_DISPLAY),
-        CommandSpec::new("ucsalign", "UCS Align", ucsalign).params("{on?: bool}").key("F6").noundo().transparent().menu(MENU_DISPLAY),
-        CommandSpec::new("ghosthide", "Ghost Hide", ghosthide).params("{}").noundo().menu(MENU_DISPLAY),
-        CommandSpec::new("ghostshow", "Ghost Show", ghostshow).params("{}").noundo().menu(MENU_DISPLAY),
+        CommandSpec::new("panelock", "Pane Lock", panelock).params("{on?: bool}").noundo().menu(MENU_DISPLAY).also(ALSO_BUILDING_VIEWS),
+        CommandSpec::new("ucsalign", "UCS Align", ucsalign).params("{on?: bool}").key("F6").noundo().transparent().menu(MENU_DISPLAY).also(ALSO_DRAFTING_AIDS),
+        CommandSpec::new("ghosthide", "Ghost Hide", ghosthide).params("{}").noundo().menu(MENU_DISPLAY).also(ALSO_BUILDING_VIEWS),
+        CommandSpec::new("ghostshow", "Ghost Show", ghostshow).params("{}").noundo().menu(MENU_DISPLAY).also(ALSO_BUILDING_VIEWS),
         // The typed/menu forms are outside undo; each link or unlink they make is its own step,
         // recorded by the `.apply` spec they run through (see `crate::linkcmds`).
         CommandSpec::new("link", "Link", link_json)
@@ -1074,43 +1149,51 @@ pub fn commands() -> Vec<CommandSpec> {
             .params("{a:{entityId, segmentIndex, segmentParam}, b:{…}}")
             .noundo()
             .menu(MENU_LINKS)
+            .also(ALSO_LINKED_LINES)
             .interactive(crate::linkcmds::link_machine),
         CommandSpec::new("unlink", "Unlink", unlink_json)
             .alias(&["ulk"])
             .params("{linkId}")
             .noundo()
             .menu(MENU_LINKS)
+            .also(ALSO_LINKED_LINES)
             .interactive(crate::linkcmds::unlink_machine),
         CommandSpec::new("showlinks", "Show Links", crate::querycmds::showlinks)
             .alias(&["sl"])
             .params("{handle?}")
             .noundo()
             .menu(MENU_LINKS)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::querycmds::showlinks_machine),
         CommandSpec::new("detailtag", "Detail Tag", crate::detailtags::detailtag)
             .alias(&["dtag"])
             .params("{detailViewId | library: a saved detail's path, corner?: bool, flip?: bool, tip:{x,y}, bubble:{x,y}}")
             .menu(MENU_DETAILS)
+            .also(ALSO_DRAW_DETAILS)
             .interactive(crate::detailtags::detailtag_machine),
-        CommandSpec::new("detailtags", "Detail Tags Report", crate::detailtags::detailtags).params("{viewId?}").noundo().menu(MENU_DETAILS),
+        CommandSpec::new("detailtags", "Detail Tags Report", crate::detailtags::detailtags).params("{viewId?}").noundo().menu(MENU_DETAILS).also(ALSO_DRAWING_CHECK),
         CommandSpec::new("detailref", "Detail Reference", crate::detailref::detailref)
             .params("{handle?, kind?: exterior_face|interior_face|structural_centre|grid}")
             .menu(MENU_DETAILS)
+            .also(ALSO_DRAW_DETAILS)
             .interactive(crate::detailref::detailref_machine),
-        CommandSpec::new("repeat", "Repeat", crate::repeats::repeat).params("{dimension?, handles?: [handle], copies?: [handle]}").menu(MENU_DETAILS).interactive(crate::repeats::repeat_machine),
+        CommandSpec::new("repeat", "Repeat", crate::repeats::repeat).params("{dimension?, handles?: [handle], copies?: [handle]}").menu(MENU_DETAILS).also(ALSO_MODIFY_WALLS).interactive(crate::repeats::repeat_machine),
         CommandSpec::new("detailflip", "Detail Flip", crate::detailtags::detailflip)
             .params("{handle} → {handle, flip}")
             .menu(MENU_DETAILS)
+            .also(ALSO_MODIFY_WALLS)
             .interactive(crate::detailtags::detailflip_machine),
         CommandSpec::new("detailsave", "Save Detail", crate::detaillib::detailsave)
             .params("{viewId?, to?: project|company, type?: folder name, overwrite?: bool} → {path, name, type}")
             .noundo()
             .menu(MENU_DETAILS)
+            .also(ALSO_DRAW_DETAILS)
             .interactive(crate::detaillib::detailsave_machine),
         CommandSpec::new("detaillibrary", "Detail Library", crate::detaillib::detaillibrary)
             .params("{company?: folder path|null} → {project, company, details: [{name, direction, type, path, library}]}")
             .noundo()
             .menu(MENU_DETAILS)
+            .also(ALSO_DRAW_DETAILS)
             .interactive(crate::detaillib::detaillibrary_machine),
         CommandSpec::new("outsidepoint", "Outside Point", crate::outside::outsidepoint)
             .params("{point:{x,y}}")
@@ -1118,54 +1201,65 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("assemblyplan", "Assembly Plan", crate::assembly::assemblyplan)
             .params("{viewId, mitre?: bool}")
             .menu(MENU_WALLS)
+            .also(ALSO_DRAW_WALLS)
             .interactive(crate::assembly::assemblyplan_machine),
         CommandSpec::new("assemblyview", "Assembly View", crate::asmview::assemblyview)
             .alias(&["asv"])
             .params("{viewId?} → {block}")
             .noundo()
             .menu(MENU_WALLS)
+            .also(ALSO_DRAW_WALLS)
             .interactive(crate::asmview::assemblyview_machine),
         CommandSpec::new("wallrun", "Wall Run", crate::wallrun::wallrun)
             .params("{viewId, point}")
             .noundo()
             .menu(MENU_WALLS)
+            .also(ALSO_DRAW_WALLS)
             .interactive(crate::wallrun::wallrun_machine),
         CommandSpec::new("wallfit", "Wall Fit", crate::wallfit::wallfit)
             .params("{viewId, runs?: [index], hold?: reference|exterior|interior|centre}")
             .menu(MENU_WALLS)
+            .also(ALSO_MODIFY_WALLS)
             .interactive(crate::wallfit::wallfit_machine),
         CommandSpec::new("wallconflicts", "Wall Conflicts", crate::assembly::wallconflicts)
             .params("{viewId}")
             .noundo()
             .menu(MENU_WALLS)
+            .also(ALSO_DRAWING_CHECK)
             .interactive(crate::assembly::wallconflicts_machine),
         CommandSpec::new("studgrid", "Stud Grid", crate::studgrid::studgrid)
             .params("{point:{x,y}, pitch?: mm} → {handle, pitch}")
             .menu(MENU_WALLS)
+            .also(ALSO_DRAW_WALLS)
             .interactive(crate::studgrid::studgrid_machine),
         CommandSpec::new("studmove", "Move Stud", crate::studgrid::studmove)
             .alias(&["smv"])
             .params("{point:{x,y}} → {handle}")
             .menu(MENU_WALLS)
+            .also(ALSO_MODIFY_WALLS)
             .interactive(crate::studgrid::studmove_machine),
         CommandSpec::new("resolve", "Review Issues", crate::resolvecmd::resolve)
             .alias(&["res"])
             .params("{}")
             .noundo()
             .menu(MENU_WALLS)
+            .also(ALSO_DRAWING_CHECK)
             .interactive(crate::resolvecmd::resolve_machine),
         CommandSpec::new("setrole", "Set Role", crate::entitycmds::setrole)
             .params("{handles?, role: cut|seen|datum|view_clip|annotation|reference|bylayer}")
             .menu(MENU_ROLES)
+            .also(ALSO_LINKED_LINES)
             .interactive(crate::entitycmds::setrole_machine),
         CommandSpec::new("layerrole", "Layer Default Role", crate::entitycmds::layerrole)
             .params("{layer, role: cut|seen|datum|view_clip|annotation|reference}")
             .menu(MENU_ROLES)
+            .also(ALSO_LAYER_TOOLS)
             .interactive(crate::entitycmds::layerrole_machine),
         CommandSpec::new("accept", "Accept AI Line", crate::entitycmds::accept)
             .alias(&["acc"])
             .params("{handles?}")
             .menu(MENU_ROLES)
+            .also(ALSO_LINKED_LINES)
             .interactive(crate::entitycmds::accept_machine),
         CommandSpec::new("link.apply", "Link", link).params("{a:{entityId, segmentIndex, segmentParam}, b:{…}}"),
         CommandSpec::new("unlink.apply", "Unlink", unlink).params("{linkId}"),
@@ -1192,6 +1286,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .alias(&["pv"])
             .params("{viewId, kind: \"plan\", levelId, cutElevation, transform} | {viewId, kind: \"vertical\", cutLine, hostViewId, transform, intent?}")
             .menu(MENU_VIEW_SETUP)
+            .also(ALSO_BUILDING_VIEWS)
             .interactive(crate::viewlife::placeview_machine),
     ]
 }
@@ -1234,7 +1329,7 @@ mod tests {
     #[test]
     fn the_lamb_menu_groups_every_command_by_task() -> R {
         install_app()?;
-        let groups: [(&str, &[&str]); 9] = [
+        let groups: [(&str, &[&str]); 11] = [
             ("Project", &["lambproject", "makeview"]),
             (
                 "New View",
@@ -1257,6 +1352,25 @@ mod tests {
             ("Details", &["detailtag", "detailtags", "detailref", "repeat", "detailflip", "detailsave", "detaillibrary"]),
             ("Walls & Framing", &["assemblyplan", "assemblyview", "wallrun", "wallfit", "wallconflicts", "studgrid", "studmove", "resolve"]),
             ("Line Roles", &["setrole", "layerrole", "accept"]),
+            ("Sheets", &["detailsheets", "sheetset", "sheetorder", "enlargedsheet", "sheetsize", "titleblock", "issue"]),
+            (
+                "Schedules & Notes",
+                &[
+                    "bomtable",
+                    "openingschedule",
+                    "room",
+                    "roomschedule",
+                    "walltypes",
+                    "walltags",
+                    "generalnote",
+                    "detailnotes",
+                    "revdelta",
+                    "autodim",
+                    "layerhatch",
+                    "layerhatches",
+                    "layerfills",
+                ],
+            ),
         ];
         let ours: Vec<&str> = commands().iter().map(|c| c.id).collect();
         let specs: Vec<_> = command_specs().iter().filter(|c| ours.contains(&c.id)).collect();
@@ -1272,11 +1386,22 @@ mod tests {
         assert!(specs.iter().all(|c| c.menu.first() != Some(&"View")), "View ▸ LAMB is gone");
         for id in ["lambopen", "lambsave", "newsheet", "unplaceview", "dxfimport"] {
             let c = command_specs().iter().find(|c| c.id == id).ok_or(id)?;
-            assert!(c.menu.is_empty(), "{id} is typed only");
             assert!(c.interactive.is_some(), "{id}");
         }
+        // Every command is typed only, or has a place under LAMB and one in an ordinary menu.
+        // Ids with a dot (`link.apply`, `assistant.start`) are run by other code, never by hand.
+        let typed = ["lambopen", "lambsave", "newsheet", "unplaceview", "dxfimport", "outsidepoint", "vpview", "query", "assemblysource"];
+        for c in &specs {
+            if typed.contains(&c.id) || c.id.contains('.') {
+                assert!(c.menu.is_empty() && c.also.is_empty(), "{} is typed only", c.id);
+            } else {
+                assert_eq!(c.menu.first(), Some(&"LAMB"), "{}", c.id);
+                assert!(c.also.first().is_some_and(|top| *top != "LAMB"), "{} has no place outside the LAMB menu", c.id);
+                assert_eq!(c.also.last(), Some(&""), "{} shows its own label", c.id);
+            }
+        }
         // One-shot commands with no prompts; everything else on the menu prompts.
-        let one_shot = ["lambproject", "panelock", "ucsalign", "ghosthide", "ghostshow", "detailtags"];
+        let one_shot = ["lambproject", "panelock", "ucsalign", "ghosthide", "ghostshow", "detailtags", "sheetset", "layerfills"];
         for (sub, ids) in groups {
             for id in ids.iter().filter(|id| !one_shot.contains(id)) {
                 let c = command_specs().iter().find(|c| c.id == *id).ok_or(*id)?;
