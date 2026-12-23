@@ -88,6 +88,22 @@ fn parameters_manager_fields_have_a_semantic_label() {
     assert!(labels.iter().any(|label| label == "user2"), "the second expression field is named by its parameter: {labels:?}");
 }
 
+/// The Layer Properties Manager names every control, the layer state picker and each layer's
+/// transparency included.
+#[test]
+fn layer_manager_names_its_controls() {
+    let mut app = CadApp::new(Session::new(), Services::default());
+    app.run("layer.new", json!({ "name": "Walls" })).unwrap();
+    app.ui.dialog = Some("layers".into());
+    let h = harness(app);
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Layer State").is_some(), "the layer state picker");
+    for layer in ["0", "Walls"] {
+        assert!(h.query_by_role_and_label(Role::SpinButton, &format!("Transparency {layer}")).is_some(), "the transparency of {layer}");
+    }
+    let unnamed = h.unnamed_widgets();
+    assert!(unnamed.is_empty(), "unnamed controls in the Layer Properties Manager: {unnamed:?}");
+}
+
 /// The Plot Style Manager names every control: the table picker, the description, Model's row,
 /// the style grid, and the New, Rename and Delete windows it opens.
 #[test]

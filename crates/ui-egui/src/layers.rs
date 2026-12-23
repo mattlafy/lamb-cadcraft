@@ -145,9 +145,9 @@ pub fn color_palette(ui: &mut egui::Ui, id: egui::Id, current: Color, by: bool) 
         c = [c32.r(), c32.g(), c32.b()];
         ui.horizontal(|ui| {
             for (i, l) in ["R", "G", "B"].iter().enumerate() {
-                ui.label(*l);
+                let channel = ui.label(*l).id;
                 if let Some(v) = c.get_mut(i) {
-                    ui.add(egui::DragValue::new(v).range(0..=255));
+                    ui.add(egui::DragValue::new(v).range(0..=255)).labelled_by(channel);
                 }
             }
         });
@@ -265,6 +265,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
         let search = |ui: &mut egui::Ui, st: &mut LpmState, width: f32| {
             ui.add(egui::TextEdit::singleline(&mut st.search).hint_text(crate::tl!("Search for layer")).desired_width(width))
+                .accessible_name(crate::tl!("Search for layer"))
                 .on_hover_text(crate::tl!("Search for layer"));
         };
         // ----- tool row -----
@@ -287,9 +288,9 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             }
             ui.separator();
             // Layer states.
-            ui.label(crate::tl!("Layer State"));
+            let state_label = ui.label(crate::tl!("Layer State")).id;
             let label = st.state_sel.clone().unwrap_or_else(|| crate::tl!("Unsaved Layer State").into());
-            egui::ComboBox::from_id_salt("lpm_states").selected_text(label).width(170.0).show_ui(ui, |ui| {
+            let states_box = egui::ComboBox::from_id_salt("lpm_states").selected_text(label).width(170.0).show_ui(ui, |ui| {
                 for s in &states {
                     if ui.selectable_label(st.state_sel.as_deref() == Some(s), s).clicked() {
                         st.state_sel = Some(s.clone());
@@ -299,6 +300,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                     ui.label(RichText::new(crate::tl!("No saved layer states")).color(t.text_dim));
                 }
             });
+            states_box.response.labelled_by(state_label);
             let has = st.state_sel.is_some();
             if ui.add_enabled(has, egui::Button::new(crate::tl!("Restore"))).clicked()
                 && let Some(s) = &st.state_sel
@@ -311,6 +313,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 actions.push(("layerstate.delete", json!({ "name": s })));
             }
             ui.add(egui::TextEdit::singleline(&mut st.state_name).hint_text(crate::tl!("New state name")).desired_width(120.0))
+                .accessible_name(crate::tl!("New state name"))
                 .on_hover_text(crate::tl!("New state name"));
             if ui.add_enabled(!st.state_name.trim().is_empty(), egui::Button::new(crate::tl!("Save State"))).clicked() {
                 let n = st.state_name.trim().to_string();
@@ -606,7 +609,7 @@ fn row(ui: &mut egui::Ui, args: LayerRow<'_>) {
     // Transparency (commits when the drag or edit ends).
     let tid = egui::Id::unique(("lpm_tr", &name));
     let mut tr = ui.data_mut(|d| d.get_temp::<u8>(tid)).unwrap_or(l.transparency);
-    let r = ui.add(egui::DragValue::new(&mut tr).range(0..=90).speed(0.5));
+    let r = ui.add(egui::DragValue::new(&mut tr).range(0..=90).speed(0.5)).accessible_name(format!("{} {name}", crate::tl!("Transparency")));
     if r.dragged() || r.has_focus() {
         ui.data_mut(|d| d.insert_temp(tid, tr));
     }
