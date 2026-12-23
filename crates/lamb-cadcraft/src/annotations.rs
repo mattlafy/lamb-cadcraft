@@ -58,7 +58,7 @@ use lamb_core::model::{AnyView, Id, VerticalIntent};
 
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, area_text, room_tags};
-use crate::schedule::{ElevationMark, PlanMark, elevation_marks, plan_marks};
+use crate::schedule::{ElevationMark, PlanMark, marks};
 use crate::schema::{annotation_block_name, read_entity_data, view_block_name};
 use crate::sheets::{enlarged_windows, sheet_refs, view_scale};
 use crate::walltypes::{WallTag, wall_tags};
@@ -648,9 +648,7 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
     let blocks: Vec<(Id, String)> = doc.views.iter().map(|v| (v.id(), view_block_name(v.id()))).collect();
     let refs = sheet_refs(d, &blocks);
     let sheet_of = |id: Id| refs.iter().find(|(v, _, _)| *v == id).map(|(_, n, l)| format!("{n}/{l}"));
-    let marks = plan_marks(d);
-    // Both mark the openings of the plans, and finding those is the slow part: none, and neither has any.
-    let elevation = if marks.is_empty() { Vec::new() } else { elevation_marks(d) };
+    let (marks, elevation) = marks(&dp);
     let rooms = room_tags(d);
     let tags = wall_tags(d);
     let mut out = Vec::new();

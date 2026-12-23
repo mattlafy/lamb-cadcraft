@@ -40,30 +40,32 @@
 //! jambDetail}], message}`.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cadcraft_doc::{Drawing, EntityKind, Handle, Table};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::Vec3;
-use lamb_core::derivation::markers::compute_cut_lines_for_view;
+use lamb_core::derivation::detail_tags::RunDetail;
+use lamb_core::derivation::markers::{CutLineOverlay, compute_cut_lines_for_view};
 use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_basis, vertical_gaze_dir, vertical_local_to_uz, vertical_uz_to_local};
-use lamb_core::derivation::read::ProjectRead;
+use lamb_core::derivation::read::{EntityRef, ProjectRead};
 use lamb_core::derivation::resolve::{ProvenanceKind, VerticalExtent, resolve_cut_segment};
 use lamb_core::derivation::wall_junctions::{RunEnd, wall_graph};
 use lamb_core::derivation::wall_spaces::outside_on_left;
-use lamb_core::derivation::walls::{RunCurve, WallRun};
+use lamb_core::derivation::walls::{RunCurve, WallRun, WallRunParams};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::point::{add2, cross2, dist2, dot2, lerp2, normalize2, sub2};
 use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::model::{AnyView, Id, Level, Placement, VerticalIntent};
+use lamb_core::model::{AnyView, DrawingLayer, Id, Placement, VerticalIntent};
 use serde_json::{Value, json};
 
-use crate::assembly::opening_assembly;
 use crate::bom::{self, Refreshed};
 use crate::commands::{bad, name_input, other, point_param};
-use crate::detailtags::{graph_and_sides, wall_params};
+use crate::detailtags::{graph_and_sides, resolve_view_openings, tags_in, wall_params};
 use crate::project::DrawingProject;
-use crate::schema::read_document;
+use crate::schema::view_block_name;
+use crate::views::internal_layer;
 
 pub const OPENING_TITLE: &str = "Opening Schedule";
 pub(crate) const DEFAULT_LAYOUT: &str = "A602";
@@ -115,6 +117,7 @@ pub struct ElevationMark {
 }
 
 /// One opening before its section and detail are read.
+#[derive(Clone, Debug)]
 struct Opening {
     bridge: usize,
     level: Option<usize>,
@@ -138,32 +141,88 @@ fn run_left(run: &WallRun, end: RunEnd) -> Point2 {
     Point2 { x: -dir.y, y: dir.x }
 }
 
-/// Every opening of every placed plan in row order, marked, and the levels their `level` indexes.
-/// An unreadable drawing has none.
-fn openings(d: &Drawing) -> (Vec<Opening>, Vec<Level>) {
-    let Ok(doc) = read_document(d) else { return (Vec::new(), Vec::new()) };
-    let Ok(p) = DrawingProject::new(d) else { return (Vec::new(), doc.levels) };
+/// The openings of `plan`, unmarked and without their level, in bridge order.
+fn openings_of_plan(p: &DrawingProject<'_>, plan: Id) -> Vec<Opening> {
+    let (graph, sides) = graph_and_sides(p, plan);
+    let mut found = Vec::with_capacity(graph.bridges.len());
+    for (bridge, b) in graph.bridges.iter().enumerate() {
+        let Some(run) = graph.runs.get(b.a.0) else { continue };
+        let outside_left = sides.runs.get(b.a.0).and_then(outside_on_left).unwrap_or(true);
+        let along = normalize2(sub2(b.to, b.from));
+        let square = Point2 { x: -along.y, y: along.x };
+        // `square` is on the run's left or its right; the mark takes the outside of the two.
+        let square_is_left = dot2(square, run_left(run, b.a.1)) >= 0.0;
+        let out = if square_is_left == outside_left { square } else { Point2 { x: along.y, y: -along.x } };
+        let layer = b.opening_entity_ids.first().and_then(|id| p.entity(*id)).map(|e| e.layer_id.to_owned());
+        let name = layer.and_then(|id| p.layers().iter().find(|l| l.id == id).map(|l| l.name.clone())).unwrap_or_default();
+        let door = name.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("DOOR"));
+        let mark = PlanMark { plan, mark: String::new(), at: lerp2(b.from, b.to, 0.5), out };
+        found.push(Opening { bridge, level: None, from: b.from, to: b.to, wall_width: run.width, mark, door });
+    }
+    found
+}
+
+/// The plans' openings as last worked out. A plan's come from its block, the layers and nothing else, so
+/// they hold while its [`block_token`] and the layers do, in whichever drawing.
+#[derive(Default)]
+struct KeptOpenings {
+    layers: Vec<DrawingLayer>,
+    /// The layers that are LAMB's own ([`internal_layer`]), which walls are never on.
+    internal: Vec<String>,
+    /// By plan and its block's token.
+    plans: HashMap<(Id, u64), Arc<Vec<Opening>>>,
+}
+
+static KEPT: Mutex<Option<KeptOpenings>> = Mutex::new(None);
+
+/// The state of `view`'s block: every edit of it gives it a number no block has had.
+fn block_token(d: &Drawing, view: Id) -> Option<u64> {
+    d.block(&view_block_name(view)).map(|b| b.entities.content_token())
+}
+
+/// [`openings_of_plan`] of each of `plans`: kept from the last call where nothing it reads has changed.
+fn openings_by_plan(p: &DrawingProject<'_>, plans: &[Id]) -> Vec<Arc<Vec<Opening>>> {
+    let d = p.drawing();
+    let internal: Vec<String> = p.layers().iter().filter(|l| internal_layer(d, &l.name)).map(|l| l.name.clone()).collect();
+    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|k| k.layers == p.layers() && k.internal == internal);
+    let kept = kept.map(|k| k.plans).unwrap_or_default();
+    let keys: Vec<Option<(Id, u64)>> = plans.iter().map(|id| block_token(d, *id).map(|token| (*id, token))).collect();
+    let mut found: Vec<Option<Arc<Vec<Opening>>>> = keys.iter().map(|key| kept.get(key.as_ref()?).cloned()).collect();
+
+    for (slot, plan) in found.iter_mut().zip(plans).filter(|(slot, _)| slot.is_none()) {
+        *slot = Some(Arc::new(openings_of_plan(p, *plan)));
+    }
+    let found: Vec<Arc<Vec<Opening>>> = found.into_iter().map(Option::unwrap_or_default).collect();
+    let plans = keys.iter().zip(&found).filter_map(|(key, openings)| Some(((*key)?, openings.clone()))).collect();
+    *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some(KeptOpenings { layers: p.layers().to_vec(), internal, plans });
+    found
+}
+
+/// Every opening of every placed plan in row order, marked; their `level` indexes the document's.
+/// A plan with nothing on an opening layer costs no wall graph.
+fn openings(p: &DrawingProject<'_>) -> Vec<Opening> {
+    let doc = p.document();
+    let opening_layers = WallRunParams::defaults(p.layers()).opening_layer_ids;
+    // (index among the views, id, level) of each placed plan with something on an opening layer.
+    let plans: Vec<(usize, Id, Id)> = doc
+        .views
+        .iter()
+        .enumerate()
+        .filter_map(|(vi, v)| match v {
+            AnyView::Plan(pv) => match &pv.placement {
+                Some(Placement::Plan { level_id, .. }) => Some((vi, pv.id, *level_id)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|(_, id, _)| p.entities(*id).any(|e| opening_layers.iter().any(|layer| layer == e.layer_id)))
+        .collect();
+    let ids: Vec<Id> = plans.iter().map(|(_, id, _)| *id).collect();
     let mut found: Vec<(f64, usize, Opening)> = Vec::new();
-    for (vi, v) in doc.views.iter().enumerate() {
-        let AnyView::Plan(pv) = v else { continue };
-        let Some(Placement::Plan { level_id, .. }) = &pv.placement else { continue };
-        let level = doc.levels.iter().position(|l| l.id == *level_id);
+    for ((vi, _, level_id), openings) in plans.into_iter().zip(openings_by_plan(p, &ids)) {
+        let level = doc.levels.iter().position(|l| l.id == level_id);
         let order = level.and_then(|i| doc.levels.get(i)).map_or(f64::INFINITY, |l| l.order);
-        let (graph, sides) = graph_and_sides(&p, pv.id);
-        for (bridge, b) in graph.bridges.iter().enumerate() {
-            let Some(run) = graph.runs.get(b.a.0) else { continue };
-            let outside_left = sides.runs.get(b.a.0).and_then(outside_on_left).unwrap_or(true);
-            let along = normalize2(sub2(b.to, b.from));
-            let square = Point2 { x: -along.y, y: along.x };
-            // `square` is on the run's left or its right; the mark takes the outside of the two.
-            let square_is_left = dot2(square, run_left(run, b.a.1)) >= 0.0;
-            let out = if square_is_left == outside_left { square } else { Point2 { x: along.y, y: -along.x } };
-            let layer = b.opening_entity_ids.first().and_then(|id| p.entity(*id)).map(|e| e.layer_id.to_owned());
-            let name = layer.and_then(|id| p.layers().iter().find(|l| l.id == id).map(|l| l.name.clone())).unwrap_or_default();
-            let door = name.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("DOOR"));
-            let mark = PlanMark { plan: pv.id, mark: String::new(), at: lerp2(b.from, b.to, 0.5), out };
-            found.push((order, vi, Opening { bridge, level, from: b.from, to: b.to, wall_width: run.width, mark, door }));
-        }
+        found.extend(openings.iter().map(|o| (order, vi, Opening { level, ..o.clone() })));
     }
     found.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
@@ -178,12 +237,19 @@ fn openings(d: &Drawing) -> (Vec<Opening>, Vec<Level>) {
         *n += 1;
         o.mark.mark = format!("{letter}{n:02}");
     }
-    (out, doc.levels)
+    out
 }
 
 /// Each opening's mark, for the plans' annotation blocks.
 pub fn plan_marks(d: &Drawing) -> Vec<PlanMark> {
-    openings(d).0.into_iter().map(|o| o.mark).collect()
+    DrawingProject::new(d).map_or_else(|_| Vec::new(), |p| openings(&p).into_iter().map(|o| o.mark).collect())
+}
+
+/// [`plan_marks`] and [`elevation_marks`] from one search for the openings.
+pub(crate) fn marks(p: &DrawingProject<'_>) -> (Vec<PlanMark>, Vec<ElevationMark>) {
+    let found = openings(p);
+    let elevation = marks_on_elevations(p, &found);
+    (found.into_iter().map(|o| o.mark).collect(), elevation)
 }
 
 /// Where segment `a`–`b` crosses the cut `from`–`to`, as the distance along the cut.
@@ -296,22 +362,26 @@ fn opening_clusters(p: &DrawingProject<'_>, view: Id, layers: &[String]) -> Vec<
 /// T722). A cap is a straight segment of any entity of the opening's plan, within
 /// `TOLERANCE.grouping_mm` of either end of the bridge (a point on the wall's centreline) and square
 /// to it within `TOLERANCE.angle_deg`. `None` when no cap has one authored or proposed extent, or
-/// when two differ by more than `TOLERANCE.height_agreement_mm`.
-fn jamb_extent(p: &DrawingProject<'_>, o: &Opening) -> Option<VerticalExtent> {
+/// when two differ by more than `TOLERANCE.height_agreement_mm`. `lines` are the plan's ([`plan_lines`]).
+fn jamb_extent(p: &DrawingProject<'_>, lines: &[(EntityRef<'_>, Vec<ResolvedSegment>)], o: &Opening) -> Option<VerticalExtent> {
     let along = normalize2(sub2(o.to, o.from));
     let square = TOLERANCE.angle_deg.to_radians().sin();
+    // The box around a straight segment: most of a plan is ruled out by it.
+    let in_reach = |s: &ResolvedSegment, p: Point2| {
+        let g = TOLERANCE.grouping_mm;
+        p.x >= s.from.x.min(s.to.x) - g && p.x <= s.from.x.max(s.to.x) + g && p.y >= s.from.y.min(s.to.y) - g && p.y <= s.from.y.max(s.to.y) + g
+    };
     let is_cap = |s: &ResolvedSegment| {
         let len = dist2(s.from, s.to);
         !is_arc(s.bulge)
             && len > TOLERANCE.coincidence_mm
             && dot2(sub2(s.to, s.from), along).abs() <= square * len
-            && [o.from, o.to].iter().any(|end| closest_point_on_segment(s, *end).distance <= TOLERANCE.grouping_mm)
+            && [o.from, o.to].iter().any(|end| in_reach(s, *end) && closest_point_on_segment(s, *end).distance <= TOLERANCE.grouping_mm)
     };
     let mut read: Option<VerticalExtent> = None;
-    for e in p.entities(o.mark.plan) {
-        let Some(poly) = e.polyline.as_deref() else { continue };
-        for s in resolved_segments(poly).iter().filter(|s| is_cap(s)) {
-            let spans = resolve_cut_segment(p, &e, s.index).unwrap_or_default();
+    for (e, segments) in lines {
+        for s in segments.iter().filter(|s| is_cap(s)) {
+            let spans = resolve_cut_segment(p, e, s.index).unwrap_or_default();
             let [span] = spans.as_slice() else { continue };
             if !matches!(span.provenance, ProvenanceKind::Authored | ProvenanceKind::Proposed) {
                 continue;
@@ -331,23 +401,62 @@ fn jamb_extent(p: &DrawingProject<'_>, o: &Opening) -> Option<VerticalExtent> {
     read
 }
 
-/// Every opening of every placed plan, in row order.
-pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
-    let (found, levels) = openings(d);
-    if found.is_empty() {
+/// Every entity of `plan` that has segments, with them.
+fn plan_lines<'a>(p: &'a DrawingProject<'_>, plan: Id) -> Vec<(EntityRef<'a>, Vec<ResolvedSegment>)> {
+    p.entities(plan)
+        .filter_map(|e| {
+            let segments = resolved_segments(e.polyline.as_deref()?);
+            Some((e, segments))
+        })
+        .collect()
+}
+
+/// The opening detail of each bridge of `plan`'s wall graph, placeable or not; empty in a plan with no
+/// detail tag, where no opening has one.
+fn opening_details(d: &Drawing, plan: Id) -> Vec<Option<Id>> {
+    if tags_in(d, plan).map_or(true, |tags| tags.is_empty()) {
         return Vec::new();
     }
-    let Ok(doc) = read_document(d) else { return Vec::new() };
-    let Ok(p) = DrawingProject::new(d) else { return Vec::new() };
+    let id = |r: RunDetail| match r {
+        RunDetail::Tagged(id) | RunDetail::Spread(id) | RunDetail::Gap(id) => id.parse().ok().map(Id),
+        RunDetail::Conflict | RunDetail::Untyped => None,
+    };
+    resolve_view_openings(d, plan).unwrap_or_default().into_iter().map(id).collect()
+}
+
+/// What the rows read of one plan, whatever number of openings it has.
+struct PlanRead<'a> {
+    cuts: Vec<CutLineOverlay>,
+    details: Vec<Option<Id>>,
+    lines: Vec<(EntityRef<'a>, Vec<ResolvedSegment>)>,
+}
+
+/// Every opening of every placed plan, in row order.
+pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
+    DrawingProject::new(d).map_or_else(|_| Vec::new(), |p| rows_of(&p, &openings(&p)))
+}
+
+/// The row of each opening of `found`.
+fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
+    let (d, doc) = (p.drawing(), p.document());
+    let levels = &doc.levels;
     let is_section = |id: Id| doc.views.iter().any(|v| matches!(v, AnyView::Vertical(s) if s.id == id && s.intent == VerticalIntent::Section));
     let name_of = |id: Id| doc.views.iter().find(|v| v.id() == id).map(|v| v.name().to_owned());
     let mut sections: HashMap<Id, Vec<(f64, f64, f64, f64)>> = HashMap::new();
+    let mut plans: HashMap<Id, PlanRead<'_>> = HashMap::new();
     let mut rows = Vec::with_capacity(found.len());
     for o in found {
         let level = o.level.and_then(|i| levels.get(i));
-        let cuts = compute_cut_lines_for_view(&p, o.mark.plan).unwrap_or_default();
-        let crossing =
-            cuts.iter().filter(|c| is_section(c.source_view_id)).find_map(|c| crossing_u(c.from, c.to, o.from, o.to).map(|u| (c.source_view_id, u)));
+        let plan = plans.entry(o.mark.plan).or_insert_with_key(|id| PlanRead {
+            cuts: compute_cut_lines_for_view(p, *id).unwrap_or_default(),
+            details: opening_details(d, *id),
+            lines: plan_lines(p, *id),
+        });
+        let crossing = plan
+            .cuts
+            .iter()
+            .filter(|c| is_section(c.source_view_id))
+            .find_map(|c| crossing_u(c.from, c.to, o.from, o.to).map(|u| (c.source_view_id, u)));
         // (height, sill above the floor)
         let read = level.and_then(|level| {
             let floor = level.floor_elevation.value;
@@ -356,19 +465,18 @@ pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
             let cut = crossing.and_then(|(section, u)| {
                 sections
                     .entry(section)
-                    .or_insert_with(|| section_openings(&p, section))
+                    .or_insert_with(|| section_openings(p, section))
                     .iter()
                     .filter(|(at, sill, _, _)| (at - u).abs() <= o.wall_width && on_level(*sill))
                     .min_by(|a, b| (a.0 - u).abs().total_cmp(&(b.0 - u).abs()))
                     .map(|(_, sill, head, _)| (*sill, *head))
             });
-            let seen = || jamb_extent(&p, &o).map(|e| (e.bottom, e.top)).filter(|(sill, _)| on_level(*sill));
+            let seen = || jamb_extent(p, &plan.lines, o).map(|e| (e.bottom, e.top)).filter(|(sill, _)| on_level(*sill));
             cut.or_else(seen).map(|(sill, head)| (head - sill, sill - floor))
         });
-        let assembly = opening_assembly(d, o.mark.plan).unwrap_or_default();
-        let jamb_detail = assembly.iter().find(|a| a.bridge == o.bridge && a.end.is_none()).and_then(|a| a.detail).and_then(name_of);
+        let jamb_detail = plan.details.get(o.bridge).copied().flatten().and_then(name_of);
         rows.push(OpeningRow {
-            mark: o.mark.mark,
+            mark: o.mark.mark.clone(),
             kind: if o.door { "Door" } else { "Window" }.to_owned(),
             level: level.map_or_else(|| NONE.to_owned(), |l| l.name.clone()),
             width: dist2(o.from, o.to),
@@ -383,12 +491,18 @@ pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
 /// Every placed elevation's marks of the openings facing it, in the elevations' document order,
 /// then row order. An unreadable drawing has none.
 pub fn elevation_marks(d: &Drawing) -> Vec<ElevationMark> {
-    let (found, levels) = openings(d);
-    if found.is_empty() {
+    DrawingProject::new(d).map_or_else(|_| Vec::new(), |p| marks_on_elevations(&p, &openings(&p)))
+}
+
+/// [`elevation_marks`] of the openings `found`.
+fn marks_on_elevations(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<ElevationMark> {
+    let doc = p.document();
+    let placed_elevation = |v: &AnyView| matches!(v, AnyView::Vertical(e) if e.intent == VerticalIntent::Elevation && e.placement.is_some());
+    if found.is_empty() || !doc.views.iter().any(placed_elevation) {
         return Vec::new();
     }
-    let rows = opening_rows(d);
-    let (Ok(doc), Ok(p)) = (read_document(d), DrawingProject::new(d)) else { return Vec::new() };
+    let levels = &doc.levels;
+    let rows = rows_of(p, found);
     // Each opening in global XY: (row index, level, global midpoint, global out, z, floor).
     let placed: Vec<(usize, usize, Point2, Point2, f64, f64)> = found
         .iter()
@@ -569,7 +683,7 @@ pub(crate) fn openingschedule_machine(_s: &Session) -> Result<Box<dyn Interactiv
 pub(crate) mod tests {
     use super::*;
     use crate::annotations::tests::mark_texts;
-    use crate::schema::{annotation_block_name, view_block_name};
+    use crate::schema::annotation_block_name;
     use cadcraft_engine::cmd::file::{IoHooks, set_io};
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -823,6 +937,74 @@ pub(crate) mod tests {
         let t = lamb_core::geometry::IDENTITY_TRANSFORM;
         s.execute("placeview", &json!({ "viewId": plan.0, "kind": "plan", "levelId": level, "cutElevation": 1200, "transform": t }))?;
         assert_eq!(rows(&s)?, [["W01", "Window", "Level 1", "1000", "—", "—", "JD"]]);
+        Ok(())
+    }
+
+    /// The rows' mark and jamb detail, once the rows, the marks and the blocks that show them are found to
+    /// equal what a copy of the drawing works out, and the details what [`opening_assembly`] resolves.
+    fn agreed(s: &Session, plan: Id, elevation: Id) -> T<Vec<(String, Option<String>)>> {
+        let fresh = s.doc()?.clone();
+        let found = opening_rows(s.doc()?);
+        let (on_plan, on_elevation) = marks(&DrawingProject::new(s.doc()?)?);
+        // Other tests may have replaced what is kept; nothing kept is what the copy is read with.
+        *KEPT.lock().map_err(|e| e.to_string())? = None;
+        assert_eq!(found, opening_rows(&fresh));
+        assert_eq!((&on_plan, &on_elevation), (&plan_marks(&fresh), &elevation_marks(&fresh)));
+        let shown = |view: Id| -> T<Vec<String>> { Ok(mark_texts(s, view)?.into_iter().map(|(m, ..)| m).collect()) };
+        assert_eq!(shown(plan)?, on_plan.iter().map(|m| m.mark.clone()).collect::<Vec<_>>());
+        assert_eq!(shown(elevation)?, on_elevation.iter().map(|m| m.mark.clone()).collect::<Vec<_>>());
+        assert!(crate::annotations::settled(&fresh)?);
+        let p = DrawingProject::new(&fresh)?;
+        let placed = crate::assembly::opening_assembly(&fresh, plan)?;
+        for (o, row) in openings(&p).iter().zip(&found) {
+            let detail = placed.iter().find(|a| a.bridge == o.bridge && a.end.is_none()).and_then(|a| a.detail);
+            assert_eq!(row.jamb_detail, detail.and_then(|id| p.view(id).map(|v| v.name.to_owned())), "{}", row.mark);
+        }
+        Ok(found.into_iter().map(|r| (r.mark, r.jamb_detail)).collect())
+    }
+
+    #[test]
+    fn marks_and_rows_follow_every_edit_of_an_opening() -> R {
+        let (mut s, plan) = crate::assembly::tests::window_room(true, true)?;
+        crate::install(&mut s);
+        let level =
+            s.execute("level", &json!({ "mode": "create", "name": "Level 1", "floorElevationMm": 0 }))?["levelId"].as_u64().ok_or("no level")?;
+        let t = lamb_core::geometry::IDENTITY_TRANSFORM;
+        s.execute("placeview", &json!({ "viewId": plan.0, "kind": "plan", "levelId": level, "cutElevation": 1200, "transform": t }))?;
+        let south = elevation(&mut s, plan, "South", (-500.0, -1000.0), (5500.0, -1000.0))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let start = agreed(&s, plan, south)?;
+        assert_eq!(start.len(), 3);
+        assert!(start.iter().any(|(_, detail)| detail.as_deref() == Some("JD")));
+        assert!(!elevation_marks(s.doc()?).is_empty());
+
+        let on = |s: &Session, layer: &str| -> T<Vec<Handle>> {
+            let block = s.doc()?.block(&view_block_name(plan)).ok_or("no block")?;
+            Ok(block.entities.iter().filter(|e| e.common.layer == layer).map(|e| e.handle).collect())
+        };
+        let window = *on(&s, "WINDOW")?.first().ok_or("no window")?;
+        let handles = json!([window.hex()]);
+        // Each edit, the openings it leaves, and its undo.
+        let edits = [
+            ("move", json!({ "handles": handles, "delta": [0.0, 9000.0] }), 2),
+            ("erase", json!({ "handles": handles }), 2),
+            ("chprop", json!({ "handles": handles, "layer": "0" }), 2),
+            ("chprop", json!({ "handles": handles, "layer": "DOOR" }), 3),
+        ];
+        layer(&mut s, "DOOR")?;
+        for (command, params, left) in edits {
+            s.execute(command, &params)?;
+            let now = agreed(&s, plan, south)?;
+            assert_eq!(now.len(), left, "{command} {params}");
+            assert_ne!(now, start, "{command} {params}");
+            s.undo()?;
+            assert_eq!(agreed(&s, plan, south)?, start, "{command} {params}");
+        }
+        s.execute("erase", &json!({ "handles": handles }))?;
+        opening(&mut s, "WINDOW", (2000.0, 100.0), (3000.0, 100.0))?;
+        assert_eq!(agreed(&s, plan, south)?.len(), 3, "drawn again");
+        s.undo()?;
+        assert_eq!(agreed(&s, plan, south)?.len(), 2, "undone");
         Ok(())
     }
 

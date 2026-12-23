@@ -17,6 +17,8 @@ use cadcraft_doc::{Common, Drawing, EntityKind, Handle, Line, Space};
 use cadcraft_engine::{AfterCommand, Input, Session};
 use cadcraft_geom::{Vec2, Vec3};
 use cadcraft_render::{Kind, Options, overlays};
+use lamb_cadcraft::schedule::{elevation_marks, opening_rows, plan_marks};
+use lamb_cadcraft::schema::annotation_block_name;
 use lamb_cadcraft::{
     DrawingProject, DrawingProjectMut, commands, install, lamb_overlay, project_to_drawing, read_document, travel_box_observer, view_block_name,
     write_document,
@@ -42,6 +44,8 @@ const STOREY: f64 = 3000.0;
 const CUT: f64 = 1200.0;
 const COLUMN: f64 = 6000.0;
 const ROW: f64 = 5000.0;
+/// The id of the lowest floor's level.
+const LEVEL: usize = 900;
 const ROOM: (f64, f64) = (4200.0, 4000.0);
 
 /// `floors` plans P0.. of `columns` x `rows` rooms, each a closed wall outline, the same on every
@@ -60,10 +64,12 @@ struct Size {
     objects: usize,
     /// Every room this much further right.
     shift: f64,
+    /// A partition across every room, with a door and a window in it, and a level for every floor.
+    openings: bool,
 }
 
-const LARGE: Size = Size { floors: 8, columns: 15, rows: 10, sections: 12, elevations: 12, objects: 50_000, shift: 0.0 };
-const SMALL: Size = Size { floors: 3, columns: 3, rows: 2, sections: 3, elevations: 2, objects: 10, shift: 0.0 };
+const LARGE: Size = Size { floors: 8, columns: 15, rows: 10, sections: 12, elevations: 12, objects: 50_000, shift: 0.0, openings: false };
+const SMALL: Size = Size { floors: 3, columns: 3, rows: 2, sections: 3, elevations: 2, objects: 10, shift: 0.0, openings: false };
 
 impl Size {
     /// The lower left corner of a room.
@@ -84,10 +90,23 @@ impl Size {
         } else {
             let e = i - self.sections;
             let y = (e % self.rows) as f64 * ROW - 500.0 + 100.0 * (e / self.rows) as f64;
-            (format!("E{e}"), "elevation", [-1000.0, y], [self.columns as f64 * COLUMN + 3000.0, y])
+            let (from, to) = ([-1000.0, y], [self.columns as f64 * COLUMN + 3000.0, y]);
+            // Behind its row instead, looking at the side the partitions' marks are on.
+            let (from, to) = if self.openings { ([to[0], y + ROW], [from[0], y + ROW]) } else { (from, to) };
+            (format!("E{e}"), "elevation", from, to)
         };
         json!({"id": 101 + i, "kind": "vertical", "intent": intent, "name": name, "entities": [], "placement": {"kind": "vertical",
             "hostViewId": 1, "transform": ident(), "cutLine": outline(&[from, to])}})
+    }
+
+    /// The lines of a room's partition, by layer: two faces 100 apart, clear of the room's own walls,
+    /// broken by a door and a window.
+    fn partition(&self, column: usize, row: usize) -> Vec<(&'static str, [[f64; 2]; 2])> {
+        let (x, y) = self.corner(column, row);
+        let at = |a: f64, b: f64, dy: f64| [[x + a, y + 1000.0 + dy], [x + b, y + 1000.0 + dy]];
+        let faces =
+            [0.0, 100.0].into_iter().flat_map(|dy| [(1000.0, 1300.0), (2200.0, 2500.0), (3100.0, 3400.0)].map(|(a, b)| ("WALL-INT", at(a, b, dy))));
+        faces.chain([("DOOR", at(1300.0, 2200.0, 50.0)), ("WINDOW", at(2500.0, 3100.0, 50.0))]).collect()
     }
 
     /// The row an elevation shows; the walls behind it have markers there and no lines.
@@ -110,11 +129,41 @@ impl Size {
                     next += 1;
                 }
             }
+            if self.openings {
+                for (column, row) in (0..self.rows).flat_map(|row| (0..self.columns).map(move |column| (column, row))) {
+                    walls.extend(self.partition(column, row).iter().map(|(layer, pts)| {
+                        next += 1;
+                        on_layer(layer, entity(next - 1, 1 + f as u64, pts))
+                    }));
+                }
+            }
+            let level = if self.openings { LEVEL + f } else { 41 };
             views.push(json!({"id": 1 + f, "kind": "plan", "name": format!("P{f}"), "entities": walls,
-                "placement": {"kind": "plan", "cutElevation": CUT + STOREY * f as f64, "levelId": 41, "transform": ident()}}));
+                "placement": {"kind": "plan", "cutElevation": CUT + STOREY * f as f64, "levelId": level, "transform": ident()}}));
         }
         let verticals = self.sections + self.elevations;
         views.extend((0..verticals).map(|i| self.vertical(i)));
+        let project = |views: &[Value], links: &[Value]| {
+            let mut p = project(views, links);
+            if self.openings {
+                p["levels"] = (0..self.floors)
+                    .map(|f| {
+                        let floor = json!({"value": STOREY * f as f64, "provenance": {"kind": "defaulted", "sourceDefaultId": "floor"}});
+                        json!({"id": LEVEL + f, "name": format!("L{f}"), "order": f, "floorElevation": floor})
+                    })
+                    .collect();
+                let first = p["layers"][0].clone();
+                p["layers"] = std::iter::once(first.clone())
+                    .chain(["WALL-INT", "DOOR", "WINDOW"].map(|name| {
+                        let mut l = first.clone();
+                        l["id"] = json!(name);
+                        l["name"] = json!(name);
+                        l
+                    }))
+                    .collect();
+            }
+            p
+        };
         let unlinked: Project = serde_json::from_value(project(&views, &[]))?;
 
         let height = STOREY * self.floors as f64;
@@ -177,6 +226,11 @@ fn outline(pts: &[[f64; 2]]) -> Value {
 
 fn entity(id: u64, view: u64, pts: &[[f64; 2]]) -> Value {
     json!({"id": id, "layerId": "layer-0", "role": "cut", "viewId": view, "geometry": {"kind": "polyline", "geometry": outline(pts)}})
+}
+
+fn on_layer(layer: &str, mut entity: Value) -> Value {
+    entity["layerId"] = json!(layer);
+    entity
 }
 
 fn project(views: &[Value], links: &[Value]) -> Value {
@@ -527,6 +581,7 @@ fn dragging_a_linked_wall_keeps_up() -> R {
     let mut s = session();
     LARGE.open(&mut s)?;
     describe(s.doc()?)?;
+    assert!(read_document(s.doc()?)?.links.len() >= 5000);
     let spaces = [block(s.doc()?, "P0")?, block(s.doc()?, "S0")?, block(s.doc()?, "E0")?];
     // As the canvas asks for them, but for `min_dash`, without which T756 drew no following line.
     let opts = Options { view_height: 30_000.0, tolerance: 8.0, min_dash: 2.0, ..Options::default() };
@@ -562,6 +617,36 @@ fn dragging_a_linked_wall_keeps_up() -> R {
             s.cancel();
         }
     }
+    placing(&mut s, &draw, setting("LAMB_SPEED_PICKS", 5))
+}
+
+/// The same with 300 openings on each of `LAMB_SPEED_FLOORS` (8) floors (LAMB T790).
+#[test]
+#[ignore = "a measurement: run it in release, alone"]
+fn placing_a_linked_wall_among_openings_keeps_up() -> R {
+    let _one = PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = session();
+    let floors = setting("LAMB_SPEED_FLOORS", LARGE.floors);
+    Size { openings: true, floors, ..LARGE }.open(&mut s)?;
+    let d = s.doc()?;
+    describe(d)?;
+    let (marks, took) = timed(|| plan_marks(d));
+    let again = timed(|| plan_marks(d)).1;
+    let (rows, rows_took) = timed(|| opening_rows(d));
+    let (on_elevations, elevations_took) = timed(|| elevation_marks(d));
+    println!(
+        "{} plan marks in {took:.1} ms, again in {again:.1}, {} rows in {rows_took:.1}, {} elevation marks in {elevations_took:.1}",
+        marks.len(),
+        rows.len(),
+        on_elevations.len()
+    );
+    assert!(marks.len() == 300 * floors && rows.len() == marks.len() && !on_elevations.is_empty());
+    let spaces = [block(d, "P0")?, block(d, "S0")?, block(d, "E0")?];
+    let opts = Options { view_height: 30_000.0, tolerance: 8.0, min_dash: 2.0, ..Options::default() };
+    let draw = |s: &Session| -> T<usize> {
+        let d = s.doc()?;
+        Ok(spaces.iter().map(|space| overlays(d, space, &opts).iter().map(|l| l.prims.len()).sum::<usize>()).sum())
+    };
     placing(&mut s, &draw, setting("LAMB_SPEED_PICKS", 5))
 }
 
@@ -658,7 +743,8 @@ fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) 
     Ok(())
 }
 
-/// What a change of speed must leave alone: every line, link and marker of the project.
+/// What a change of speed must leave alone: every line, link and marker of the project, every opening's
+/// marks and schedule row, and what the annotation blocks show.
 fn digest(d: &Drawing) -> T<u64> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -668,6 +754,11 @@ fn digest(d: &Drawing) -> T<u64> {
     p.links().for_each(|l| format!("{:?} {:?} {:?} {:?}", l.id, l.a, l.b, l.stale).hash(&mut h));
     for name in ["P0", "S0", "E0"] {
         format!("{:?}", compute_link_markers_for_view(&p, view_named(d, name)?)?).hash(&mut h);
+    }
+    format!("{:?} {:?} {:?}", plan_marks(d), elevation_marks(d), opening_rows(d)).hash(&mut h);
+    for v in p.views() {
+        let block = d.block(&annotation_block_name(v.id));
+        block.into_iter().flat_map(|b| b.entities.iter()).for_each(|e| format!("{:?}", e.kind).hash(&mut h));
     }
     Ok(h.finish())
 }
@@ -680,7 +771,7 @@ fn describe(d: &Drawing) -> R {
     let p = p?;
     let (views, lines) = (p.views().count(), p.views().map(|v| p.entities(v.id).count()).sum::<usize>());
     println!("{views} views, {lines} lines in them, {} links, {} model objects", links.len(), d.model.len());
-    assert!(links.len() >= 5000 && d.model.len() >= 50_000);
+    assert!(d.model.len() >= 50_000);
     let wall = Id(rooms(d)?.first().ok_or("no room")?.0);
     let step = [SegmentMove { entity_id: wall, segment_index: 1, delta: Point2 { x: 10.0, y: 0.0 } }];
     let (walk, took) = timed(|| travel_faces(&p, &step, |_| true, |id| id == wall));
