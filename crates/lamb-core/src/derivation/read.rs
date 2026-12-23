@@ -91,7 +91,9 @@ pub trait ProjectRead {
     /// TS `project.suppressedProposals ?? []`.
     fn suppressed_proposals(&self) -> &[String];
 
-    // Provided; these are lookup.ts. Don't override them.
+    // Provided; these are lookup.ts. `entity`, `entity_view_id` and `links_touching` read the whole
+    // project, so an implementation that can look the answer up may override them, and only them. An
+    // override gives the same answer in the same order.
 
     /// `findView`.
     fn view(&self, id: Id) -> Option<ViewRef<'_>> {
@@ -112,9 +114,15 @@ pub trait ProjectRead {
         resolve_entity_role(self.layers(), e.role, e.layer_id)
     }
 
+    /// Every link with an end on `entity`, in document order, each once.
+    fn links_touching(&self, entity: Id) -> Vec<&LinkRecord> {
+        self.links().filter(|l| l.a.entity_id == entity || l.b.entity_id == entity).collect()
+    }
+
     /// `linksForSegment`: every link anchored to (entity, segment), checking the a side first.
     fn links_for_segment(&self, entity: Id, segment: usize) -> Vec<SegmentLink<'_>> {
-        self.links()
+        self.links_touching(entity)
+            .into_iter()
             .filter_map(|link| {
                 if link.a.entity_id == entity && link.a.segment_index == segment {
                     Some(SegmentLink { link, mine: &link.a, other: &link.b })

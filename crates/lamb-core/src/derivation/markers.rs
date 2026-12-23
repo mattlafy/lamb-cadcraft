@@ -97,14 +97,14 @@ fn crossing_role(doc: &impl ProjectRead, e: &EntityRef<'_>) -> Option<LineRole> 
 /// a line ending on a cut plane, fills the marker its neighbouring segment makes there too, in both
 /// views (LAMB T514).
 fn marker_filled(doc: &impl ProjectRead, entity: Id, segments: &[ResolvedSegment], view: Id, at: Point2) -> bool {
-    doc.links().any(|l| {
+    doc.links_touching(entity).into_iter().any(|l| {
         [(&l.a, &l.b), (&l.b, &l.a)].into_iter().any(|(mine, other)| {
             mine.entity_id == entity
-                && doc.entity_view_id(other.entity_id) == Some(view)
                 && segments.get(mine.segment_index).is_some_and(|s| {
                     let p = point_at_param(s, mine.segment_param);
                     (p.x - at.x).hypot(p.y - at.y) <= TOLERANCE.coincidence_mm
                 })
+                && doc.entity_view_id(other.entity_id) == Some(view)
         })
     })
 }

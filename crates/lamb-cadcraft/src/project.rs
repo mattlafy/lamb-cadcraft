@@ -15,9 +15,10 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use cadcraft_doc::color::Color;
-use cadcraft_doc::{Drawing, Handle, Layer, Lineweight};
+use cadcraft_doc::{Drawing, Entity, EntityStore, Handle, Layer, Lineweight};
 use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewRef, view_ref};
 use lamb_core::model::{DrawingLayer, Id, Level, LineRole, LinkRecord, ProjectDefaults};
 
@@ -30,9 +31,59 @@ const DEFAULT_LINEWEIGHT_MM: f64 = 0.25;
 /// A CADCraft drawing seen as a LAMB document.
 pub struct DrawingProject<'a> {
     drawing: &'a Drawing,
-    doc: LambDocument,
-    layers: Vec<DrawingLayer>,
+    read: Arc<Reading>,
+    /// Each view that has a block, and what the block holds, in document order.
+    blocks: Vec<(Id, &'a EntityStore)>,
+}
+
+/// One reading of a drawing's LAMB slots, and where its links are.
+pub(crate) struct Reading {
+    pub(crate) doc: LambDocument,
+    pub(crate) layers: Vec<DrawingLayer>,
     entity_data: HashMap<Handle, EntityData>,
+    links_at: LinksAt,
+}
+
+/// Entity id -> the places in a document's `links` of those with an end on it, ascending.
+pub(crate) type LinksAt = HashMap<Id, Vec<usize>>;
+
+pub(crate) fn links_at(links: &[LinkRecord]) -> LinksAt {
+    let mut at = LinksAt::new();
+    for (i, l) in links.iter().enumerate() {
+        at.entry(l.a.entity_id).or_default().push(i);
+        if l.b.entity_id != l.a.entity_id {
+            at.entry(l.b.entity_id).or_default().push(i);
+        }
+    }
+    at
+}
+
+/// `ProjectRead::links_touching` from an index of `links`.
+pub(crate) fn links_touching<'l>(links: &'l [LinkRecord], at: &LinksAt, entity: Id) -> Vec<&'l LinkRecord> {
+    at.get(&entity).into_iter().flatten().filter_map(|i| links.get(*i)).collect()
+}
+
+/// The drawing a preview runs in and the reading of it that preview holds ([`keep_reading`]).
+static KEPT: Mutex<Option<(Weak<Drawing>, Weak<Reading>)>> = Mutex::new(None);
+
+/// Lets every [`DrawingProject`] of `drawing` share `read` for as long as somebody holds it (LAMB
+/// T789). While the drawing's `Weak` is held no other drawing takes the address, and an edit of this
+/// one leaves it.
+pub(crate) fn keep_reading(drawing: &Arc<Drawing>, read: &Arc<Reading>) {
+    *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::downgrade(drawing), Arc::downgrade(read)));
+}
+
+fn kept_reading(drawing: &Drawing) -> Option<Arc<Reading>> {
+    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.as_ref().filter(|(d, _)| std::ptr::eq(d.as_ptr(), drawing)).and_then(|(_, read)| read.upgrade())
+}
+
+impl Reading {
+    fn new(drawing: &Drawing) -> Result<Self, SchemaError> {
+        let Parsed { doc, layers, entity_data } = parse(drawing)?;
+        let links_at = links_at(&doc.links);
+        Ok(Reading { doc, layers, entity_data, links_at })
+    }
 }
 
 /// The parsed LAMB slots of a drawing, shared by [`DrawingProject`] and
@@ -90,35 +141,47 @@ pub(crate) fn entities<'s>(
 ) -> impl Iterator<Item = EntityRef<'s>> + 's {
     let known = doc.views.iter().any(|v| v.id() == view);
     let block = if known { drawing.block(&view_block_name(view)) } else { None };
-    block.into_iter().flat_map(|b| b.entities.iter()).map(move |e| {
-        let data = entity_data.get(&e.handle);
-        EntityRef {
-            id: Id(e.handle.0),
-            view_id: view,
-            role: data.map_or(LineRole::Bylayer, |d| d.role),
-            layer_id: e.common.layer.as_str(),
-            polyline: to_polyline(e).ok().map(|c| {
-                let mut p = c.polyline;
-                if let Some(d) = data {
-                    apply_corners(&mut p, &d.corners);
-                }
-                Cow::Owned(p)
-            }),
-            ai_origin: data.and_then(|d| d.ai_origin.as_ref()),
-        }
-    })
+    block.into_iter().flat_map(|b| b.entities.iter()).map(move |e| entity_ref(entity_data, view, e))
+}
+
+/// Entity `e` of `view`'s block as derivation sees it.
+pub(crate) fn entity_ref<'s>(entity_data: &'s HashMap<Handle, EntityData>, view: Id, e: &'s Entity) -> EntityRef<'s> {
+    let data = entity_data.get(&e.handle);
+    EntityRef {
+        id: Id(e.handle.0),
+        view_id: view,
+        role: data.map_or(LineRole::Bylayer, |d| d.role),
+        layer_id: e.common.layer.as_str(),
+        polyline: to_polyline(e).ok().map(|c| {
+            let mut p = c.polyline;
+            if let Some(d) = data {
+                apply_corners(&mut p, &d.corners);
+            }
+            Cow::Owned(p)
+        }),
+        ai_origin: data.and_then(|d| d.ai_origin.as_ref()),
+    }
 }
 
 impl<'a> DrawingProject<'a> {
-    /// Parses every LAMB slot once; any malformed one, or a future `schemaVersion`, is an error.
+    /// Parses every LAMB slot once, unless a running preview keeps its reading of this very drawing;
+    /// any malformed slot, or a future `schemaVersion`, is an error.
     pub fn new(drawing: &'a Drawing) -> Result<Self, SchemaError> {
-        let Parsed { doc, layers, entity_data } = parse(drawing)?;
-        Ok(DrawingProject { drawing, doc, layers, entity_data })
+        let read = match kept_reading(drawing) {
+            Some(read) => read,
+            None => Arc::new(Reading::new(drawing)?),
+        };
+        let blocks = read.doc.views.iter().filter_map(|v| Some((v.id(), &drawing.block(&view_block_name(v.id()))?.entities))).collect();
+        Ok(DrawingProject { drawing, read, blocks })
+    }
+
+    pub(crate) fn reading(&self) -> &Arc<Reading> {
+        &self.read
     }
 
     /// The parsed `Drawing.ext["LAMB"]`.
     pub fn document(&self) -> &LambDocument {
-        &self.doc
+        &self.read.doc
     }
 
     pub fn drawing(&self) -> &'a Drawing {
@@ -128,30 +191,43 @@ impl<'a> DrawingProject<'a> {
 
 impl ProjectRead for DrawingProject<'_> {
     fn views(&self) -> impl Iterator<Item = ViewRef<'_>> {
-        self.doc.views.iter().map(view_ref)
+        self.read.doc.views.iter().map(view_ref)
     }
 
     fn entities(&self, view: Id) -> impl Iterator<Item = EntityRef<'_>> {
-        entities(self.drawing, &self.doc, &self.entity_data, view)
+        entities(self.drawing, &self.read.doc, &self.read.entity_data, view)
     }
 
     fn links(&self) -> impl Iterator<Item = &LinkRecord> {
-        self.doc.links.iter()
+        self.read.doc.links.iter()
     }
 
     fn layers(&self) -> &[DrawingLayer] {
-        &self.layers
+        &self.read.layers
     }
 
     fn level(&self, id: Id) -> Option<&Level> {
-        self.doc.levels.iter().find(|l| l.id == id)
+        self.read.doc.levels.iter().find(|l| l.id == id)
     }
 
     fn defaults(&self) -> &ProjectDefaults {
-        &self.doc.defaults
+        &self.read.doc.defaults
     }
 
     fn suppressed_proposals(&self) -> &[String] {
-        &self.doc.suppressed_proposals
+        &self.read.doc.suppressed_proposals
+    }
+
+    fn entity(&self, id: Id) -> Option<EntityRef<'_>> {
+        let h = Handle(id.0);
+        self.blocks.iter().find_map(|(view, store)| Some(entity_ref(&self.read.entity_data, *view, store.get(h)?)))
+    }
+
+    fn entity_view_id(&self, id: Id) -> Option<Id> {
+        self.blocks.iter().find(|(_, store)| store.contains(Handle(id.0))).map(|(view, _)| *view)
+    }
+
+    fn links_touching(&self, entity: Id) -> Vec<&LinkRecord> {
+        links_touching(&self.read.doc.links, &self.read.links_at, entity)
     }
 }
