@@ -32,6 +32,7 @@ mod merge;
 mod mleader_content;
 mod mleader_edit;
 mod modify;
+pub use griphot::GripStep;
 pub(crate) use modify::Erased;
 pub use modify::applied_scale_factor;
 mod modify2;

@@ -207,6 +207,17 @@ fn snap_cycle(app: &mut CadApp, raw: Vec2, ap: f64) -> Option<usize> {
     c.map(|c| c.index)
 }
 
+/// The snaps within `ap` of `raw` that Tab cycles at the prompt on show: those of the one-pick
+/// override, else of the running snaps.
+pub(crate) fn tab_candidates(app: &CadApp, raw: Vec2, ap: f64) -> Vec<snap::SnapHit> {
+    let Some(prompt) = app.session.current_prompt() else { return Vec::new() };
+    let Ok(st) = app.session.state() else { return Vec::new() };
+    let s = &app.session.settings;
+    let osmode = app.session.snap_override().unwrap_or(s.osmode) | if s.osnaphatch { snap::mode::HATCH } else { 0 };
+    let (space, frozen) = (st.edit_space(), st.viewport_frozen());
+    cadcraft_engine::pointmod::snap_candidates_with_frozen(&st.doc, &space, raw, ap, osmode, prompt.base, prompt.deferred, frozen)
+}
+
 /// The cursor under a one-pick object snap override (`Session::snap_override`: END, NON…) or
 /// while Tab cycles the candidates: the snap of that mode (or the cycled candidate) replaces
 /// what the running snaps found; with none, a running snap no longer holds the cursor.
@@ -228,7 +239,7 @@ pub(super) fn override_cursor(app: &mut CadApp, raw: Vec2, xf: &Xf) {
     let frozen = st.viewport_frozen();
     let hit = match cycle {
         Some(i) => {
-            let cands = cadcraft_engine::pointmod::snap_candidates_with_frozen(&st.doc, &space, raw, ap, osmode, base, deferred, frozen);
+            let cands = tab_candidates(app, raw, ap);
             cands.get(i % cands.len().max(1)).copied()
         }
         None => snap::osnap_with_frozen(&st.doc, &space, raw, ap, osmode, base, deferred, frozen),

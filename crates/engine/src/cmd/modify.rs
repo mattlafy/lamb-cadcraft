@@ -30,6 +30,7 @@ mod trim;
 use break_join::{BreakAtPointM, BreakM, run_break, run_breakat, run_join};
 use explode::run_explode;
 pub(crate) use explode::{explode_kind, explode_with};
+pub(crate) use fillet::change_preview;
 use fillet::{FilletM, run_chamfer, run_fillet};
 use offset::{OffsetM, run_offset};
 use oops::run_oops;

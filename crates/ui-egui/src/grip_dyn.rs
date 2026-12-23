@@ -38,10 +38,42 @@ fn distance_base(app: &CadApp) -> Option<Vec2> {
     crate::cmdline::dyn_frame(app).and_then(|_| app.session.current_prompt()).filter(|p| p.distance).and_then(|p| p.base)
 }
 
+/// Tab while a polyline grip is hot (fork, LAMB T768): what the click will do goes on to its next
+/// step ([`cadcraft_engine::Session::next_grip_step`]), or the snaps cycle when the cursor is away
+/// from the grip with two or more of them under it. `false` when no such grip is hot, or a value is
+/// typed or locked: Tab then belongs to the value boxes.
+pub fn step(app: &mut CadApp, ctx: &egui::Context) -> bool {
+    let Some(grip) = app.session.grip_step() else { return false };
+    // Brings the fields' state up to date: a value locked at another grip is gone.
+    dims(app);
+    if !app.cmd.buffer.is_empty() || !app.canvas.grip_dyn.locked.is_empty() || app.cmd.second_locked() {
+        return false;
+    }
+    if snaps_to_cycle(app, ctx, grip.at) {
+        app.canvas.snap_tab = true;
+    } else if let Err(e) = app.session.next_grip_step() {
+        app.session.echo(e.to_string());
+    }
+    true
+}
+
+/// Whether the cursor is farther than the snap aperture from `grip` with two or more snaps under it.
+fn snaps_to_cycle(app: &CadApp, ctx: &egui::Context, grip: Vec2) -> bool {
+    let Some(xf) = app.canvas.xf else { return false };
+    // The pointer itself, not the snap it is held on; off the drawing (a finger on the key
+    // toolbar) the cursor stays where it was.
+    let on_canvas = ctx.pointer_latest_pos().filter(|p| app.canvas.rect.is_some_and(|r| r.contains(*p)));
+    let Some(raw) = on_canvas.map(|p| xf.to_world(p)).or(app.canvas.cursor) else { return false };
+    let ap = app.session.settings.aperture / xf.scale;
+    raw.dist(grip) > ap && crate::canvas::tab_candidates(app, raw, ap).len() > 1
+}
+
 /// The dimensions on show, after bringing the fields' state up to date with the prompt (empty when
 /// no grip is stretched, no distance is asked for, or the value boxes aren't live).
 pub fn dims(app: &mut CadApp) -> Vec<GripDim> {
-    let grip = crate::cmdline::dyn_frame(app).and_then(|_| app.session.current_prompt()).and_then(|p| p.grip);
+    // A polyline grip's other steps have no dimension of the grip to type.
+    let moving = app.session.grip_step().is_none_or(|g| g.moving);
+    let grip = crate::cmdline::dyn_frame(app).filter(|_| moving).and_then(|_| app.session.current_prompt()).and_then(|p| p.grip);
     let base = distance_base(app);
     let st = &mut app.canvas.grip_dyn;
     if st.grip != grip || st.base != base {
@@ -300,6 +332,107 @@ mod tests {
         app.session.input(Input::Point(Vec2::new(10.0, 10.0))).unwrap();
         let lines = app.session.doc().unwrap().model.iter().filter(|e| matches!(e.kind, EntityKind::Line(_))).count();
         assert_eq!(lines, 2, "Copy mode stretched a copy");
+    }
+
+    /// A polyline with the grip at `grip` hot, and the pointer over `cursor` (LAMB T768).
+    fn hot_polyline(grip: Vec2, cursor: Vec2) -> (CadApp, egui::Context) {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let vertices = serde_json::json!([[0, 0], [100, 0], [100, 100]]);
+        app.session.execute("pline", &serde_json::json!({ "vertices": vertices })).unwrap();
+        // Two ends close together and a lone one, away from the polyline's grips.
+        for x in [40.0, 40.2, 70.0] {
+            app.session.execute("line", &serde_json::json!({"points": [[x, 60], [x, 90]]})).unwrap();
+        }
+        app.session.settings.osmode = cadcraft_engine::snap::mode::END;
+        app.session.settings.dynmode = true;
+        let h = app.session.doc().unwrap().model.handles()[0];
+        app.session.set_selection(vec![h]);
+        app.session.zoom_extents().unwrap();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        run_frame(&mut app, &ctx, Vec::new());
+        run_frame(&mut app, &ctx, Vec::new());
+        let i = app.session.grips_of(h).unwrap().iter().position(|g| g.near(grip, 1e-9)).unwrap();
+        app.session.start_grip_edit(&[(h, i)]).unwrap();
+        let at = app.canvas.xf.unwrap().to_screen(cursor);
+        run_frame(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        run_frame(&mut app, &ctx, Vec::new());
+        (app, ctx)
+    }
+
+    fn at_step(app: &CadApp, name: &str) {
+        let text = app.session.prompt_text();
+        assert!(text.contains(&format!("** {name} **")), "{name}: {text}");
+    }
+
+    const CORNER: Vec2 = Vec2::new(100.0, 0.0);
+    const CLEAR: Vec2 = Vec2::new(70.0, 30.0);
+
+    #[test]
+    fn tab_steps_a_polyline_grip_and_only_the_move_shows_value_boxes() {
+        for cursor in [CLEAR, CORNER] {
+            let (mut app, ctx) = hot_polyline(CORNER, cursor);
+            assert!(!dims(&mut app).is_empty(), "the move step's boxes");
+            for name in ["ADD VERTEX BEFORE", "ADD VERTEX AFTER", "REMOVE VERTEX"] {
+                run_frame(&mut app, &ctx, key(egui::Key::Tab));
+                at_step(&app, name);
+                assert!(dims(&mut app).is_empty(), "{name}");
+            }
+            run_frame(&mut app, &ctx, key(egui::Key::Tab));
+            at_step(&app, "STRETCH");
+            assert!(!dims(&mut app).is_empty());
+            assert_eq!(app.canvas.grip_dyn.active, 0, "Tab did not move between the boxes");
+        }
+        // Dynamic Input off: the same steps.
+        let (mut app, ctx) = hot_polyline(Vec2::new(50.0, 0.0), CLEAR);
+        app.session.settings.dynmode = false;
+        for name in ["BULGE", "SPLIT", "STRETCH"] {
+            run_frame(&mut app, &ctx, key(egui::Key::Tab));
+            at_step(&app, name);
+        }
+    }
+
+    #[test]
+    fn a_typed_or_locked_value_and_shift_keep_tab_in_the_value_boxes() {
+        let (mut app, ctx) = hot_polyline(CORNER, CLEAR);
+        let n = dims(&mut app).len();
+        assert!(n > 1, "{n}");
+        let shift = egui::Modifiers::SHIFT;
+        let shift_tab = || vec![Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: shift }];
+        run_frame(&mut app, &ctx, shift_tab());
+        at_step(&app, "STRETCH");
+        assert_eq!(app.canvas.grip_dyn.active, 1, "Shift+Tab: the next box");
+        for _ in 1..n {
+            run_frame(&mut app, &ctx, shift_tab());
+        }
+        assert_eq!(app.canvas.grip_dyn.active, 0);
+        // Typed: Tab locks it. Locked: Tab moves on.
+        run_frame(&mut app, &ctx, vec![Event::Text("80".into())]);
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        assert_eq!(app.canvas.grip_dyn.locked, [(0, "80".to_owned())]);
+        assert_eq!(app.canvas.grip_dyn.active, 1);
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        assert_eq!(app.canvas.grip_dyn.active, 2 % n);
+        at_step(&app, "STRETCH");
+    }
+
+    #[test]
+    fn tab_cycles_two_snaps_away_from_the_polyline_grip() {
+        let (mut app, ctx) = hot_polyline(CORNER, Vec2::new(40.05, 60.0));
+        let first = app.canvas.snap.expect("a snap").point;
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        run_frame(&mut app, &ctx, Vec::new());
+        at_step(&app, "STRETCH");
+        let second = app.canvas.snap.expect("a snap").point;
+        assert!(!first.near(second, 1e-9), "{first:?} then {second:?}");
+        assert_eq!(app.canvas.grip_dyn.active, 0);
+        // Over one snap away from the grip, Tab steps.
+        let one = app.canvas.xf.unwrap().to_screen(Vec2::new(70.0, 60.0));
+        run_frame(&mut app, &ctx, vec![Event::PointerMoved(one)]);
+        run_frame(&mut app, &ctx, Vec::new());
+        assert!(app.canvas.snap.is_some());
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        at_step(&app, "ADD VERTEX BEFORE");
     }
 
     /// CIRCLE's radius prompt shows one distance field from the centre, not the pointer boxes

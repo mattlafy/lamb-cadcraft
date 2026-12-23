@@ -486,6 +486,14 @@ fn pieces(k: &EntityKind) -> Vec<EntityKind> {
     }
 }
 
+/// What changing an object from `before` to `after` removes and draws, in pieces.
+pub(crate) fn change_preview(s: &Session, before: &EntityKind, after: &EntityKind) -> crate::PickPreview {
+    let common = s.current_common();
+    let ent = |kind: EntityKind| Entity { handle: Handle(0), common: common.clone(), kind };
+    let (removed, added) = piece_diff(&pieces(before), &pieces(after));
+    crate::PickPreview { highlight: Vec::new(), removed: removed.into_iter().map(ent).collect(), added: added.into_iter().map(ent).collect() }
+}
+
 /// The part of an object a pick at `p` names: a polyline's nearest segment, else the object.
 fn part_at(k: &EntityKind, p: Vec2) -> EntityKind {
     if let EntityKind::LwPolyline(pl) = k {

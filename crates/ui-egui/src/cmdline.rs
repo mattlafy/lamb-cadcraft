@@ -555,7 +555,11 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                     }
                 }
                 Key::Tab => {
-                    tab(app);
+                    // LAMB (fork): T768 — a hot polyline grip goes on to its next step; Shift+Tab
+                    // still reaches the value boxes.
+                    if modifiers.shift || !crate::grip_dyn::step(app, ctx) {
+                        tab(app);
+                    }
                 }
                 Key::Delete if app.cmd.buffer.is_empty() && !app.session.prompting() => {
                     let _ = app.run("erase.selection", serde_json::json!({}));

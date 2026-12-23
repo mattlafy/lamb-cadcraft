@@ -350,9 +350,11 @@ fn shift_params(e: &mut cadcraft_doc::Ellipse, by: f64) {
 pub enum GripAction {
     /// Polyline: insert a vertex after this vertex, or on this segment.
     AddVertex,
+    /// Polyline: insert a vertex before this vertex.
+    AddVertexBefore,
     /// Polyline: remove this vertex.
     RemoveVertex,
-    /// Polyline: make this straight segment an arc through a picked point.
+    /// Polyline: make this segment an arc through a picked point.
     ToArc,
     /// Polyline: make this arc segment straight.
     ToLine,
@@ -367,6 +369,7 @@ impl GripAction {
     pub fn keyword(self) -> &'static str {
         match self {
             GripAction::AddVertex => "Add vertex",
+            GripAction::AddVertexBefore => "add vertex beFore",
             GripAction::RemoveVertex => "Remove vertex",
             GripAction::ToArc => "conVert to arc",
             GripAction::ToLine => "conVert to line",
@@ -378,6 +381,7 @@ impl GripAction {
     pub fn label(self) -> &'static str {
         match self {
             GripAction::AddVertex => "Add Vertex",
+            GripAction::AddVertexBefore => "Add Vertex Before",
             GripAction::RemoveVertex => "Remove Vertex",
             GripAction::ToArc => "Convert to Arc",
             GripAction::ToLine => "Convert to Line",
@@ -389,6 +393,7 @@ impl GripAction {
     pub fn title(self) -> &'static str {
         match self {
             GripAction::AddVertex => "** ADD VERTEX **",
+            GripAction::AddVertexBefore => "** ADD VERTEX BEFORE **",
             GripAction::RemoveVertex => "** REMOVE VERTEX **",
             GripAction::ToArc => "** CONVERT TO ARC **",
             GripAction::ToLine => "** CONVERT TO LINE **",
@@ -403,13 +408,15 @@ impl GripAction {
 }
 
 /// The multifunctional options of grip `index` of `kind` (empty when it has only Stretch):
-/// polyline vertices Add/Remove Vertex, polyline segment midpoints Add Vertex and Convert to
+/// polyline vertices Add Vertex (after or before) and Remove Vertex, polyline segment midpoints Add Vertex and Convert to
 /// Arc/Line, line and arc ends Lengthen, the arc midpoint Radius.
 pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
     match kind {
         EntityKind::LwPolyline(p) => match poly_grip(p, index) {
-            Some(PolyGrip::Vertex(_)) if p.vertices.len() > 2 => vec![GripAction::AddVertex, GripAction::RemoveVertex],
-            Some(PolyGrip::Vertex(_)) => vec![GripAction::AddVertex],
+            Some(PolyGrip::Vertex(_)) if p.vertices.len() > 2 => {
+                vec![GripAction::AddVertex, GripAction::AddVertexBefore, GripAction::RemoveVertex]
+            }
+            Some(PolyGrip::Vertex(_)) => vec![GripAction::AddVertex, GripAction::AddVertexBefore],
             Some(PolyGrip::Mid(i)) => {
                 let arc = p.vertices.get(i).is_some_and(|v| v.bulge.abs() > 1e-12);
                 vec![GripAction::AddVertex, if arc { GripAction::ToLine } else { GripAction::ToArc }]
@@ -423,30 +430,58 @@ pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
     }
 }
 
+/// What Tab steps through after the move while polyline grip `index` of `kind` is hot (LAMB fork
+/// patch 63), each applied by a click: a segment midpoint bulges the segment (an arc one too) or
+/// splits it; a vertex gets a vertex before it, one after it, or goes, unless only two are left.
+/// Empty for any other grip.
+pub fn grip_steps(kind: &EntityKind, index: usize) -> Vec<GripAction> {
+    let EntityKind::LwPolyline(p) = kind else { return Vec::new() };
+    match poly_grip(p, index) {
+        Some(PolyGrip::Mid(_)) => vec![GripAction::ToArc, GripAction::AddVertex],
+        Some(PolyGrip::Vertex(_)) if p.vertices.len() > 2 => vec![GripAction::AddVertexBefore, GripAction::AddVertex, GripAction::RemoveVertex],
+        Some(PolyGrip::Vertex(_)) => vec![GripAction::AddVertexBefore, GripAction::AddVertex],
+        None => Vec::new(),
+    }
+}
+
+/// Insert a vertex at `to` after vertex `at`: the segment there is split in two straight ones, and
+/// after the last vertex of an open polyline a new segment extends it.
+fn insert_after(p: &mut LwPolyline, at: usize, to: Vec2) -> Option<()> {
+    let v = p.vertices.get_mut(at)?;
+    v.bulge = 0.0;
+    let nv = cadcraft_geom::PolyVertex { p: to, bulge: 0.0, ..*v };
+    p.vertices.insert(at + 1, nv);
+    Some(())
+}
+
 /// The object after the multifunctional `action` on grip `index`, with the picked point `to`
 /// (Add Vertex: the new vertex; Convert to Arc: a point on the arc; Lengthen: the new end,
 /// projected onto the object; Radius: a point on the new circle) or the typed `value` (Lengthen:
 /// the change in length; Radius: the new radius). `None` when the option doesn't apply or the
 /// result would be degenerate.
 pub fn grip_action(kind: &EntityKind, index: usize, action: GripAction, to: Option<Vec2>, value: Option<f64>) -> Option<EntityKind> {
-    if !grip_actions(kind, index).contains(&action) || to.is_some_and(|p| !p.is_finite()) || value.is_some_and(|v| !v.is_finite()) {
+    let applies = grip_actions(kind, index).contains(&action) || grip_steps(kind, index).contains(&action);
+    if !applies || to.is_some_and(|p| !p.is_finite()) || value.is_some_and(|v| !v.is_finite()) {
         return None;
     }
     let mut k = kind.clone();
     match (&mut k, action) {
         (EntityKind::LwPolyline(p), GripAction::AddVertex) => {
+            let (PolyGrip::Vertex(at) | PolyGrip::Mid(at)) = poly_grip(p, index)?;
+            insert_after(p, at, to?)?;
+        }
+        (EntityKind::LwPolyline(p), GripAction::AddVertexBefore) => {
             let to = to?;
-            let at = match poly_grip(p, index)? {
-                PolyGrip::Vertex(i) | PolyGrip::Mid(i) => i,
-            };
-            if at >= p.vertices.len() {
-                return None;
+            let PolyGrip::Vertex(i) = poly_grip(p, index)? else { return None };
+            // The segment into the vertex starts at the one before it, round the end when closed.
+            let prev = if i == 0 && p.closed { p.vertices.len().checked_sub(1) } else { i.checked_sub(1) };
+            match prev {
+                Some(at) => insert_after(p, at, to)?,
+                None => {
+                    let first = *p.vertices.first()?;
+                    p.vertices.insert(0, cadcraft_geom::PolyVertex { p: to, bulge: 0.0, ..first });
+                }
             }
-            let v = p.vertices.get_mut(at)?;
-            // The segment is split in two straight ones.
-            v.bulge = 0.0;
-            let nv = cadcraft_geom::PolyVertex { p: to, bulge: 0.0, ..*v };
-            p.vertices.insert(at + 1, nv);
         }
         (EntityKind::LwPolyline(p), GripAction::RemoveVertex) => {
             let PolyGrip::Vertex(i) = poly_grip(p, index)? else { return None };
