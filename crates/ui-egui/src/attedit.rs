@@ -186,6 +186,36 @@ pub fn apply(app: &mut CadApp) -> bool {
     }
 }
 
+/// The tag of row `i`, in bold while the row is current; the label's id names its value box.
+fn tag_label(ui: &mut egui::Ui, st: &State, i: usize) -> Option<egui::Id> {
+    let r = st.rows.get(i)?;
+    let tag = if r.invisible { format!("{} ({})", r.tag, crate::i18n::t("invisible")) } else { r.tag.clone() };
+    Some(ui.label(if st.current == Some(i) { RichText::new(tag).strong() } else { RichText::new(tag) }).id)
+}
+
+/// The value box of row `i`, `width` wide, named by the label `tag`.
+fn value_box(ui: &mut egui::Ui, st: &mut State, i: usize, tag: egui::Id, width: f32) {
+    let current = st.current == Some(i);
+    let Some(r) = st.rows.get_mut(i) else { return };
+    let edit = if r.multiline || r.value.contains(['\n', '\r']) {
+        egui::TextEdit::multiline(&mut r.typed).desired_rows(2)
+    } else {
+        egui::TextEdit::singleline(&mut r.typed)
+    };
+    let resp = ui.add_enabled(r.editable, edit.desired_width(width)).labelled_by(tag);
+    if resp.has_focus() {
+        st.current = Some(i);
+    }
+    if current && st.focus {
+        resp.request_focus();
+        resp.scroll_to_me(Some(egui::Align::Center));
+        st.focus = false;
+    }
+    if !r.editable {
+        let _ = resp.on_disabled_hover_text(crate::tl!("Constant"));
+    }
+}
+
 pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     // The reference went away (undo, erase from the command line) or another drawing is active:
     // nothing to edit.
@@ -195,71 +225,71 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     }
     let t = Tokens::get();
     let mut choice: Option<&str> = None;
+    let phone = app.phone_layout();
     let st = &mut app.attedit;
-    egui::Window::new(crate::tl!("Attribute Editor"))
+    let window = egui::Window::new(crate::tl!("Attribute Editor"))
         .id(egui::Id::unique("Attribute Editor"))
         .open(open)
         .collapsible(false)
         .resizable(true)
         .default_width(460.0)
         .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(crate::tl!("Block:")).color(t.text_dim));
-                ui.label(&st.block);
-            });
-            ui.add_space(6.0);
+        .default_pos(ctx.content_rect().center());
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(crate::tl!("Block:")).color(t.text_dim));
+            ui.label(&st.block);
+        });
+        ui.add_space(6.0);
+        if phone {
+            // LAMB (fork, T762): one column, scrolled by the window.
+            for i in 0..st.rows.len() {
+                if let Some(tag) = tag_label(ui, st, i) {
+                    if let Some(r) = st.rows.get(i).filter(|r| !r.prompt.is_empty()) {
+                        ui.label(RichText::new(&r.prompt).color(t.text_dim));
+                    }
+                    value_box(ui, st, i, tag, f32::INFINITY);
+                }
+                ui.add_space(4.0);
+            }
+        } else {
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 egui::Grid::new("attedit-rows").num_columns(3).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
                     ui.label(RichText::new(crate::tl!("Tag")).color(t.text_dim));
                     ui.label(RichText::new(crate::tl!("Prompt")).color(t.text_dim));
                     ui.label(RichText::new(crate::tl!("Value")).color(t.text_dim));
                     ui.end_row();
-                    for (i, r) in st.rows.iter_mut().enumerate() {
-                        let current = st.current == Some(i);
-                        let tag = if r.invisible { format!("{} ({})", r.tag, crate::i18n::t("invisible")) } else { r.tag.clone() };
-                        let tag_label = ui.label(if current { RichText::new(tag).strong() } else { RichText::new(tag) });
-                        ui.label(&r.prompt);
-                        let edit = if r.multiline || r.value.contains(['\n', '\r']) {
-                            egui::TextEdit::multiline(&mut r.typed).desired_rows(2)
-                        } else {
-                            egui::TextEdit::singleline(&mut r.typed)
-                        };
-                        let resp = ui.add_enabled(r.editable, edit.desired_width(220.0)).labelled_by(tag_label.id);
-                        if resp.has_focus() {
-                            st.current = Some(i);
-                        }
-                        if current && st.focus {
-                            resp.request_focus();
-                            resp.scroll_to_me(Some(egui::Align::Center));
-                            st.focus = false;
-                        }
-                        if !r.editable {
-                            let _ = resp.on_disabled_hover_text(crate::tl!("Constant"));
+                    for i in 0..st.rows.len() {
+                        if let Some(tag) = tag_label(ui, st, i) {
+                            if let Some(r) = st.rows.get(i) {
+                                ui.label(&r.prompt);
+                            }
+                            value_box(ui, st, i, tag, 220.0);
                         }
                         ui.end_row();
                     }
                 });
             });
-            if let Some(e) = &st.error {
-                ui.add_space(4.0);
-                ui.colored_label(t.warn, e);
+        }
+        if let Some(e) = &st.error {
+            ui.add_space(4.0);
+            ui.colored_label(t.warn, e);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let dirty = !changed(&st.rows).is_empty();
+            if ui.button(crate::tl!("OK")).clicked() {
+                choice = Some("ok");
             }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let dirty = !changed(&st.rows).is_empty();
-                if ui.button(crate::tl!("OK")).clicked() {
-                    choice = Some("ok");
-                }
-                if ui.button(crate::tl!("Cancel")).clicked() {
-                    choice = Some("cancel");
-                }
-                if ui.add_enabled(dirty, egui::Button::new(crate::tl!("Apply"))).clicked() {
-                    choice = Some("apply");
-                }
-            });
+            if ui.button(crate::tl!("Cancel")).clicked() {
+                choice = Some("cancel");
+            }
+            if ui.add_enabled(dirty, egui::Button::new(crate::tl!("Apply"))).clicked() {
+                choice = Some("apply");
+            }
         });
+        crate::phone::follow_focus(phone, ui);
+    });
     match choice {
         Some("ok") => {
             if apply(app) {

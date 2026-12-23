@@ -318,67 +318,80 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let mut changed = false;
     let mut lost_focus = false;
     let mut center_changed = false;
-    egui::Window::new(title)
+    let phone = app.phone_layout();
+    let window = egui::Window::new(title)
         .id(egui::Id::unique("array_dialog"))
         .open(open)
         .collapsible(false)
         .resizable(true)
-        .max_size(ctx.input(|i| i.viewport_rect()).size() - egui::vec2(16.0, 16.0))
-        .show(ctx, |ui| {
-            // The parameter fields scroll; the error, hint and buttons stay outside.
-            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                let fields = ui.add_enabled_ui(!selecting, |ui| {
-                    let mut lost_focus = false;
-                    let (changed, lf, cc) = match live.kind {
-                        ArrayLiveKind::Rectangular => {
-                            let (changed, lf) = rect_fields(ui, &mut cols, &mut edited);
-                            (changed, lf, true)
-                        }
-                        ArrayLiveKind::Polar => polar_fields(ui, &mut center, &mut items, &mut edited, &mut action, !live.edit),
-                    };
-                    lost_focus |= lf;
-                    let (common_changed, common_lf) = common_fields(ui, &mut rows, &mut levels, &mut edited, !live.edit);
-                    lost_focus |= common_lf;
-                    center_changed = cc;
-                    (changed | common_changed, lost_focus)
-                });
-                changed |= fields.inner.0;
-                lost_focus |= fields.inner.1;
+        .max_size(ctx.input(|i| i.viewport_rect()).size() - egui::vec2(16.0, 16.0));
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        let mut params = |ui: &mut egui::Ui| {
+            let fields = ui.add_enabled_ui(!selecting, |ui| {
+                let mut lost_focus = false;
+                let (changed, lf, cc) = match live.kind {
+                    ArrayLiveKind::Rectangular => {
+                        let (changed, lf) = rect_fields(ui, &mut cols, &mut edited);
+                        (changed, lf, true)
+                    }
+                    ArrayLiveKind::Polar => polar_fields(ui, &mut center, &mut items, &mut edited, &mut action, !live.edit),
+                };
+                lost_focus |= lf;
+                let (common_changed, common_lf) = common_fields(ui, &mut rows, &mut levels, &mut edited, !live.edit);
+                lost_focus |= common_lf;
+                center_changed = cc;
+                (changed | common_changed, lost_focus)
             });
-            if let Some(e) = &st.error {
-                ui.colored_label(Tokens::get().warn, e);
+            changed |= fields.inner.0;
+            lost_focus |= fields.inner.1;
+        };
+        // The parameter fields scroll; the error, hint and buttons stay outside. On a phone the
+        // window scrolls them all.
+        if phone {
+            params(ui);
+        } else {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, params);
+        }
+        if let Some(e) = &st.error {
+            ui.colored_label(Tokens::get().warn, e);
+        }
+        if let Some(h) = &st.hint {
+            ui.label(crate::i18n::t(h));
+        }
+        ui.separator();
+        let row = |ui: &mut egui::Ui| {
+            let (ok_label, cancel) = buttons(live.edit);
+            if ui.add_enabled(!selecting, egui::Button::new(ok_label)).clicked() {
+                action = Action::Ok;
             }
-            if let Some(h) = &st.hint {
-                ui.label(crate::i18n::t(h));
+            if cancel && ui.button(crate::tl!("Cancel")).clicked() {
+                action = Action::Cancel;
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                let (ok_label, cancel) = buttons(live.edit);
-                if ui.add_enabled(!selecting, egui::Button::new(ok_label)).clicked() {
-                    action = Action::Ok;
-                }
-                if cancel && ui.button(crate::tl!("Cancel")).clicked() {
-                    action = Action::Cancel;
-                }
-                // Edit-only actions: sent to the running command only at the Main prompt.
-                let at_main = app.session.current_prompt().is_some_and(|p| p.keywords.iter().any(|k| k == "REPlace"));
-                if live.edit && at_main && !selecting {
-                    for (label, kw) in [
-                        (crate::tl!("Source"), "Source"),
-                        (crate::tl!("Replace"), "REPlace"),
-                        (crate::tl!("Base point"), "Base point"),
-                        (crate::tl!("Reset"), "RESet"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            action = Action::Keyword(kw);
-                        }
+            // Edit-only actions: sent to the running command only at the Main prompt.
+            let at_main = app.session.current_prompt().is_some_and(|p| p.keywords.iter().any(|k| k == "REPlace"));
+            if live.edit && at_main && !selecting {
+                for (label, kw) in [
+                    (crate::tl!("Source"), "Source"),
+                    (crate::tl!("Replace"), "REPlace"),
+                    (crate::tl!("Base point"), "Base point"),
+                    (crate::tl!("Reset"), "RESet"),
+                ] {
+                    if ui.button(label).clicked() {
+                        action = Action::Keyword(kw);
                     }
                 }
-                if selecting {
-                    ui.label(crate::tl!("Select objects first"));
-                }
-            });
-        });
+            }
+            if selecting {
+                ui.label(crate::tl!("Select objects first"));
+            }
+        };
+        if phone {
+            ui.horizontal_wrapped(row);
+        } else {
+            ui.horizontal(row);
+        }
+        crate::phone::follow_focus(phone, ui);
+    });
     edited.cols = u64::from(cols);
     edited.rows = u64::from(rows);
     edited.levels = u64::from(levels);

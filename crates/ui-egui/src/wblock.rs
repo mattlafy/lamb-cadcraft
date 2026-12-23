@@ -162,120 +162,124 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let mut pick_base = false;
     let mut pick_file: Option<String> = None;
 
-    egui::Window::new(crate::tl!("Write Block"))
+    let phone = app.phone_layout();
+    let window = egui::Window::new(crate::tl!("Write Block"))
         .id(egui::Id::unique("Write Block"))
         .open(open)
         .collapsible(false)
         .resizable(false)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
-        .min_width(420.0)
-        .show(ctx, |ui| {
-            ui.set_max_width(480.0);
+        .min_width(420.0);
+    crate::phone::fit_window(phone, ctx, window).show(ctx, |ui| {
+        ui.set_max_width(crate::phone::fit_width(phone, ctx, &egui::Frame::window(&ctx.global_style()), 480.0));
 
-            // ── Source ──────────────────────────────────────────────────────
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(crate::tl!("Source"));
-                ui.add_space(4.0);
+        // ── Source ──────────────────────────────────────────────────────
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(crate::tl!("Source"));
+            ui.add_space(4.0);
 
-                // Block radio + dropdown
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut app.wblock.source, Source::Block, crate::tl!("Block"));
-                    ui.add_space(8.0);
-                    ui.add_enabled_ui(app.wblock.source == Source::Block, |ui| {
-                        egui::ComboBox::from_id_salt("wblock_block_name")
-                            .selected_text(if app.wblock.block_name.is_empty() { crate::tl!("(select)") } else { app.wblock.block_name.as_str() })
-                            .width(220.0)
-                            .show_ui(ui, |ui| {
-                                for n in &block_names {
-                                    ui.selectable_value(&mut app.wblock.block_name, n.clone(), n);
-                                }
-                            });
-                    });
-                });
-
-                ui.radio_value(&mut app.wblock.source, Source::EntireDrawing, crate::tl!("Entire drawing"));
-                ui.radio_value(&mut app.wblock.source, Source::Objects, crate::tl!("Objects"));
-
-                ui.add_space(4.0);
-
-                // Objects + base point sub-section (only when Objects selected)
-                ui.add_enabled_ui(app.wblock.source == Source::Objects, |ui| {
-                    // Base point
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(crate::tl!("Base point"));
-                            ui.add_space(8.0);
-                            if ui.small_button(crate::tl!("Pick point")).clicked() {
-                                pick_base = true;
+            // Block radio + dropdown
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut app.wblock.source, Source::Block, crate::tl!("Block"));
+                ui.add_space(8.0);
+                ui.add_enabled_ui(app.wblock.source == Source::Block, |ui| {
+                    let combo = egui::ComboBox::from_id_salt("wblock_block_name");
+                    let combo = if phone { combo.truncate().width(ui.available_width().min(220.0)) } else { combo.width(220.0) };
+                    combo
+                        .selected_text(if app.wblock.block_name.is_empty() { crate::tl!("(select)") } else { app.wblock.block_name.as_str() })
+                        .show_ui(ui, |ui| {
+                            for n in &block_names {
+                                ui.selectable_value(&mut app.wblock.block_name, n.clone(), n);
                             }
                         });
-                        egui::Grid::new("wblock_base").num_columns(2).spacing(vec2(6.0, 4.0)).show(ui, |ui| {
-                            ui.label("X");
-                            ui.add(egui::TextEdit::singleline(&mut app.wblock.base_x).desired_width(120.0).hint_text("0"));
-                            ui.end_row();
-                            ui.label("Y");
-                            ui.add(egui::TextEdit::singleline(&mut app.wblock.base_y).desired_width(120.0).hint_text("0"));
-                            ui.end_row();
-                        });
-                    });
+                });
+            });
 
-                    // Object count + Select button
+            ui.radio_value(&mut app.wblock.source, Source::EntireDrawing, crate::tl!("Entire drawing"));
+            ui.radio_value(&mut app.wblock.source, Source::Objects, crate::tl!("Objects"));
+
+            ui.add_space(4.0);
+
+            // Objects + base point sub-section (only when Objects selected)
+            ui.add_enabled_ui(app.wblock.source == Source::Objects, |ui| {
+                // Base point
+                egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let n = app.wblock.picked_handles.len();
-                        if n == 0 {
-                            ui.colored_label(t.warn, crate::tl!("No objects selected"));
-                        } else {
-                            ui.label(crate::i18n::count(n as u64, "{n} object selected", "{n} objects selected"));
-                        }
+                        ui.strong(crate::tl!("Base point"));
                         ui.add_space(8.0);
-                        if ui.button(crate::tl!("Select objects")).clicked() {
-                            pick_objects = true;
+                        if ui.small_button(crate::tl!("Pick point")).clicked() {
+                            pick_base = true;
                         }
                     });
+                    egui::Grid::new("wblock_base").num_columns(2).spacing(vec2(6.0, 4.0)).show(ui, |ui| {
+                        ui.label("X");
+                        ui.add(egui::TextEdit::singleline(&mut app.wblock.base_x).desired_width(120.0).hint_text("0"));
+                        ui.end_row();
+                        ui.label("Y");
+                        ui.add(egui::TextEdit::singleline(&mut app.wblock.base_y).desired_width(120.0).hint_text("0"));
+                        ui.end_row();
+                    });
                 });
-            });
 
-            ui.add_space(6.0);
-
-            // ── Destination ─────────────────────────────────────────────────
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(crate::tl!("Destination"));
-                ui.add_space(4.0);
-                ui.label(crate::tl!("File name and path"));
+                // Object count + Select button
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut app.wblock.path).desired_width(330.0).hint_text("/path/to/output.dxf"));
-                    if ui.button("…").clicked() {
-                        pick_file =
-                            Some(if app.wblock.path.trim().is_empty() { "untitled.dxf".to_string() } else { app.wblock.path.trim().to_string() });
+                    let n = app.wblock.picked_handles.len();
+                    if n == 0 {
+                        ui.colored_label(t.warn, crate::tl!("No objects selected"));
+                    } else {
+                        ui.label(crate::i18n::count(n as u64, "{n} object selected", "{n} objects selected"));
                     }
-                });
-            });
-
-            if let Some(e) = &app.wblock.error {
-                ui.add_space(4.0);
-                ui.colored_label(t.warn, e);
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(crate::tl!("Cancel")).clicked() {
-                        cancel = true;
-                    }
-                    let can_ok = !app.wblock.path.is_empty()
-                        && match app.wblock.source {
-                            Source::Block => !app.wblock.block_name.is_empty(),
-                            Source::Objects => !app.wblock.picked_handles.is_empty(),
-                            Source::EntireDrawing => true,
-                        };
-                    if ui.add_enabled(can_ok, egui::Button::new(crate::tl!("OK"))).clicked() {
-                        ok = true;
+                    ui.add_space(8.0);
+                    if ui.button(crate::tl!("Select objects")).clicked() {
+                        pick_objects = true;
                     }
                 });
             });
         });
+
+        ui.add_space(6.0);
+
+        // ── Destination ─────────────────────────────────────────────────
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(crate::tl!("Destination"));
+            ui.add_space(4.0);
+            ui.label(crate::tl!("File name and path"));
+            ui.horizontal(|ui| {
+                // On a phone the "…" button gets its room first.
+                let width = if phone { (ui.available_width() - 48.0).clamp(0.0, 330.0) } else { 330.0 };
+                ui.add(egui::TextEdit::singleline(&mut app.wblock.path).desired_width(width).hint_text("/path/to/output.dxf"));
+                if ui.button("…").clicked() {
+                    pick_file = Some(if app.wblock.path.trim().is_empty() { "untitled.dxf".to_string() } else { app.wblock.path.trim().to_string() });
+                }
+            });
+        });
+
+        if let Some(e) = &app.wblock.error {
+            ui.add_space(4.0);
+            ui.colored_label(t.warn, e);
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(crate::tl!("Cancel")).clicked() {
+                    cancel = true;
+                }
+                let can_ok = !app.wblock.path.is_empty()
+                    && match app.wblock.source {
+                        Source::Block => !app.wblock.block_name.is_empty(),
+                        Source::Objects => !app.wblock.picked_handles.is_empty(),
+                        Source::EntireDrawing => true,
+                    };
+                if ui.add_enabled(can_ok, egui::Button::new(crate::tl!("OK"))).clicked() {
+                    ok = true;
+                }
+            });
+        });
+        crate::phone::follow_focus(phone, ui);
+    });
 
     if crate::framework::escape_pressed(ctx) {
         cancel = true;
