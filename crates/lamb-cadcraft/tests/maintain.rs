@@ -15,8 +15,9 @@ use cadcraft_doc::{Drawing, Handle};
 use cadcraft_engine::Session;
 use lamb_cadcraft::{DrawingProject, commands, install, maintain_links, project_to_drawing, read_document, view_block_name};
 use lamb_core::derivation::linking::link_still_coincides;
-use lamb_core::derivation::markers::compute_markers_for_view;
+use lamb_core::derivation::markers::{MarkerShape, compute_link_markers_for_view, compute_markers_for_view};
 use lamb_core::derivation::read::ProjectRead;
+use lamb_core::derivation::resolve::{ProvenanceKind, resolve_seen_z};
 use lamb_core::geometry::polyline::resolved_segments;
 use lamb_core::geometry::{Point2, Polyline2};
 use lamb_core::model::{AnyView, Id, LinkRecord, Project};
@@ -1772,6 +1773,14 @@ fn building(
     sections: &[([f64; 2], [f64; 2], &[Pts<'_>])],
     links: &[(LinkEnd, LinkEnd)],
 ) -> Result<Drawing, Box<dyn std::error::Error>> {
+    built(&building_project(plans, sections, links)?)
+}
+
+fn building_project(
+    plans: &[(f64, &[Pts<'_>])],
+    sections: &[([f64; 2], [f64; 2], &[Pts<'_>])],
+    links: &[(LinkEnd, LinkEnd)],
+) -> Result<Project, Box<dyn std::error::Error>> {
     let ident = json!({"originX": 0, "originY": 0, "rotation": 0});
     let pt = |p: &[f64; 2]| json!({"x": p[0], "y": p[1]});
     let id = |view: &str, i: usize| -> u64 {
@@ -1808,14 +1817,18 @@ fn building(
             json!({"a": end(a), "b": end(b), "createdAt": "2026-01-01T00:00:00.000Z", "createdBy": {"kind": "user", "userId": "t"}, "id": id, "origin": "automatic"})
         })
         .collect();
-    let project: Project = serde_json::from_value(json!({
+    Ok(serde_json::from_value(json!({
         "commandLog": [], "name": "T752", "patterns": {}, "schemaVersion": 3, "levels": [],
         "defaults": {"defaultCutHeightMm": 1000, "defaultFloorToFloorMm": 3000, "defaultSurfaceDepthMm": 2700,
             "defaultSurfaceHeightMm": 2700, "dimTextHeightPaperMm": 3, "plotScale": 50, "units": "mm"},
         "layers": [{"color": "#d0d0d0", "defaultRole": "cut", "id": "layer-0", "lineweight": 0.25, "locked": false, "name": "0", "visible": true}],
         "links": links, "views": views
-    }))?;
-    let d = project_to_drawing(&project)?.0;
+    }))?)
+}
+
+/// `project` as a drawing whose links all hold.
+fn built(project: &Project) -> Result<Drawing, Box<dyn std::error::Error>> {
+    let d = project_to_drawing(project)?.0;
     let p = DrawingProject::new(&d)?;
     for l in p.document().links.iter() {
         assert!(link_still_coincides(&p, l)?, "fixture link holds: {l:?}");
@@ -2738,6 +2751,165 @@ fn a_corner_changed_through_tab_leaves_its_links_as_the_menu_does() -> R {
             };
             assert_eq!(run(true)?, run(false)?, "{option}, carry {carry}");
         }
+    }
+    Ok(())
+}
+
+// ----------------------------------- LAMB T771: a face below a plan's cut plane, seen in the plan --
+
+/// Three risers of a stair under the upper floor, on x = 1500, 1800 and 2100.
+const RISER_LINES: [Pts<'_>; 3] = [&[[500.0, 2700.0], [500.0, 2850.0]], &[[800.0, 2550.0], [800.0, 2700.0]], &[[1100.0, 2400.0], [1100.0, 2550.0]]];
+/// The floor opening over the first two.
+const OPENING: Pts<'_> = &[[1500.0, -500.0], [1900.0, -500.0], [1900.0, 500.0], [1500.0, 500.0], [1500.0, -500.0]];
+
+/// P0 on a floor at 0 and P1 on one at 3000 holding `plan`, each cut 1000 up, and S0 on y = 0 from
+/// x = 1000 holding `section`; every line `seen`, on a layer whose default is `seen`.
+fn stairwell(plan: &[Pts<'_>], section: &[Pts<'_>], turned: bool) -> Result<Session, Box<dyn std::error::Error>> {
+    let project = building_project(&[(1000.0, &[]), (4000.0, plan)], &[([1000.0, 0.0], [4000.0, 0.0], section)], &[])?;
+    let mut v = serde_json::to_value(&project)?;
+    let level = |id: u64, floor: f64| json!({"id": id, "name": "L", "order": id, "floorElevation": {"value": floor, "provenance": {"kind": "defaulted", "sourceDefaultId": "t"}}});
+    v["levels"] = json!([level(41, 0.0), level(42, 3000.0)]);
+    v["layers"][0]["defaultRole"] = json!("seen");
+    v["views"][1]["placement"]["levelId"] = json!(42);
+    for view in v["views"].as_array_mut().ok_or("no views")? {
+        for e in view["entities"].as_array_mut().ok_or("no entities")? {
+            e["role"] = json!("seen");
+        }
+    }
+    if turned {
+        // The upper plan a quarter turn about the origin, its lines given in its own coordinates; the section looks the other way.
+        v["views"][1]["placement"]["transform"]["rotation"] = json!(std::f64::consts::FRAC_PI_2);
+        v["views"][2]["placement"]["flipped"] = json!(true);
+    }
+    Ok(opened(built(&serde_json::from_value(v)?)?))
+}
+
+fn view_named(s: &Session, name: &str) -> Result<Id, Box<dyn std::error::Error>> {
+    Ok(DrawingProject::new(s.doc()?)?.views().find(|v| v.name == name).ok_or("no such view")?.id)
+}
+
+/// Whether each diamond of the upper plan is filled, and that no other marker is there.
+fn diamonds(s: &Session) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+    let m = compute_link_markers_for_view(&DrawingProject::new(s.doc()?)?, view_named(s, "P1")?)?;
+    assert!(m.iter().all(|m| m.shape == MarkerShape::Diamond), "{m:?}");
+    Ok(m.iter().map(|m| m.filled).collect())
+}
+
+/// The height plan line `i` of the upper plan is at.
+fn seen_z(s: &Session, line: Id) -> Result<(f64, ProvenanceKind), Box<dyn std::error::Error>> {
+    let p = DrawingProject::new(s.doc()?)?;
+    let r = resolve_seen_z(&p, &p.entity(line).ok_or("no line")?, 0)?;
+    Ok((r.z, r.provenance))
+}
+
+#[test]
+fn a_seen_plan_line_through_a_diamond_links_at_the_risers_top() -> R {
+    let mut s = stairwell(&[OPENING], &RISER_LINES, false)?;
+    assert_eq!(diamonds(&s)?, [false, false]);
+    let (upper, riser) = (view_named(&s, "P1")?, named(&s, "S0", 1)?.1);
+    let line = Id(draw_edge(&mut s, upper, [1800.0, -400.0], [1800.0, 400.0])?.0);
+    let made = links(&s)?;
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert!(joins(&made[0], line, riser));
+    assert_eq!(diamonds(&s)?, [false, true]);
+    assert_eq!(seen_z(&s, line)?, (2700.0, ProvenanceKind::Authored));
+    every_link_holds(&s, 1)?;
+    // A cut line cannot be below the cut plane: changed to one it loses the link, and back it links.
+    for (role, count) in [("cut", 0), ("seen", 1)] {
+        s.execute("setrole", &json!({"handles": [hex(line)], "role": role}))?;
+        every_link_holds(&s, count)?;
+    }
+    s.execute("setrole", &json!({"handles": [hex(line)], "role": "cut"}))?;
+    move_lines(&mut s, "P1", &[1], [0.0, 50.0], false)?;
+    assert!(links(&s)?.is_empty(), "a cut line through the diamond");
+    assert_eq!(seen_z(&s, line)?, (3000.0, ProvenanceKind::Defaulted));
+    Ok(())
+}
+
+#[test]
+fn a_riser_or_an_opening_drawn_after_the_plan_line_links_it() -> R {
+    const TREAD_EDGE: Pts<'_> = &[[1800.0, -400.0], [1800.0, 400.0]];
+    // The riser last.
+    let mut s = stairwell(&[OPENING, TREAD_EDGE], &[RISER_LINES[0]], false)?;
+    let section = view_named(&s, "S0")?;
+    draw_edge(&mut s, section, RISER_LINES[1][0], RISER_LINES[1][1])?;
+    every_link_holds(&s, 1)?;
+    assert_eq!(seen_z(&s, named(&s, "P1", 1)?.1)?, (2700.0, ProvenanceKind::Authored));
+    s.undo()?;
+    assert!(links(&s)?.is_empty(), "one undo step");
+    // The opening last.
+    let mut s = stairwell(&[TREAD_EDGE], &RISER_LINES, false)?;
+    let upper = view_named(&s, "P1")?;
+    s.execute("editview", &json!({"viewId": upper.0}))?;
+    s.execute("pline", &json!({"points": OPENING[..4], "closed": true}))?;
+    // Its own edge at x = 1500 is a `seen` line through the first riser's diamond, so that links too.
+    every_link_holds(&s, 2)?;
+    assert_eq!(seen_z(&s, named(&s, "P1", 0)?.1)?, (2700.0, ProvenanceKind::Authored));
+    Ok(())
+}
+
+/// A counter's side meets the circle of an unlinked plan line at the floor; the link still takes the
+/// counter's top, whichever is drawn last and whichever of its edges meets the circle first.
+#[test]
+fn a_counter_gives_its_edge_its_top_in_either_order() -> R {
+    const COUNTER: [[f64; 2]; 4] = [[200.0, 3000.0], [800.0, 3000.0], [800.0, 3900.0], [200.0, 3900.0]];
+    const EDGE: Pts<'_> = &[[1800.0, -400.0], [1800.0, 400.0]];
+    let mut s = stairwell(&[EDGE], &[RISER_LINES[2]], false)?;
+    let section = view_named(&s, "S0")?;
+    s.execute("editview", &json!({"viewId": section.0}))?;
+    s.execute("pline", &json!({"points": COUNTER, "closed": true}))?;
+    every_link_holds(&s, 1)?;
+    assert_eq!(seen_z(&s, named(&s, "P1", 0)?.1)?, (3900.0, ProvenanceKind::Authored));
+
+    let closed: Vec<[f64; 2]> = COUNTER.iter().chain(&COUNTER[..1]).copied().collect();
+    let mut s = stairwell(&[], &[&closed], false)?;
+    assert_eq!(diamonds(&s)?, [false, false]);
+    let upper = view_named(&s, "P1")?;
+    let line = Id(draw_edge(&mut s, upper, EDGE[0], EDGE[1])?.0);
+    every_link_holds(&s, 1)?;
+    assert_eq!(seen_z(&s, line)?, (3900.0, ProvenanceKind::Authored));
+    Ok(())
+}
+
+#[test]
+fn a_riser_and_its_plan_line_move_together() -> R {
+    // In the turned plan global (x, y) is local (y, -x).
+    for turned in [false, true] {
+        let local = |x: f64, y: f64| if turned { [y, -x] } else { [x, y] };
+        let opening: Vec<[f64; 2]> = OPENING.iter().map(|p| local(p[0], p[1])).collect();
+        let mut s = stairwell(&[&opening], &RISER_LINES, turned)?;
+        let upper = view_named(&s, "P1")?;
+        let line = Id(draw_edge(&mut s, upper, local(1800.0, -400.0), local(1800.0, 400.0))?.0);
+        every_link_holds(&s, 1)?;
+        let both = |s: &Session| -> Result<_, Box<dyn std::error::Error>> { Ok((vertices(s, "P1", 1)?, vertices(s, "S0", 1)?)) };
+        let start = both(&s)?;
+        let want = |x: f64, z: f64| (vec![local(x, -400.0), local(x, 400.0)], vec![[x - 1000.0, z - 150.0], [x - 1000.0, z]]);
+        let same = |got: &(Vec<[f64; 2]>, Vec<[f64; 2]>), want: &(Vec<[f64; 2]>, Vec<[f64; 2]>)| {
+            got.0.iter().chain(&got.1).zip(want.0.iter().chain(&want.1)).all(|(g, w)| close(g[0], w[0]) && close(g[1], w[1]))
+        };
+        assert!(same(&start, &want(1800.0, 2700.0)), "{start:?}");
+
+        // The riser 60 along and 20 up; the plan line 60 along, at the new height.
+        move_lines(&mut s, "S0", &[1], [60.0, 20.0], true)?;
+        assert!(same(&both(&s)?, &want(1860.0, 2720.0)), "turned {turned}: {:?}", both(&s)?);
+        every_link_holds(&s, 1)?;
+        let (z, from) = seen_z(&s, line)?;
+        assert!(close(z, 2720.0) && from == ProvenanceKind::Authored);
+        s.undo()?;
+        assert_eq!(both(&s)?, start, "one undo step");
+
+        // The plan line 60 back along the cut.
+        let delta = local(-60.0, 0.0);
+        move_lines(&mut s, "P1", &[1], delta, true)?;
+        assert!(same(&both(&s)?, &want(1740.0, 2700.0)), "turned {turned}: {:?}", both(&s)?);
+        every_link_holds(&s, 1)?;
+        s.undo()?;
+        assert_eq!(both(&s)?, start, "one undo step");
+
+        // Left behind, the link goes; so does the height.
+        move_lines(&mut s, "S0", &[1], [60.0, 0.0], false)?;
+        assert!(links(&s)?.is_empty());
+        assert_eq!(seen_z(&s, line)?, (3000.0, ProvenanceKind::Defaulted));
     }
     Ok(())
 }

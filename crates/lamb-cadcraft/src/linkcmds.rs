@@ -22,7 +22,7 @@ use cadcraft_engine::cmd::curves::{pick_aperture, pick_at};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::Vec2;
 use lamb_core::derivation::issues::{Issue, IssueKind};
-use lamb_core::derivation::linking::find_link_for_marker;
+use lamb_core::derivation::linking::{find_link_for_marker, is_below_marker, marker_takes, upper_end_at};
 use lamb_core::derivation::markers::{Marker, compute_link_markers_for_view, is_near_marker};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::geometry::Point2;
@@ -72,6 +72,7 @@ const NO_MARKER: &str = "No marker there: click one of the hollow circles or dia
 const STACKED: &str = "Several lines from other views meet at this marker: move all but one of them, then link it.";
 const FILLED: &str = "That marker is already linked: click a hollow one, or separate its lines with UNLINK.";
 const MISSES: &str = "That line misses the marker: click the marker again, then the line that passes through it.";
+const BELOW_CUT: &str = "That marker is below the plan's cut; draw it on a seen line.";
 const NO_FILLED_MARKER: &str = "No marker there: click one of the filled circles or diamonds.";
 const HOLLOW: &str = "That marker is not linked: click a filled one.";
 
@@ -80,29 +81,42 @@ fn click(message: &str) -> Prompt {
     Prompt { picks_one: true, ..Prompt::new(message, Accept::POINT) }
 }
 
-/// The one marker of `view` under `p`, or the refusal to echo.
-fn marker_under(s: &Session, view: Id, p: Vec2) -> Result<std::result::Result<Marker, &'static str>> {
+/// The marker of `view` under `p`, or the refusal to echo. A plan can have two there, one at its cut
+/// plane and one for a face below it (LAMB T771): both come back, and the line picked next decides.
+fn markers_under(s: &Session, view: Id, p: Vec2) -> Result<std::result::Result<Vec<Marker>, &'static str>> {
     let dp = DrawingProject::new(s.doc()?).map_err(other)?;
     let markers = compute_link_markers_for_view(&dp, view).map_err(other)?;
     let q = Point2 { x: p.x, y: p.y };
-    let near: Vec<&Marker> = markers.iter().filter(|m| is_near_marker(m, q, pick_aperture(s))).collect();
-    let Some(first) = near.first() else { return Ok(Err(NO_MARKER)) };
-    if near.iter().any(|m| m.source_entity_id != first.source_entity_id) {
-        return Ok(Err(STACKED));
+    let near = markers.into_iter().filter(|m| is_near_marker(m, q, pick_aperture(s)));
+    let (below, level): (Vec<Marker>, Vec<Marker>) = near.partition(|m| is_below_marker(&dp, m));
+    let (mut hollow, mut refusal) = (Vec::new(), NO_MARKER);
+    for group in [level, below] {
+        let Some(first) = group.first() else { continue };
+        if group.iter().any(|m| m.source_entity_id != first.source_entity_id) {
+            refusal = STACKED;
+        } else if !first.filled {
+            hollow.push(first.clone());
+        } else if refusal != STACKED {
+            refusal = FILLED;
+        }
     }
-    if first.filled {
-        return Ok(Err(FILLED));
-    }
-    Ok(Ok((*first).clone()))
+    Ok(if hollow.is_empty() { Err(refusal) } else { Ok(hollow) })
 }
 
-/// The line under `p`, anchored at its point nearest `m` — or the refusal to echo when there is no
-/// line or it misses the marker by more than the auto-link slack.
-fn line_through(s: &Session, p: Vec2, m: &Marker) -> std::result::Result<Picked, &'static str> {
+/// The line under `p` and the one of `markers` it links through, anchored at its point nearest that
+/// marker, or at its upper end where the marker's plan sees it from above — or the refusal to echo
+/// when there is no line, no one marker takes it, or it misses the marker by more than the auto-link
+/// slack.
+fn line_through<'m>(s: &Session, p: Vec2, markers: &'m [Marker]) -> std::result::Result<(Picked, &'m Marker), &'static str> {
     let h = pick_line(s, p).ok_or(NO_LINE)?;
     let proj = DrawingProject::new(s.doc().map_err(|_| NO_LINE)?).map_err(|_| NO_LINE)?;
-    let poly = proj.entity(h.entity).and_then(|e| e.polyline.map(std::borrow::Cow::into_owned)).ok_or(NO_LINE)?;
-    let (segment_index, c) = resolved_segments(&poly)
+    let line = proj.entity(h.entity).ok_or(NO_LINE)?;
+    let m = match markers.iter().filter(|m| marker_takes(&proj, m, &line)).collect::<Vec<_>>()[..] {
+        [] => return Err(BELOW_CUT),
+        [m] => m,
+        _ => return Err(STACKED),
+    };
+    let (segment_index, c) = resolved_segments(line.polyline.as_deref().ok_or(NO_LINE)?)
         .iter()
         .map(|seg| (seg.index, closest_point_on_segment(seg, m.position)))
         .min_by(|a, b| a.1.distance.total_cmp(&b.1.distance))
@@ -110,13 +124,15 @@ fn line_through(s: &Session, p: Vec2, m: &Marker) -> std::result::Result<Picked,
     if c.distance > TOLERANCE.coincidence_mm + 2.0 {
         return Err(MISSES);
     }
-    Ok(Picked { entity: h.entity, segment_index, param: c.t })
+    let (segment_index, param) = upper_end_at(&proj, &line, m).ok().flatten().unwrap_or((segment_index, c.t));
+    Ok((Picked { entity: h.entity, segment_index, param }, m))
 }
 
 /// LINK: a hollow marker, then the line through it, in the edited view; repeatable.
 #[derive(Default)]
 struct Link {
-    marker: Option<Marker>,
+    /// The hollow markers under the first click; empty before it.
+    markers: Vec<Marker>,
 }
 
 impl Interactive for Link {
@@ -124,7 +140,7 @@ impl Interactive for Link {
         "link"
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        click(if self.marker.is_some() { "Click the line that passes through it" } else { "Click a hollow marker (Enter to finish)" })
+        click(if self.markers.is_empty() { "Click a hollow marker (Enter to finish)" } else { "Click the line that passes through it" })
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         s.echo(LINK_INTRO);
@@ -144,17 +160,18 @@ impl Interactive for Link {
             s.echo(needs_view("LINK", "a placed view"));
             return Ok(Step::Done);
         };
-        let Some(m) = self.marker.take() else {
-            match marker_under(s, view, p)? {
-                Ok(m) => self.marker = Some(m),
+        let markers = std::mem::take(&mut self.markers);
+        if markers.is_empty() {
+            match markers_under(s, view, p)? {
+                Ok(near) => self.markers = near,
                 Err(msg) => s.echo(msg),
             }
             return Ok(Step::Continue);
-        };
+        }
         // Repeatable: back to the first prompt whatever the outcome.
-        match line_through(s, p, &m) {
+        match line_through(s, p, &markers) {
             Err(msg) => s.echo(msg),
-            Ok(near) => {
+            Ok((near, m)) => {
                 let far = Picked { entity: m.source_entity_id, segment_index: m.source_segment_index, param: m.source_segment_param };
                 match s.execute("link.apply", &json!({ "a": near.json(), "b": far.json() })) {
                     Ok(_) => s.echo("Linked"),
@@ -202,7 +219,8 @@ impl Interactive for Unlink {
             let dp = DrawingProject::new(s.doc()?).map_err(other)?;
             let markers = compute_link_markers_for_view(&dp, view).map_err(other)?;
             let q = Point2 { x: p.x, y: p.y };
-            match markers.iter().find(|m| is_near_marker(m, q, pick_aperture(s))) {
+            let near = || markers.iter().filter(|m| is_near_marker(m, q, pick_aperture(s)));
+            match near().find(|m| m.filled).or_else(|| near().next()) {
                 None => Err(NO_FILLED_MARKER),
                 Some(m) if !m.filled => Err(HOLLOW),
                 Some(m) => find_link_for_marker(&dp, m, view).map(|l| l.id).ok_or("Could not find the underlying link"),
@@ -484,6 +502,47 @@ mod tests {
         s.input(Input::Enter)?;
         s.undo()?;
         assert_eq!(links(s)?, linked, "undo restores the link");
+        Ok(())
+    }
+
+    /// LAMB T771: a face under the plan's floor, seen through an opening, takes a `seen` line only.
+    #[test]
+    fn a_marker_below_the_plans_cut_links_a_seen_line_only() -> R {
+        let mut f = fixture()?;
+        let s = &mut f.s;
+        // At u = 6000 of the section: plan (3000, 1000).
+        s.execute("layer.new", &json!({ "name": "W" }))?;
+        s.execute("layer.current", &json!({ "name": "W" }))?;
+        enter_space(s, Space::Block(view_block_name(f.section)))?;
+        let riser = new_entity(s, f.section, json!([[6000, -500], [6000, -200]]))?;
+        enter_space(s, Space::Block(view_block_name(f.plan)))?;
+        let before = s.doc()?.block(&view_block_name(f.plan)).ok_or("no block")?.entities.len();
+        s.execute("pline", &json!({ "points": [[2000, 500], [4000, 500], [4000, 1500], [2000, 1500]], "closed": true }))?;
+        let outline = s.doc()?.block(&view_block_name(f.plan)).ok_or("no block")?.entities.iter().nth(before).ok_or("no outline")?.handle;
+        s.execute("setrole", &json!({ "handles": [outline.hex()], "role": "seen" }))?;
+        // On the other layer, so nothing links by itself.
+        s.execute("layer.current", &json!({ "name": "0" }))?;
+        let line = new_entity(s, f.plan, json!([[0, 1000], [10000, 1000]]))?;
+        let at = marker_at(s, f.plan, riser)?;
+        assert_eq!((at.x, at.y), (3000.0, 1000.0));
+
+        for (role, echo) in [("cut", BELOW_CUT), ("seen", "Linked")] {
+            s.execute("setrole", &json!({ "handles": [format!("{:X}", line.0)], "role": role }))?;
+            let n = links(s)?.len();
+            s.start("link")?;
+            s.input(Input::Point(at))?;
+            assert_eq!(prompt(s).as_deref(), Some(SECOND));
+            s.input(Input::Point(Vec2::new(500.0, 1000.0)))?;
+            assert_eq!(s.log.last().map(String::as_str), Some(echo));
+            s.input(Input::Enter)?;
+            assert_eq!(links(s)?.len(), n + usize::from(role == "seen"));
+            assert_eq!(filled(s, f.plan, riser)?, role == "seen");
+        }
+        s.start("unlink")?;
+        s.input(Input::Point(at))?;
+        assert_eq!(s.log.last().map(String::as_str), Some("Unlinked"));
+        s.input(Input::Enter)?;
+        assert!(!filled(s, f.plan, riser)?);
         Ok(())
     }
 
