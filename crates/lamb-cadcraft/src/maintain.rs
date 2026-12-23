@@ -75,7 +75,8 @@ use cadcraft_engine::travel::SelBox;
 use cadcraft_geom::Vec2;
 use lamb_core::derivation::linking::{find_auto_links, find_link_for_marker, link_still_coincides};
 use lamb_core::derivation::markers::{
-    Marker, MarkerShape, compute_link_markers_for_view, compute_markers_for_view, compute_seen_markers_for_vertical_view,
+    Marker, MarkerShape, compute_crossing_markers_for_vertical_view, compute_link_markers_for_view, compute_markers_for_view,
+    compute_seen_markers_for_vertical_view,
 };
 use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewKind, ViewRef, view_ref};
 use lamb_core::derivation::travel::{FaceTravel, SegmentMove, index_past_connectors, travel_segment_move, travel_turned_faces};
@@ -949,7 +950,8 @@ fn links_formed(p: &DrawingProject<'_>, id: Id, now: &str, widened: bool) -> Res
 
 /// Step 3c: [`auto_link`], as step 3b, for the one line left at each hollow marker the command
 /// changed the company of. A marker qualifies when its source is in `touched`, or when it lies within
-/// reach of where a touched or removed entity of its view was. A seen marker (LAMB T720) also
+/// reach of where a touched or removed entity of its view was; a crossing section's marker (LAMB
+/// T772) qualifies the same way. A seen marker (LAMB T720) also
 /// qualifies when its source is `new`: a new plan line makes no marker in its own view, so a line
 /// already in the elevation links when the plan segment it sees end-on is drawn after it. Nothing to
 /// do when the command created, touched and removed nothing.
@@ -978,6 +980,7 @@ fn sweep_markers(
                 compute_markers_for_view(&p, view.id).map_err(derivation_error)?.into_iter().map(|m| (m, false)).collect();
             if view.kind == ViewKind::Vertical {
                 markers.extend(compute_seen_markers_for_vertical_view(&p, &view).map_err(derivation_error)?.into_iter().map(|m| (m, true)));
+                markers.extend(compute_crossing_markers_for_vertical_view(&p, &view).map_err(derivation_error)?.into_iter().map(|m| (m, false)));
             }
             for (m, seen) in markers {
                 let was_there = || {

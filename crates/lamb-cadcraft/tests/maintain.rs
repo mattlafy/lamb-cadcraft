@@ -2515,6 +2515,68 @@ fn a_slope_and_its_level_line_move_together() -> R {
     every_link_holds(&s, 1)
 }
 
+/// LAMB T791: S0's slope and, in S1, `LEVEL` and `rivals` through its marker; nothing is linked.
+fn crowded_crossing(rivals: &[Pts<'_>]) -> Result<Session, Box<dyn std::error::Error>> {
+    let lines: Vec<Pts<'_>> = std::iter::once(LEVEL).chain(rivals.iter().copied()).collect();
+    crossing(&[SLOPE], &lines, &[])
+}
+
+const RIVAL: Pts<'_> = &[[1000.0, 3200.0], [5000.0, 2200.0]];
+
+fn erase_line(s: &mut Session, name: &str, i: usize) -> R {
+    let (view, line) = named(s, name, i)?;
+    s.execute("editview", &json!({"viewId": view.0}))?;
+    s.execute("erase", &json!({"handles": [hex(line)]}))?;
+    Ok(())
+}
+
+/// LAMB T791: a rival erased or moved off a crossing section's marker links the pair it leaves, in
+/// that undo step.
+#[test]
+fn a_line_left_alone_at_a_crossing_links() -> R {
+    for erase in [true, false] {
+        let mut s = crowded_crossing(&[RIVAL])?;
+        let ((_, slope), (_, level)) = (named(&s, "S0", 0)?, named(&s, "S1", 0)?);
+        if erase {
+            erase_line(&mut s, "S1", 1)?;
+        } else {
+            move_lines(&mut s, "S1", &[1], [0.0, 1000.0], false)?;
+        }
+        let made = links(&s)?;
+        assert_eq!(made.len(), 1, "erase {erase}: {made:?}");
+        assert!(joins(&made[0], slope, level));
+        every_link_holds(&s, 1)?;
+        s.undo()?;
+        assert!(links(&s)?.is_empty(), "one undo removes the link");
+        assert_eq!(vertices(&s, "S1", 1)?, RIVAL, "and brings the rival back");
+    }
+    Ok(())
+}
+
+/// LAMB T791: two lines left at the marker stay unlinked.
+#[test]
+fn two_lines_left_at_a_crossing_stay_unlinked() -> R {
+    let mut s = crowded_crossing(&[RIVAL, &[[1000.0, 1700.0], [5000.0, 3700.0]]])?;
+    erase_line(&mut s, "S1", 2)?;
+    assert!(links(&s)?.is_empty());
+    Ok(())
+}
+
+/// LAMB T791: a pair the user unlinked stays apart when a rival leaves its marker.
+#[test]
+fn an_unlinked_pair_left_alone_at_a_crossing_stays_unlinked() -> R {
+    let mut s = crossing(&[SLOPE], &[], &[])?;
+    let v1 = read_document(s.doc()?)?.views.iter().find(|v| v.name() == "S1").ok_or("no S1")?.id();
+    draw_edge(&mut s, v1, LEVEL[0], LEVEL[1])?;
+    let id = links(&s)?.first().ok_or("no link")?.id;
+    s.execute("unlink", &json!({"linkId": id.0}))?;
+    let rival = draw_edge(&mut s, v1, RIVAL[0], RIVAL[1])?;
+    s.execute("erase", &json!({"handles": [rival.hex()]}))?;
+    assert!(links(&s)?.is_empty());
+    assert_eq!(unlinked(&s)?, 1);
+    Ok(())
+}
+
 // ------------------------- LAMB T756: every view previews the lines that follow the one placed --
 
 /// The preview is process-global: one test at a time.
