@@ -49,6 +49,8 @@ fn control_methods_matches_the_documented_table() {
 
 #[test]
 fn every_listed_method_is_answered() {
+    // app.open is among them, and opening a drawing adds its folder to the SHX font search.
+    let _fonts = crate::software_gpu::font_turn();
     let mut app = app();
     let missing = std::env::temp_dir().join("cadcraft-843-no-such-dir").join("x.dxf");
     let params = json!({"path": missing.to_string_lossy()});

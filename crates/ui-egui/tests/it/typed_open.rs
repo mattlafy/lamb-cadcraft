@@ -44,6 +44,8 @@ fn title(app: &CadApp) -> Option<String> {
 
 #[test]
 fn typed_open_with_a_path_reads_in_the_background() {
+    // Opening a drawing adds its folder to the SHX font search.
+    let _fonts = crate::software_gpu::font_turn();
     install_reader();
     let dir = TempDir::new("typed-open");
     let plan = dir.file("plan.dxf", b"0\nEOF\n");
@@ -69,6 +71,8 @@ fn typed_open_with_a_path_reads_in_the_background() {
 
 #[test]
 fn programmatic_open_with_a_path_still_answers_at_once() {
+    // Opening a drawing adds its folder to the SHX font search.
+    let _fonts = crate::software_gpu::font_turn();
     install_reader();
     let dir = TempDir::new("programmatic-open");
     let plan = dir.file("plan.dxf", b"0\nEOF\n");

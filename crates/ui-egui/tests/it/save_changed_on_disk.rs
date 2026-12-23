@@ -28,7 +28,11 @@ fn opened(dir: &Folder, name: &str, services: Services) -> (CadApp, String) {
     hooks();
     let path = dir.file(name, MINE);
     let mut app = CadApp::new(Session::empty(), services);
-    app.session.execute("open", &json!({ "path": path })).expect("open");
+    {
+        // Opening a drawing adds its folder to the SHX font search.
+        let _fonts = crate::software_gpu::font_turn();
+        app.session.execute("open", &json!({ "path": path })).expect("open");
+    }
     app.run("line", json!({ "points": [[0, 0], [10, 0]] })).expect("draw");
     (app, path)
 }
