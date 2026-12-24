@@ -47,7 +47,7 @@
 //! non-associative HATCH per [`BandHatch`] (LAMB T642): a detail's hatch with one straight-edged loop
 //! spanning two bands, laid as a strip between those bands' final, trimmed lines on each straight
 //! run. Hatches are not members: nothing counts them as lines. Not carried: a hatch that does not
-//! reach two bands (the reference line is not a band), has several loops or a curved edge, or is a
+//! reach two bands (the reference line is a band only when it is a drawn face, below), has several loops or a curved edge, or is a
 //! repeat member; and none on an arc run. A HATCH that is itself a repeat member (LAMB T692) is laid
 //! with every copy of its repeat on a straight run ([`RunAssembly::copy_hatches`]) when its loops
 //! are straight-edged and every vertex lies within the along-extent of the repeat's member lines:
@@ -58,6 +58,11 @@
 //! by exactly the map that places that detail's lines (a jamb's mirror placement mirrors the loop)
 //! with its pattern angle turned to the mapped direction, never mirrored; these follow the band
 //! strips in the block, in the order corners, openings, ends.
+//!
+//! A face reference that shares its layer with another line of the detail is a **drawn face** of
+//! that layer ([`drawn_faces`], LAMB T809): it is laid like the detail's other lines — an edge
+//! detail's as a band at offset 0 ([`edge_bands`]), an anchored detail's arms with its lines
+//! ([`junction_members`]). Any other reference is a construction line and is never laid.
 //! Not the AI-line sweep in [`crate::sweeps`].
 
 use std::sync::Arc;
@@ -83,7 +88,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{id_value, other};
 use crate::convert::to_polyline;
-use crate::detailref::{DetailRefKind, detail_reference};
+use crate::detailref::{DetailRef, DetailRefKind, detail_reference};
 use crate::detailtags::{
     attach_junction, bridge_upper, edited_wall_view, graph_and_sides, resolve_view_details, resolve_view_ends, resolve_view_opening_ends,
     resolve_view_openings, run_end_point, tags_in, view_detail_tags, view_direction,
@@ -356,6 +361,47 @@ pub(crate) fn detail_lines(d: &Drawing, detail: Id, reference: &[cadcraft_doc::H
         .collect())
 }
 
+/// The reference `r` of `detail` as lines to lay, one per arm that is a drawn face (LAMB T809): `r`
+/// is an exterior- or interior-face reference and another of the detail's non-repeat `lines` is on
+/// the arm's layer (any case; the arm takes that line's spelling) — for a one-line reference, one
+/// that is a band ([`detail_bands`]). An arm already drawn over by a line of its layer is left out.
+/// Empty for a reference alone on its layer and for every structural-centre or grid reference.
+fn drawn_faces(d: &Drawing, detail: Id, r: &DetailRef, lines: &[(Point2, Point2, String)]) -> Vec<(Point2, Point2, String)> {
+    if !matches!(r.kind, DetailRefKind::ExteriorFace | DetailRefKind::InteriorFace) {
+        return Vec::new();
+    }
+    let Some(block) = d.block(&view_block_name(detail)) else { return Vec::new() };
+    let layers: Vec<String> = match r.corner {
+        Some(_) => lines.iter().map(|l| l.2.clone()).collect(),
+        None => detail_bands((r.from, r.to), lines).unwrap_or_default().into_iter().map(|b| b.layer).collect(),
+    };
+    let mut arms = vec![(r.handle, r.from, r.to)];
+    arms.extend(r.corner.map(|c| (c.handle.unwrap_or(r.handle), r.to, c.end)));
+    let near = |a: Point2, b: Point2| (a.x - b.x).hypot(a.y - b.y) <= TOLERANCE.coincidence_mm;
+    arms.into_iter()
+        .filter_map(|(handle, from, to)| {
+            let own = &block.entities.iter().find(|e| e.handle == handle)?.common.layer;
+            let layer = layers.iter().find(|l| l.eq_ignore_ascii_case(own))?.clone();
+            let drawn = lines.iter().any(|(a, b, l)| *l == layer && ((near(*a, from) && near(*b, to)) || (near(*a, to) && near(*b, from))));
+            (!drawn).then_some((from, to, layer))
+        })
+        .collect()
+}
+
+/// The bands an edge detail lays from `reference` (its reference `r`, moved for a grid or
+/// structural centre by [`laid_reference`]): [`detail_bands`] of `lines`, with a one-line drawn face
+/// ([`drawn_faces`]) first, at offset 0, unless its layer already has a band there.
+fn edge_bands(d: &Drawing, detail: Id, r: &DetailRef, reference: (Point2, Point2), lines: &[(Point2, Point2, String)]) -> Result<Vec<Band>, String> {
+    let mut bands = detail_bands(reference, lines)?;
+    if r.corner.is_none()
+        && let Some((_, _, layer)) = drawn_faces(d, detail, r, lines).into_iter().next()
+        && !bands.iter().any(|b| b.offset.abs() <= TOLERANCE.coincidence_mm && b.layer == layer)
+    {
+        bands.insert(0, Band { offset: 0.0, layer });
+    }
+    Ok(bands)
+}
+
 /// One layer of an edge detail's build-up (LAMB T688): a layer name and the spread of its face
 /// lines across the wall.
 #[derive(Clone, Debug, PartialEq)]
@@ -367,7 +413,7 @@ pub struct DetailLayer {
     pub thickness: f64,
 }
 
-/// The build-up of the edge detail `detail` (LAMB T688): its bands ([`detail_bands`] over
+/// The build-up of the edge detail `detail` (LAMB T688): its bands ([`edge_bands`] over
 /// `detail_lines`) grouped by layer, ordered by each layer's smallest offset (from the reference
 /// face outward). A band is a face line, so a layer's thickness is the spread of its bands' offsets;
 /// a one-band layer is listed with thickness 0. A corner reference is `Err("corner detail")`; no
@@ -379,7 +425,7 @@ pub fn detail_layers(d: &Drawing, detail: Id) -> Result<Vec<DetailLayer>, String
     }
     let lines = detail_lines(d, detail, &r.handles())?;
     let mut out: Vec<DetailLayer> = Vec::new();
-    for b in detail_bands((r.from, r.to), &lines)? {
+    for b in edge_bands(d, detail, &r, (r.from, r.to), &lines)? {
         match out.iter_mut().find(|l| l.layer == b.layer) {
             Some(l) => {
                 let far = (l.offset + l.thickness).max(b.offset);
@@ -545,7 +591,7 @@ fn laid_reference(
     view: Id,
     run: &WallRun,
     sides: &lamb_core::derivation::wall_spaces::RunSides,
-    r: &crate::detailref::DetailRef,
+    r: &DetailRef,
     lines: &[(Point2, Point2, String)],
 ) -> Result<((Point2, Point2), FaceRef), String> {
     match r.kind {
@@ -585,7 +631,7 @@ fn run_lines(
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
     let lines = detail_lines(d, detail, &r.handles())?;
     let (reference, face) = laid_reference(d, view, run, sides, &r, &lines)?;
-    let bands = detail_bands(reference, &lines)?;
+    let bands = edge_bands(d, detail, &r, reference, &lines)?;
     let frame = detail_frame(reference, &lines)?;
     let mut laid = lay_bands(run, sides, face, &bands)?;
     let n = laid.len();
@@ -922,7 +968,7 @@ pub struct CornerAssembly {
 fn junction_placement(
     d: &Drawing,
     view: Id,
-    r: &crate::detailref::DetailRef,
+    r: &DetailRef,
     lines: &[(Point2, Point2, String)],
     arms: &[Option<usize>],
     runs: &[WallRun],
@@ -952,6 +998,21 @@ fn junction_placement(
     }
 }
 
+/// The lines a corner, jamb or end placement of `detail` lays: every straight segment of its block
+/// except the reference `r`, which alone decide the frame and the insets, and the reference's arms
+/// that are drawn faces ([`drawn_faces`]), placed after them.
+#[allow(clippy::type_complexity)]
+fn junction_members(d: &Drawing, detail: Id, r: &DetailRef) -> Result<(Vec<(Point2, Point2, String)>, Vec<(Point2, Point2, String)>), String> {
+    let block = d.block(&view_block_name(detail)).ok_or("detail has no block")?;
+    let reference = r.handles();
+    let repeated = repeat_members(d, detail)?;
+    let mut others: Vec<cadcraft_doc::Handle> = block.entities.iter().map(|e| e.handle).filter(|h| !reference.contains(h)).collect();
+    let lines = member_segments(d, detail, &others);
+    others.retain(|h| !repeated.contains(h));
+    let faces = drawn_faces(d, detail, r, &member_segments(d, detail, &others));
+    Ok((lines, faces))
+}
+
 /// One corner detail's lines placed at junction `j`, or why not. At a four-arm (X) junction the
 /// detail lays as an L in `quadrant` ([`place_corner_x`], LAMB T587), whose two arms alone take the
 /// reference's insets; the quadrant's faces are the reference face whatever kind it names.
@@ -966,11 +1027,10 @@ fn corner_lines(
     sides: &[lamb_core::derivation::wall_spaces::RunSides],
 ) -> Result<(Vec<AssemblyLine>, Vec<(String, Hatch)>), String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
-    let Some(block) = d.block(&view_block_name(detail)) else { return Err("detail has no block".into()) };
-    let others: Vec<cadcraft_doc::Handle> = block.entities.iter().map(|e| e.handle).filter(|h| !r.handles().contains(h)).collect();
-    let lines = member_segments(d, detail, &others);
+    let (lines, faces) = junction_members(d, detail, &r)?;
+    let members = lines.len() + faces.len();
     let hatches = junction_hatches(d, detail)?;
-    let all: Vec<_> = lines.iter().cloned().chain(hatch_points(&hatches)).collect();
+    let all: Vec<_> = lines.iter().cloned().chain(faces).chain(hatch_points(&hatches)).collect();
     if j.arms.len() == 4 {
         let k = quadrant.ok_or("pick the quadrant's corner, not the crossing")?;
         let (l, quadrant_sides) = x_corner(j, k, runs, sides)?;
@@ -978,14 +1038,14 @@ fn corner_lines(
         let (_, insets, outward) = junction_placement(d, view, &r, &lines, &arms, runs, &quadrant_sides)?;
         let inset = |i: usize| insets.get(i).copied().unwrap_or(0.0);
         let placed = place_corner_x(j, k, runs, sides, (r.from, r.to), &all, [inset(0), inset(1)], outward)?;
-        return Ok(split_placed(placed, lines.len(), &hatches));
+        return Ok(split_placed(placed, members, &hatches));
     }
     // A T's branch arm carries no reference, so it needs no grid line.
     let branch = if j.arms.len() == 3 { lamb_core::derivation::assembly::tee_butt(j, runs).map(|(b, _, _)| b) } else { None };
     let arms: Vec<Option<usize>> = j.arms.iter().enumerate().map(|(k, a)| (Some(k) != branch).then_some(a.run)).collect();
     let (face, insets, outward) = junction_placement(d, view, &r, &lines, &arms, runs, sides)?;
     let placed = place_corner(j, runs, sides, face, (r.from, r.to), &all, &insets, outward)?;
-    Ok(split_placed(placed, lines.len(), &hatches))
+    Ok(split_placed(placed, members, &hatches))
 }
 
 /// Every junction of `view`'s wall graph whose corner detail resolves (`Tagged`, `Spread` or
@@ -1058,17 +1118,16 @@ fn opening_lines(
     sides: &[lamb_core::derivation::wall_spaces::RunSides],
 ) -> Result<(Vec<AssemblyLine>, Vec<(String, Hatch)>), String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
-    let Some(block) = d.block(&view_block_name(detail)) else { return Err("detail has no block".into()) };
-    let others: Vec<cadcraft_doc::Handle> = block.entities.iter().map(|e| e.handle).filter(|h| !r.handles().contains(h)).collect();
-    let lines = member_segments(d, detail, &others);
+    let (lines, faces) = junction_members(d, detail, &r)?;
+    let members = lines.len() + faces.len();
     let hatches = junction_hatches(d, detail)?;
-    let all: Vec<_> = lines.iter().cloned().chain(hatch_points(&hatches)).collect();
+    let all: Vec<_> = lines.iter().cloned().chain(faces).chain(hatch_points(&hatches)).collect();
     let (face, insets, outward) = junction_placement(d, view, &r, &lines, &[Some(bridge.a.0), Some(bridge.b.0)], runs, sides)?;
     match end {
         None => {
             let [a, b] = place_opening(bridge, runs, sides, face, (r.from, r.to), &all, &insets, outward)?;
-            let (mut lines_a, mut hatches_a) = split_placed(a, lines.len(), &hatches);
-            let (lines_b, hatches_b) = split_placed(b, lines.len(), &hatches);
+            let (mut lines_a, mut hatches_a) = split_placed(a, members, &hatches);
+            let (lines_b, hatches_b) = split_placed(b, members, &hatches);
             lines_a.extend(lines_b);
             hatches_a.extend(hatches_b);
             Ok((lines_a, hatches_a))
@@ -1076,7 +1135,7 @@ fn opening_lines(
         Some(at_b) => {
             let inset = insets.get(usize::from(at_b)).copied().unwrap_or(0.0);
             let placed = place_opening_end(bridge, at_b, runs, sides, face, (r.from, r.to), &all, inset, outward)?;
-            Ok(split_placed(placed, lines.len(), &hatches))
+            Ok(split_placed(placed, members, &hatches))
         }
     }
 }
@@ -1136,16 +1195,15 @@ fn end_lines(
     sides: &[lamb_core::derivation::wall_spaces::RunSides],
 ) -> Result<(Vec<AssemblyLine>, Vec<(String, Hatch)>), String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
-    let Some(block) = d.block(&view_block_name(detail)) else { return Err("detail has no block".into()) };
-    let others: Vec<cadcraft_doc::Handle> = block.entities.iter().map(|e| e.handle).filter(|h| !r.handles().contains(h)).collect();
-    let lines = member_segments(d, detail, &others);
+    let (lines, faces) = junction_members(d, detail, &r)?;
+    let members = lines.len() + faces.len();
     let hatches = junction_hatches(d, detail)?;
-    let all: Vec<_> = lines.iter().cloned().chain(hatch_points(&hatches)).collect();
+    let all: Vec<_> = lines.iter().cloned().chain(faces).chain(hatch_points(&hatches)).collect();
     let (face, insets, outward) = junction_placement(d, view, &r, &lines, &[Some(i)], runs, sides)?;
     let run = runs.get(i).ok_or("the free end names no run")?;
     let side = sides.get(i).ok_or("the free end's run has no sides")?;
     let placed = place_run_end(run, side, end, face, (r.from, r.to), &all, insets.first().copied().unwrap_or(0.0), outward)?;
-    Ok(split_placed(placed, lines.len(), &hatches))
+    Ok(split_placed(placed, members, &hatches))
 }
 
 /// Every free end of a plan or section `view`'s wall graph whose termination detail resolves
@@ -1924,7 +1982,8 @@ pub(crate) mod tests {
         assert_eq!(of(d1).len(), 1, "{runs:?}");
         assert!(of(d1)[0].lines.is_empty() && of(d1)[0].skipped.as_deref().is_some_and(|w| w.contains("ambiguous")), "{runs:?}");
         assert_eq!(of(d2).len(), 1, "{runs:?}");
-        assert!(of(d2)[0].skipped.is_none() && of(d2)[0].lines.len() == 1, "{runs:?}");
+        // Its reference shares its band's layer, so it is laid too (LAMB T809).
+        assert!(of(d2)[0].skipped.is_none() && of(d2)[0].lines.len() == 2, "{runs:?}");
         Ok(())
     }
 
@@ -5071,6 +5130,186 @@ pub(crate) mod tests {
         let got = block_hatches(&s, &name)?;
         assert!(!got.is_empty() && got.iter().all(|(_, h)| h.scale == 3.0), "{got:?}");
         assert!(block_matches_view(s.doc()?, plan));
+        Ok(())
+    }
+
+    /// Moves `detail`'s reference onto `layer`.
+    fn relayer_reference(s: &mut Session, detail: Id, layer: &str) -> R {
+        let r = detail_reference(s.doc()?, detail)?.ok_or("no reference")?;
+        let hs: Vec<String> = r.handles().iter().map(|h| h.hex()).collect();
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        s.execute("properties.set", &json!({ "handles": hs, "layer": layer }))?;
+        Ok(())
+    }
+
+    /// A tagged room of 160 mm walls (outer face 0..5000 × 0..4000) whose detail `D1` has its
+    /// reference of `kind` at y = 0 on `on`, a line at 20 on `CLAD` and `STUD` lines at 20 and 160
+    /// (LAMB T809). Returns (session, plan, D1).
+    pub(crate) fn clad_room(kind: &str, on: &str) -> T<(Session, Id, Id)> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        let plan = Id(s.execute("newplan", &json!({ "name": "Ground" }))?["viewId"].as_u64().ok_or("no id")?);
+        let detail = Id(s.execute("newdetail", &json!({ "name": "D1" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        for n in ["REF", "STUD", "WALL-EXT", "TAGS", "CLAD"] {
+            s.execute("layer.new", &json!({ "name": n, "current": true }))?;
+        }
+        line(&mut s, [0.0, 20.0], [1000.0, 20.0])?;
+        s.execute("layer.current", &json!({ "name": "STUD" }))?;
+        line(&mut s, [0.0, 20.0], [1000.0, 20.0])?;
+        line(&mut s, [0.0, 160.0], [1000.0, 160.0])?;
+        s.execute("layer.current", &json!({ "name": on }))?;
+        let r = line(&mut s, [0.0, 0.0], [1000.0, 0.0])?;
+        s.execute("detailref", &json!({ "handle": r.hex(), "kind": kind }))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.current", &json!({ "name": "WALL-EXT" }))?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [5000, 0], [5000, 4000], [0, 4000]], "closed": true }))?;
+        s.execute("pline", &json!({ "vertices": [[160, 160], [4840, 160], [4840, 3840], [160, 3840]], "closed": true }))?;
+        s.execute("layer.current", &json!({ "name": "TAGS" }))?;
+        s.execute("detailtag", &json!({ "detailViewId": detail.0, "tip": {"x": 2500.0, "y": 0.0}, "bubble": {"x": 1500.0, "y": -1000.0} }))?;
+        without_assembly(&mut s)?;
+        Ok((s, plan, detail))
+    }
+
+    fn build_up(s: &Session, detail: Id) -> T<Vec<(String, f64, f64)>> {
+        Ok(detail_layers(s.doc()?, detail)?.into_iter().map(|l| (l.layer, l.offset, l.thickness)).collect())
+    }
+
+    #[test]
+    fn an_exterior_reference_on_its_cladding_s_layer_is_laid_on_every_exterior_face_and_measured() -> R {
+        let (s, plan, detail) = clad_room("exterior_face", "CLAD")?;
+        assert_eq!(build_up(&s, detail)?, [("CLAD".into(), 0.0, 20.0), ("STUD".into(), 20.0, 140.0)]);
+        let runs = assembly_lines(s.doc()?, plan)?;
+        assert_eq!(runs.len(), 4);
+        assert!(runs.iter().all(|r| r.bands == 4 && r.conflict.is_none()), "{runs:?}");
+        // Each run's first band lies on one side of the outer rectangle.
+        let mut sides: Vec<(f64, f64)> = runs
+            .iter()
+            .filter_map(|r| r.lines.first())
+            .filter(|l| l.layer == "CLAD")
+            .map(|l| if l.from.y == l.to.y { (-1.0, r6(l.from.y)) } else { (r6(l.from.x), -1.0) })
+            .collect();
+        sides.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        assert_eq!(sides, [(-1.0, 0.0), (-1.0, 4000.0), (0.0, -1.0), (5000.0, -1.0)]);
+        let (ys, _) = bottom_run(&s, plan)?;
+        assert_eq!(ys, [(0.0, "CLAD".to_string()), (20.0, "CLAD".to_string()), (20.0, "STUD".to_string()), (160.0, "STUD".to_string())]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_interior_reference_on_its_layer_is_laid_on_the_inside_face() -> R {
+        let (s, plan, detail) = clad_room("interior_face", "CLAD")?;
+        assert_eq!(build_up(&s, detail)?, [("CLAD".into(), 0.0, 20.0), ("STUD".into(), 20.0, 140.0)]);
+        let (ys, conflict) = bottom_run(&s, plan)?;
+        let mut ys: Vec<(i64, String)> = ys.into_iter().map(|(y, l)| (y.round() as i64, l)).collect();
+        ys.sort();
+        assert_eq!(ys, [(0, "STUD".to_string()), (140, "CLAD".to_string()), (140, "STUD".to_string()), (160, "CLAD".to_string())]);
+        assert_eq!(conflict, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reference_alone_on_its_layer_or_on_a_centre_or_grid_line_stays_a_construction_line() -> R {
+        for (kind, on) in [("exterior_face", "REF"), ("interior_face", "REF"), ("structural_centre", "CLAD"), ("grid", "CLAD")] {
+            let (s, plan, detail) = clad_room(kind, on)?;
+            assert_eq!(build_up(&s, detail)?, [("CLAD".into(), 20.0, 0.0), ("STUD".into(), 20.0, 140.0)], "{kind} on {on}");
+            let runs = assembly_lines(s.doc()?, plan)?;
+            // The room has no grid line, so a grid detail lays nothing.
+            let bands = if kind == "grid" { 0 } else { 3 };
+            assert!(runs.len() == 4 && runs.iter().all(|r| r.bands == bands && r.lines.len() == bands), "{kind} on {on}: {runs:?}");
+        }
+        // On a grid line it is not laid either.
+        let (mut s, plan) = grid_room(&[20.0])?;
+        let before = assembly_lines(s.doc()?, plan)?;
+        let detail = detail_id(&s)?;
+        relayer_reference(&mut s, detail, "CLAD")?;
+        assert_eq!(assembly_lines(s.doc()?, plan)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reference_s_layer_is_matched_without_case_and_a_line_drawn_over_it_is_not_doubled() -> R {
+        let (mut s, plan, detail) = clad_room("exterior_face", "CLAD")?;
+        let r = detail_reference(s.doc()?, detail)?.ok_or("no reference")?;
+        let lines = detail_lines(s.doc()?, detail, &r.handles())?;
+        let lower: Vec<_> = lines.iter().map(|(a, b, l)| (*a, *b, l.to_lowercase())).collect();
+        assert_eq!(drawn_faces(s.doc()?, detail, &r, &lower), [(r.from, r.to, "clad".to_string())]);
+
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        s.execute("layer.current", &json!({ "name": "CLAD" }))?;
+        line(&mut s, [100.0, 0.0], [900.0, 0.0])?;
+        let runs = assembly_lines(s.doc()?, plan)?;
+        assert!(runs.iter().all(|r| r.bands == 4), "{runs:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_hatch_from_a_drawn_face_to_the_next_line_is_laid_on_each_run() -> R {
+        for (on, strips) in [("CLAD", 4), ("REF", 0)] {
+            let (mut s, plan, detail) = clad_room("exterior_face", on)?;
+            s.execute("editview", &json!({ "viewId": detail.0 }))?;
+            let before = all_handles(&s)?;
+            s.execute("pline", &json!({ "vertices": [[100, 0], [400, 0], [400, 20], [100, 20]], "closed": true }))?;
+            let edge = all_handles(&s)?.into_iter().find(|h| !before.contains(h)).ok_or("no boundary")?;
+            s.execute("hatch", &json!({ "handles": [edge.hex()], "pattern": "ANSI31" }))?;
+            s.execute("editview", &json!({ "viewId": plan.0 }))?;
+            s.execute("assemblyplan", &json!({ "viewId": plan.0, "mitre": true }))?;
+            let name = assembly_block_name(plan);
+            assert_eq!(block_hatches(&s, &name)?.len(), strips, "{on}");
+            if strips > 0 {
+                let mut got = bottom_strips(&s, &name)?.concat();
+                got.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                assert_eq!(got, [(0.0, 0.0), (20.0, 20.0), (4980.0, 20.0), (5000.0, 0.0)], "on the mitres");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_corner_detail_s_arms_on_a_line_s_layer_are_laid_on_the_exterior_faces() -> R {
+        let (mut s, plan) = room("exterior_face", true)?;
+        let cd = corner_detail(&mut s, plan, "exterior_face", false, (0.0, 0.0))?;
+        let before = corner_assembly(s.doc()?, plan)?;
+        relayer_reference(&mut s, cd, "CRN-B")?;
+        let after = corner_assembly(s.doc()?, plan)?;
+        assert_eq!(after.len(), 4);
+        for (a, b) in after.iter().zip(&before) {
+            assert!(a.skipped.is_none() && a.lines.len() == 4, "{a:?}");
+            assert_eq!(a.lines[..2], b.lines[..], "the other lines keep their places");
+            for l in &a.lines[2..] {
+                let on = |p: f64, q: f64, far: f64| r6(p) == r6(q) && (r6(p) == 0.0 || r6(p) == far);
+                assert!(l.layer == "CRN-B" && (on(l.from.x, l.to.x, 5000.0) || on(l.from.y, l.to.y, 4000.0)), "{l:?}");
+            }
+        }
+        let all = corner_xy(&after);
+        assert!(all.contains(&(0.0, 1000.0, 0.0, 0.0, "CRN-B".into())), "{all:?}");
+        assert!(all.contains(&(0.0, 0.0, 1000.0, 0.0, "CRN-B".into())), "{all:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_jamb_and_an_end_detail_s_arms_on_a_line_s_layer_are_laid() -> R {
+        let want = [
+            (1000.0, 0.0, 2000.0, 0.0, "GYP".to_string()),
+            (2000.0, 0.0, 2000.0, 200.0, "GYP".to_string()),
+            (3000.0, 0.0, 3000.0, 200.0, "GYP".to_string()),
+            (4000.0, 0.0, 3000.0, 0.0, "GYP".to_string()),
+        ];
+        let (mut s, plan) = window_room(false, true)?;
+        let jd = read_document(s.doc()?)?.views.iter().find(|v| v.name() == "JD").ok_or("no JD")?.id();
+        assert_eq!(opening_assembly(s.doc()?, plan)?.iter().map(|o| o.lines.len()).sum::<usize>(), 4);
+        relayer_reference(&mut s, jd, "GYP")?;
+        let jambs: Vec<AssemblyLine> = opening_assembly(s.doc()?, plan)?.into_iter().flat_map(|o| o.lines).collect();
+        assert_eq!(jambs.len(), 8, "{jambs:?}");
+        let got = line_set(&jambs);
+        assert!(want.iter().all(|w| got.contains(w)), "{got:?}");
+
+        let (mut s, plan, jd) = gap_room()?;
+        s.execute("detailtag", &json!({ "detailViewId": jd.0, "corner": true, "tip": {"x": 2000, "y": 100}, "bubble": {"x": 1500, "y": -400} }))?;
+        relayer_reference(&mut s, jd, "GYP")?;
+        let ends: Vec<AssemblyLine> = end_assembly(s.doc()?, plan)?.into_iter().flat_map(|e| e.lines).collect();
+        assert_eq!(line_set(&ends), got, "as at a jamb");
         Ok(())
     }
 }

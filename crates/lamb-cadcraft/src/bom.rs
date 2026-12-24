@@ -662,7 +662,7 @@ pub(crate) fn bomtable_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
 pub(crate) mod tests {
     use super::*;
     use crate::assembly::tests::{
-        corner_detail, d_room, free_wall_section, gap_room, line, room_with, undo_len, window_room, window_section, without_assembly,
+        clad_room, corner_detail, d_room, free_wall_section, gap_room, line, room_with, undo_len, window_room, window_section, without_assembly,
     };
     use crate::schema::{read_document, write_document};
     use lamb_core::geometry::IDENTITY_TRANSFORM;
@@ -1349,7 +1349,9 @@ pub(crate) mod tests {
             rows.contains(&BomRow {
                 level: "Level 1".into(),
                 item: "STUD".into(),
-                count: n + 2 * 4,
+                // Two rectangles a corner, and its reference: drawn on STUD too, it is laid as a
+                // face of that layer (LAMB T809) and counted as one more component.
+                count: n + 3 * 4,
                 each_mm: 0.0,
                 length_mm: 0.0,
                 area_m2: 0.0,
@@ -1498,6 +1500,21 @@ pub(crate) mod tests {
         s.input(Input::Text("Sched".into()))?;
         assert!(s.doc()?.layout("Sched").is_some());
         assert!(s.log.iter().any(|l| l.starts_with("Framing BOM on \"Sched\": 3 rows")), "{:?}", s.log);
+        Ok(())
+    }
+
+    #[test]
+    fn a_drawn_reference_face_gives_its_cladding_the_exterior_face_s_length_once() -> R {
+        let clad = |on: &str| -> T<(f64, f64)> {
+            let (mut s, plan, _) = clad_room("exterior_face", on)?;
+            let l1 = add_level(&mut s, "Level 1", 0.0)?;
+            place(&mut s, plan, l1)?;
+            let face = assembly_lines(s.doc()?, plan)?.iter().filter_map(|r| r.lines.first()).map(line_length).sum();
+            Ok((length_of(&bom_rows(s.doc()?), "CLAD"), face))
+        };
+        let (length, face) = clad("CLAD")?;
+        assert!(length > 0.0 && close(length, face), "{length} on a {face} face");
+        assert!(close(length, clad("REF")?.0), "as with the inner line alone");
         Ok(())
     }
 }

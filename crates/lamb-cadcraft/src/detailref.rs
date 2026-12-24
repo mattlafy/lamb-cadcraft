@@ -13,6 +13,12 @@
 //! opening jambs (plan), heads and sills (section) and free ends — never a face. Its first arm
 //! (`from → to`) is the face arm ending at the anchor; the second is the return across the wall.
 //!
+//! A reference says where the detail sits on the wall; by itself it is a construction line and is not
+//! laid. An exterior- or interior-face reference on the same layer as another line of the detail
+//! (outside its repeats) is also a **drawn face** of that layer (LAMB T809): the outer line of
+//! cladding drawn as two lines. It is laid, measured and hatched with the others
+//! ([`crate::assembly`]). A structural-centre or grid reference never is.
+//!
 //! - `detailref {handle, handle2?, kind?}` (LAMB ▸ Details ▸ Detail Reference): only while editing a
 //!   detail view; `handle` must be a straight line or a corner polyline in its block, `handle2` a
 //!   second straight line making a corner with it. Clears every other entity's tag in the block,

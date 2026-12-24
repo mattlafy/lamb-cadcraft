@@ -365,7 +365,7 @@ pub(crate) fn walltags_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assembly::tests::{corner_detail, line, room_with};
+    use crate::assembly::tests::{clad_room, corner_detail, line, room_with};
     use cadcraft_doc::{EntityKind, Handle};
     use std::collections::HashSet;
 
@@ -655,6 +655,14 @@ mod tests {
         assert_eq!(s.current_prompt().and_then(|p| p.default).as_deref(), Some("A604"));
         s.input(Input::Text("Walls".into()))?;
         assert!(s.doc()?.layout("Walls").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reference_on_its_cladding_s_layer_gives_the_type_its_thickness() -> R {
+        let (s, _, d1) = clad_room("exterior_face", "CLAD")?;
+        let rows = wall_type_rows(s.doc()?);
+        assert_eq!(rows.iter().map(|r| (r.detail, r.build_up.as_str(), r.thickness_mm)).collect::<Vec<_>>(), [(d1, "20 CLAD · 140 STUD", 160.0)]);
         Ok(())
     }
 }
