@@ -93,7 +93,7 @@ fn repeats_text(d: &Drawing, detail: Id) -> String {
 const LETTERS: [char; 3] = ['W', 'F', 'R'];
 
 /// The letter of a type first met on `run` of a section, from the layer of the run's first face.
-fn section_letter(p: &DrawingProject<'_>, run: &WallRun) -> char {
+pub(crate) fn section_letter(p: &DrawingProject<'_>, run: &WallRun) -> char {
     let [face, _] = &run.faces;
     let layer = p.entity(face.from.entity_id).and_then(|e| p.layers().iter().find(|l| l.id == e.layer_id));
     match layer.map(|l| l.name.as_str()) {

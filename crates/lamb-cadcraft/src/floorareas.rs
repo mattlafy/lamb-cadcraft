@@ -21,7 +21,7 @@ use cadcraft_doc::{Drawing, Table};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use lamb_core::derivation::wall_spaces::floor_areas_mm2;
 use lamb_core::geometry::Point2;
-use lamb_core::model::{AnyView, Placement};
+use lamb_core::model::{AnyView, Id, Placement};
 use serde_json::{Value, json};
 
 use crate::bom::{self, Refreshed};
@@ -39,6 +39,7 @@ const COL_WIDTHS: [f64; 3] = [50.0, 30.0, 40.0];
 /// One level's floor areas.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FloorArea {
+    pub level_id: Id,
     pub level: String,
     /// The plan measured.
     pub plan: String,
@@ -66,6 +67,7 @@ pub fn floor_areas(d: &Drawing) -> Vec<FloorArea> {
                 .collect();
             let (measured, (gross, inside)) = plans.iter().find_map(|pv| Some((pv, floor_areas_mm2(&graph_and_sides(&p, pv.id).1)?)))?;
             Some(FloorArea {
+                level_id: level.id,
                 level: level.name.clone(),
                 plan: measured.name.clone(),
                 others: plans.iter().filter(|pv| pv.id != measured.id).map(|pv| pv.name.clone()).collect(),
@@ -143,7 +145,6 @@ pub(crate) fn floorareas_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
 mod tests {
     use super::*;
     use cadcraft_engine::cmd::file::{IoHooks, set_io};
-    use lamb_core::model::Id;
 
     use crate::schedule::tests::{layer, project};
 
