@@ -210,6 +210,15 @@ pub struct RoomRecord {
     pub at: lamb_core::geometry::Point2,
     pub name: String,
     pub number: String,
+    /// The finishes and ceiling height as typed ([`crate::roomfinish`]), empty where not set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub floor: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub walls: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ceiling: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub height: String,
 }
 
 /// What the drafter typed on the opening of plan `plan` whose midpoint is at or near `at`
