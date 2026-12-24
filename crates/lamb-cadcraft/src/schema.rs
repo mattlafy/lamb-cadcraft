@@ -446,6 +446,11 @@ pub struct EntityData {
     /// showing the source view's line work through it ([`crate::holes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hole: Option<HoleTag>,
+    /// On a `Dimension` or `Leader` in a view's block: the overall scale stamped on it from the
+    /// view's sheet. It follows the sheet while its `scale` override equals this
+    /// ([`crate::viewscale`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_scaled: Option<f64>,
 }
 
 /// A view hole's source: the parallel placed vertical view whose line work it reveals.
@@ -524,6 +529,7 @@ impl Default for EntityData {
             stud_grid_heading: None,
             stud_move: false,
             hole: None,
+            view_scaled: None,
         }
     }
 }

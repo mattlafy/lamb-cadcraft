@@ -113,6 +113,7 @@ mod viewlife;
 pub mod viewpick;
 mod viewprops;
 pub mod views;
+mod viewscale;
 pub mod vptitles;
 pub mod wallfit;
 mod wallrun;

@@ -25,12 +25,14 @@
 //! view's annotation block and detail-tag bubbles. One block serves every viewport of a view, so a
 //! view on two sheets at two scales sizes for the first in [`numbered_viewports`] order. A plan,
 //! section or elevation's viewport also fits its annotation: the block's overhang past the view
-//! block counts in paper mm and the view is centred so the overhang is inside. An assembly viewport
-//! and a detail take none, since the annotation's layer is frozen there or the view has none.
+//! block counts in paper mm and the view is centred so the overhang is inside. So does a detail's, for
+//! its layer notes, and any view's for the text and arrows of its hand-drawn dimensions, which take
+//! the sheet's scale ([`crate::viewscale`], LAMB T820): both are measured at each scale tried
+//! ([`Content`]). An assembly viewport takes none, since the annotation's layer is frozen there.
 //!
 //! Detail sheets (LAMB T637) are packed instead ([`pack_details`], [`create_packed_sheet`]): each
 //! detail takes the Detail rule's scale against the whole [`usable_area`] less [`TITLE_ROOM_MM`],
-//! and a viewport of its grown extents at that scale, at least [`MIN_VP_WIDTH_MM`] wide and
+//! and a viewport of its grown extents at that scale plus its overhang, at least [`MIN_VP_WIDTH_MM`] wide and
 //! [`MIN_VP_HEIGHT_MM`] tall. Viewports fill rows from the top left in the given order, tops
 //! aligned, [`GAP_X_MM`] apart; the next row starts [`GAP_Y_MM`] below the row's tallest, and a row
 //! leaving less than [`TITLE_ROOM_MM`] above the bottom of the area starts a new sheet.
@@ -55,7 +57,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use cadcraft_doc::{Common, Drawing, EntityKind, Handle, Layout, MONOCHROME_CTB, PageSetup, Space, Viewport};
+use cadcraft_doc::{
+    BlockBoundsCache, Common, Dimension, Drawing, Entity, EntityKind, Handle, Layout, MONOCHROME_CTB, PageSetup, Space, Viewport, extent_bounds,
+    extent_bounds_cached,
+};
 use cadcraft_engine::Session;
 use cadcraft_geom::{Bounds2, Vec2, Vec3};
 use cadcraft_render::{PaperSize, Sheet, paper_size};
@@ -63,6 +68,7 @@ use lamb_core::model::Id;
 
 use lamb_core::model::AnyView;
 
+use crate::annotations::{Item, common_of, entity_of};
 use crate::schema::{
     EntityData, LambDocument, SchemaError, annotation_block_name, assembly_block_name, read_document, read_entity_data, set_entity_data,
     view_block_name,
@@ -151,20 +157,34 @@ fn fits(ext: &Bounds2, n: f64, w: f64, h: f64) -> bool {
     ext.width() * 1.1 <= w * n * slack && ext.height() * 1.1 <= h * n * slack
 }
 
-/// The 1:n denominator `rule` picks for bounds `ext` in a `w` × `h` viewport. Empty bounds take
-/// `plot_scale`; nothing fitting even at the series' largest takes the largest.
-fn scale_for(ext: &Bounds2, rule: ScaleRule, plot_scale: f64, w: f64, h: f64) -> f64 {
+/// The 1:n denominator `rule` picks for bounds `ext` in a `w` × `h` viewport, and the overhang there:
+/// the first scale at which `ext` fits the room `over` leaves. When none does but `ext` alone fits
+/// one, that scale and no overhang: a view is not shrunk away to make room for its notes. Empty
+/// bounds take `plot_scale`; nothing fitting even at the series' largest takes the largest.
+fn scale_for(ext: &Bounds2, rule: ScaleRule, plot_scale: f64, w: f64, h: f64, over: &dyn Fn(f64) -> Overhang) -> (f64, Overhang) {
     let largest = STANDARD_SCALES[STANDARD_SCALES.len() - 1];
     let plot_scale = if plot_scale.is_finite() && plot_scale > 0.0 { plot_scale } else { 50.0 };
     if ext.is_empty() || !(ext.width().is_finite() && ext.height().is_finite()) {
-        return plot_scale;
+        return (plot_scale, Overhang::default());
     }
-    let first_fitting = |min: f64| STANDARD_SCALES.iter().copied().filter(|n| *n >= min).find(|n| fits(ext, *n, w, h)).unwrap_or(largest);
-    match rule {
-        ScaleRule::Plan if fits(ext, plot_scale, w, h) => plot_scale,
-        ScaleRule::Plan => first_fitting(plot_scale),
-        ScaleRule::Detail => first_fitting(DETAIL_MIN_SCALE),
-    }
+    let min = if rule == ScaleRule::Plan { plot_scale } else { DETAIL_MIN_SCALE };
+    // `plot_scale` need not be in the series.
+    let first = (rule == ScaleRule::Plan).then_some(plot_scale);
+    let tried = || first.into_iter().chain(STANDARD_SCALES.iter().copied().filter(move |n| *n >= min));
+    first_fitting(ext, w, h, over, tried).unwrap_or((largest, Overhang::default()))
+}
+
+/// The first of the scales `tried` at which `ext` fits a `w` × `h` viewport with its overhang there,
+/// else the first at which it fits without, and then none.
+fn first_fitting<I: Iterator<Item = f64>>(
+    ext: &Bounds2,
+    w: f64,
+    h: f64,
+    over: &dyn Fn(f64) -> Overhang,
+    tried: impl Fn() -> I,
+) -> Option<(f64, Overhang)> {
+    let with = tried().map(|n| (n, over(n))).find(|(n, o)| fits(ext, *n, w - o.left - o.right, h - o.bottom - o.top));
+    with.or_else(|| tried().find(|n| fits(ext, *n, w, h)).map(|n| (n, Overhang::default())))
 }
 
 /// What a viewport's content reaches past the shown block's extents on each side, in paper mm.
@@ -176,45 +196,113 @@ struct Overhang {
     top: f64,
 }
 
-/// How far `view`'s annotation block reaches past its view block under `rule`, on paper at the
-/// annotation's current size, which is what makes it independent of the scale being chosen. A
-/// detail, an empty view block or an empty annotation block has none, and neither has a site plan,
-/// whose outline is in its [`content_extents`].
-fn annotation_overhang(d: &Drawing, doc: &LambDocument, view: Id, rule: ScaleRule) -> Overhang {
-    let ext = d.extents(&Space::Block(view_block_name(view)));
-    let ann = d.extents(&Space::Block(annotation_block_name(view)));
-    if rule != ScaleRule::Plan || ext.is_empty() || ann.is_empty() || doc.is_site_plan(view) {
-        return Overhang::default();
+impl Overhang {
+    /// How far `b` reaches past `ext`, both in model mm, on paper at 1:`n`.
+    fn past(ext: &Bounds2, b: &Bounds2, n: f64) -> Self {
+        if ext.is_empty() || b.is_empty() {
+            return Overhang::default();
+        }
+        Overhang {
+            left: (ext.min.x - b.min.x).max(0.0) / n,
+            right: (b.max.x - ext.max.x).max(0.0) / n,
+            bottom: (ext.min.y - b.min.y).max(0.0) / n,
+            top: (b.max.y - ext.max.y).max(0.0) / n,
+        }
     }
-    let n = view_scale(d, doc, view);
-    Overhang {
-        left: (ext.min.x - ann.min.x).max(0.0) / n,
-        right: (ann.max.x - ext.max.x).max(0.0) / n,
-        bottom: (ext.min.y - ann.min.y).max(0.0) / n,
-        top: (ann.max.y - ext.max.y).max(0.0) / n,
+
+    fn max(self, o: Overhang) -> Self {
+        Overhang { left: self.left.max(o.left), right: self.right.max(o.right), bottom: self.bottom.max(o.bottom), top: self.top.max(o.top) }
+    }
+
+    /// From the centre of the content to the centre of the content with its overhang, in model mm.
+    fn shift(&self, n: f64) -> Vec2 {
+        Vec2::new((self.right - self.left) / 2.0 * n, (self.top - self.bottom) / 2.0 * n)
     }
 }
 
-/// The extents of what is drawn in `view`, and in a site plan of the building's outline too: that
-/// is real geometry, so its size on paper follows the scale. Empty while nothing is drawn.
-fn content_extents(d: &Drawing, doc: &LambDocument, view: Id) -> Bounds2 {
-    let ext = d.extents(&Space::Block(view_block_name(view)));
-    if ext.is_empty() || !doc.is_site_plan(view) {
-        return ext;
+/// The box dimension `e` takes at 1:`n`: its extents and everything it draws.
+fn dimension_bounds(d: &Drawing, e: &Entity, dm: &Dimension, n: f64) -> Bounds2 {
+    let dm = crate::viewscale::at_scale(dm, n);
+    let style = d.dim_style(&dm.style).cloned().unwrap_or_default();
+    let g = cadcraft_render::dimension_geometry(&dm, &style, d.header.f64("DIMSCALE", 1.0));
+    let drawn = g.lines.iter().chain(&g.fills).chain(&g.text).chain(g.text_glyphs.iter().flatten()).flatten().copied();
+    let drawn = Bounds2::from_points(drawn);
+    extent_bounds(d, &Entity { kind: EntityKind::Dimension(dm), ..e.clone() }).union(&drawn)
+}
+
+/// What a view shows, as a viewport is sized for it: what keeps its size in the model, and what
+/// keeps its size on paper.
+struct Content {
+    /// What is drawn in the view, and in a site plan the building's outline too: that is real
+    /// geometry, so its size on paper follows the scale. A dimension that follows the sheet's scale
+    /// counts by its points alone. Empty while nothing is drawn.
+    ext: Bounds2,
+    /// The dimensions that follow the sheet's scale.
+    dims: Vec<Entity>,
+    /// How far the annotation block reaches past `ext`, on paper at its current size: the same at any
+    /// scale. A detail's is not here but in `notes`.
+    annotation: Overhang,
+    /// The detail whose layer notes are on. Their column is stacked by both the layers' places and
+    /// the notes' height, so it is laid out anew at each scale.
+    notes: Option<Id>,
+}
+
+impl Content {
+    fn of(d: &Drawing, doc: &LambDocument, view: Id) -> Self {
+        let mut out = Content { ext: Bounds2::EMPTY, dims: Vec::new(), annotation: Overhang::default(), notes: None };
+        let mut cache = BlockBoundsCache::default();
+        for e in d.space(&Space::Block(view_block_name(view))).into_iter().flat_map(|s| s.iter()).filter(|e| d.in_extents(e)) {
+            let b = match &e.kind {
+                EntityKind::Dimension(dm) if crate::viewscale::follows_sheet(e) => {
+                    out.dims.push(e.as_ref().clone());
+                    // At next to no size a dimension is its points.
+                    let points = Entity { kind: EntityKind::Dimension(crate::viewscale::at_scale(dm, 1e-9)), ..e.as_ref().clone() };
+                    extent_bounds(d, &points)
+                }
+                _ => extent_bounds_cached(d, e, &mut cache),
+            };
+            out.ext = out.ext.union(&b);
+        }
+        if out.ext.is_empty() {
+            return out;
+        }
+        let ann = d.extents(&Space::Block(annotation_block_name(view)));
+        if doc.views.iter().any(|v| v.id() == view && matches!(v, AnyView::Detail(_))) {
+            out.notes = doc.detail_note_views.contains(&view).then_some(view);
+        } else if doc.is_site_plan(view) {
+            out.ext = out.ext.union(&ann);
+        } else {
+            out.annotation = Overhang::past(&out.ext, &ann, view_scale(d, doc, view));
+        }
+        out
     }
-    ext.union(&d.extents(&Space::Block(annotation_block_name(view))))
+
+    /// What reaches past `ext` at 1:`n`.
+    fn overhang(&self, d: &Drawing, n: f64) -> Overhang {
+        let mut b = Bounds2::EMPTY;
+        for e in &self.dims {
+            if let EntityKind::Dimension(dm) = &e.kind {
+                b = b.union(&dimension_bounds(d, e, dm, n));
+            }
+        }
+        for note in self.notes.map(|v| crate::detailnotes::notes(d, v, n)).unwrap_or_default() {
+            let label = Item::Label(Vec3::new(note.at.x, note.at.y, 0.0), note.text, note.height);
+            let label = Entity { handle: Handle(0), common: common_of(&label), kind: entity_of(&label) };
+            b = b.union(&extent_bounds(d, &label)).union(&Bounds2::from_points(note.leader.iter().map(|p| Vec2::new(p.x, p.y))));
+        }
+        self.annotation.max(Overhang::past(&self.ext, &b, n))
+    }
 }
 
 /// `(view_center, view_height)` of a `w` × `h` viewport showing extents `ext` at the scale `rule`
 /// picks for the room `over` leaves: centred on `ext` plus `over` (the origin when empty),
 /// `view_height = h * n`.
-fn scaled_zoom(ext: &Bounds2, rule: ScaleRule, plot_scale: f64, w: f64, h: f64, over: Overhang) -> (Vec2, f64) {
-    let n = scale_for(ext, rule, plot_scale, w - over.left - over.right, h - over.bottom - over.top);
+fn scaled_zoom(ext: &Bounds2, rule: ScaleRule, plot_scale: f64, w: f64, h: f64, over: &dyn Fn(f64) -> Overhang) -> (Vec2, f64) {
+    let (n, over) = scale_for(ext, rule, plot_scale, w, h, over);
     if ext.is_empty() {
         return (Vec2::new(0.0, 0.0), h * n);
     }
-    let shift = Vec2::new((over.right - over.left) / 2.0 * n, (over.top - over.bottom) / 2.0 * n);
-    (ext.center() + shift, h * n)
+    (ext.center() + over.shift(n), h * n)
 }
 
 /// A viewport's drawing scale as the 1:n denominator, model mm per paper mm
@@ -240,7 +328,7 @@ pub(crate) fn view_placed(doc: &LambDocument, view: Id) -> bool {
 /// view and a view no longer placed. Otherwise the content is centred at the viewport's scale if
 /// that [`fits`], else at the next larger [`STANDARD_SCALES`] denominator that does, never a
 /// smaller one; nothing fitting takes the largest, and `None` once it is already showing that.
-/// The content is the block or, for a view, its [`content_extents`] plus its [`annotation_overhang`].
+/// The content is the block or, for a view, its [`Content`] with the overhang at the scale tried.
 pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Result<Option<(Vec2, f64)>, SheetError> {
     const EPS: f64 = 1e-6;
     let Some(e) = d.entity(vp) else { return Ok(None) };
@@ -249,11 +337,11 @@ pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Res
     if data.enlarged {
         return Ok(None);
     }
-    let (view, ext, over) = match (data.assembly_of, data.view_id) {
-        (Some(plan), _) => (plan, d.extents(&Space::Block(assembly_block_name(plan))), Overhang::default()),
+    let (view, ext, content) = match (data.assembly_of, data.view_id) {
+        (Some(plan), _) => (plan, d.extents(&Space::Block(assembly_block_name(plan))), None),
         (None, Some(v)) => {
-            let rule = doc.views.iter().find(|x| x.id() == v).map_or(ScaleRule::Plan, rule_of);
-            (v, content_extents(d, doc, v), annotation_overhang(d, doc, v, rule))
+            let content = Content::of(d, doc, v);
+            (v, content.ext, Some(content))
         }
         (None, None) => return Ok(None),
     };
@@ -266,6 +354,8 @@ pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Res
     }
     let (half_w, half_h) = (port.width * n / 2.0, port.view_height / 2.0);
     let c = port.view_center;
+    let over_at = |n: f64| content.as_ref().map_or_else(Overhang::default, |c| c.overhang(d, n));
+    let over = over_at(n);
     if ext.min.x - over.left * n >= c.x - half_w - EPS
         && ext.max.x + over.right * n <= c.x + half_w + EPS
         && ext.min.y - over.bottom * n >= c.y - half_h - EPS
@@ -273,11 +363,10 @@ pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Res
     {
         return Ok(None);
     }
-    let (w, h) = (port.width - over.left - over.right, port.height - over.bottom - over.top);
     let largest = STANDARD_SCALES[STANDARD_SCALES.len() - 1].max(n);
-    let to =
-        if fits(&ext, n, w, h) { n } else { STANDARD_SCALES.iter().copied().filter(|x| *x > n).find(|x| fits(&ext, *x, w, h)).unwrap_or(largest) };
-    let center = ext.center() + Vec2::new((over.right - over.left) / 2.0 * to, (over.top - over.bottom) / 2.0 * to);
+    let tried = || std::iter::once(n).chain(STANDARD_SCALES.iter().copied().filter(|x| *x > n));
+    let (to, over) = first_fitting(&ext, port.width, port.height, &over_at, tried).unwrap_or((largest, Overhang::default()));
+    let center = ext.center() + over.shift(to);
     let height = port.height * to;
     let same = (center.x - c.x).abs() <= EPS && (center.y - c.y).abs() <= EPS && (height - port.view_height).abs() <= EPS;
     Ok((!same).then_some((center, height)))
@@ -349,9 +438,9 @@ pub fn set_viewport_view(d: &mut Drawing, vp: Handle, view: Option<Id>) -> Resul
             frozen.sort();
             port.frozen_layers = frozen;
             let rule = doc.views.iter().find(|x| x.id() == v).map_or(ScaleRule::Plan, rule_of);
-            let over = annotation_overhang(d, &doc, v, rule);
+            let content = Content::of(d, &doc, v);
             (port.view_center, port.view_height) =
-                scaled_zoom(&content_extents(d, &doc, v), rule, doc.defaults.plot_scale, port.width, port.height, over);
+                scaled_zoom(&content.ext, rule, doc.defaults.plot_scale, port.width, port.height, &|n| content.overhang(d, n));
         }
         None => port.frozen_layers.retain(|l| !is_view_layer(l)),
     }
@@ -449,10 +538,12 @@ impl Packed {
     }
 }
 
-/// `(1:n, width, height)` of the viewport a detail with extents `ext` takes in `area`.
-fn detail_viewport(ext: &Bounds2, area: &Bounds2) -> (f64, f64, f64) {
-    let n = scale_for(ext, ScaleRule::Detail, DETAIL_MIN_SCALE, area.width(), area.height() - TITLE_ROOM_MM);
-    (n, (ext.width() * 1.1 / n).max(MIN_VP_WIDTH_MM), (ext.height() * 1.1 / n).max(MIN_VP_HEIGHT_MM))
+/// `(1:n, width, height, overhang)` of the viewport a detail with extents `ext` and what reaches
+/// `over` them takes in `area`.
+fn detail_viewport(ext: &Bounds2, over: &dyn Fn(f64) -> Overhang, area: &Bounds2) -> (f64, f64, f64, Overhang) {
+    let (n, o) = scale_for(ext, ScaleRule::Detail, DETAIL_MIN_SCALE, area.width(), area.height() - TITLE_ROOM_MM, over);
+    let size = |model: f64, overhang: f64, min: f64| (model * 1.1 / n + overhang).max(min);
+    (n, size(ext.width(), o.left + o.right, MIN_VP_WIDTH_MM), size(ext.height(), o.bottom + o.top, MIN_VP_HEIGHT_MM), o)
 }
 
 /// Packs `sizes` (width, height) into rows over `area`, in order: each one's centre, sheet by
@@ -494,17 +585,18 @@ pub(crate) fn pack_details(d: &Drawing, views: &[Id], per: Option<usize>) -> Res
     let doc = read_document(d)?;
     let area = usable_area(&Sheet::from_page(&sheet_page(&doc), 1.0));
     let half = EMPTY_DETAIL_MM / 2.0;
-    let sized: Vec<(Id, Bounds2, f64, f64, f64)> = views
+    let sized: Vec<(Id, f64, f64, Vec2, f64)> = views
         .iter()
         .map(|v| {
-            let ext = d.extents(&Space::Block(view_block_name(*v)));
+            let content = Content::of(d, &doc, *v);
+            let ext = content.ext;
             let drawn = !ext.is_empty() && ext.width().is_finite() && ext.height().is_finite();
             let ext = if drawn { ext } else { Bounds2::new(Vec2::new(-half, -half), Vec2::new(half, half)) };
-            let (n, w, h) = detail_viewport(&ext, &area);
-            (*v, ext, n, w, h)
+            let (n, w, h, over) = detail_viewport(&ext, &|n| content.overhang(d, n), &area);
+            (*v, w, h, ext.center() + over.shift(n), h * n)
         })
         .collect();
-    let sizes: Vec<(f64, f64)> = sized.iter().map(|(_, _, _, w, h)| (*w, *h)).collect();
+    let sizes: Vec<(f64, f64)> = sized.iter().map(|(_, w, h, _, _)| (*w, *h)).collect();
     let mut rest = sized.iter();
     Ok(pack_rows(&sizes, &area, per)
         .into_iter()
@@ -512,7 +604,9 @@ pub(crate) fn pack_details(d: &Drawing, views: &[Id], per: Option<usize>) -> Res
             centers
                 .into_iter()
                 .zip(rest.by_ref())
-                .map(|(center, (v, ext, n, w, h))| (*v, Packed { center, width: *w, height: *h, view_center: ext.center(), view_height: h * n }))
+                .map(|(center, (v, w, h, view_center, view_height))| {
+                    (*v, Packed { center, width: *w, height: *h, view_center: *view_center, view_height: *view_height })
+                })
                 .collect()
         })
         .collect())
@@ -524,14 +618,13 @@ pub(crate) fn view_drawn(d: &Drawing, view: Id) -> bool {
     !ext.is_empty() && ext.width().is_finite() && ext.height().is_finite()
 }
 
-/// `(1:n, width, height)` of the viewport a vertical view with extents `ext` and annotation `over`
-/// takes in `area`.
-fn vertical_viewport(ext: &Bounds2, over: Overhang, plot_scale: f64, area: &Bounds2) -> (f64, f64, f64) {
-    let (ox, oy) = (over.left + over.right, over.bottom + over.top);
+/// `(1:n, width, height)` of the viewport a vertical view with extents `ext` and what reaches `over`
+/// them takes in `area`.
+fn vertical_viewport(ext: &Bounds2, over: &dyn Fn(f64) -> Overhang, plot_scale: f64, area: &Bounds2) -> (f64, f64, f64) {
     let room = area.height() - TITLE_ROOM_MM;
-    let n = scale_for(ext, ScaleRule::Plan, plot_scale, area.width() - ox, room - oy);
+    let (n, o) = scale_for(ext, ScaleRule::Plan, plot_scale, area.width(), room, over);
     let size = |model: f64, overhang: f64, min: f64, max: f64| ((model / n + overhang) * VERTICAL_ROOM).max(min).min(max);
-    (n, size(ext.width(), ox, MIN_VP_WIDTH_MM, area.width()), size(ext.height(), oy, MIN_VP_HEIGHT_MM, room))
+    (n, size(ext.width(), o.left + o.right, MIN_VP_WIDTH_MM, area.width()), size(ext.height(), o.bottom + o.top, MIN_VP_HEIGHT_MM, room))
 }
 
 /// Packs drawn elevations and sections `views`, in order, onto as many new sheets of the project's
@@ -543,10 +636,10 @@ pub(crate) fn pack_verticals(d: &Drawing, views: &[Id]) -> Result<Vec<Vec<(Id, P
     let sized: Vec<(Id, f64, f64, Vec2, f64)> = views
         .iter()
         .map(|v| {
-            let ext = content_extents(d, &doc, *v);
-            let over = annotation_overhang(d, &doc, *v, ScaleRule::Plan);
-            let (_, w, h) = vertical_viewport(&ext, over, plot_scale, &area);
-            let (view_center, view_height) = scaled_zoom(&ext, ScaleRule::Plan, plot_scale, w, h, over);
+            let content = Content::of(d, &doc, *v);
+            let over = |n: f64| content.overhang(d, n);
+            let (_, w, h) = vertical_viewport(&content.ext, &over, plot_scale, &area);
+            let (view_center, view_height) = scaled_zoom(&content.ext, ScaleRule::Plan, plot_scale, w, h, &over);
             (*v, w, h, view_center, view_height)
         })
         .collect();
@@ -750,12 +843,13 @@ pub fn create_sheet(d: &mut Drawing, name: &str, views: &[Id], assemblies: &[Id]
         let (r, c) = (i / cols, i % cols);
         let center = Vec2::new(area.min.x + cell.x * (c as f64 + 0.5), area.max.y - cell.y * (r as f64 + 0.5));
         let rule = dt.view_id.and_then(|v| doc.views.iter().find(|x| x.id() == v)).map_or(ScaleRule::Plan, rule_of);
-        let over = dt.view_id.map_or_else(Overhang::default, |v| annotation_overhang(d, &doc, v, rule));
-        let ext = dt.view_id.map_or_else(|| d.extents(&Space::Block(block.clone())), |v| content_extents(d, &doc, v));
-        let (view_center, mut view_height) = scaled_zoom(&ext, rule, plot_scale, w, h, over);
+        let content = dt.view_id.map(|v| Content::of(d, &doc, v));
+        let ext = content.as_ref().map_or_else(|| d.extents(&Space::Block(block.clone())), |c| c.ext);
+        let over = |n: f64| content.as_ref().map_or_else(Overhang::default, |c| c.overhang(d, n));
+        let (view_center, mut view_height) = scaled_zoom(&ext, rule, plot_scale, w, h, &over);
         if let Some(p) = plan {
             // The view's own scale, unless the assembly block needs a smaller one to fit.
-            view_height = view_height.max(scaled_zoom(&content_extents(d, &doc, *p), ScaleRule::Plan, plot_scale, w, h, Overhang::default()).1);
+            view_height = view_height.max(scaled_zoom(&Content::of(d, &doc, *p).ext, ScaleRule::Plan, plot_scale, w, h, &|_| Overhang::default()).1);
         }
         let frozen_layers = frozen_except(&view_layers, &assembly_layers, block);
         let packed = Packed { center, width: w, height: h, view_center, view_height };
@@ -1188,21 +1282,78 @@ mod tests {
 
     #[test]
     fn scale_rules_pick_from_the_series() {
+        let none = |_: f64| Overhang::default();
         let b = |w: f64, h: f64| Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(w, h));
         // 100 × 100 paper: 1:50 holds 5000 / 1.1.
-        assert_eq!(scale_for(&b(4000.0, 4000.0), ScaleRule::Plan, 50.0, 100.0, 100.0), 50.0);
-        assert_eq!(scale_for(&b(6000.0, 100.0), ScaleRule::Plan, 50.0, 100.0, 100.0), 100.0);
-        assert_eq!(scale_for(&b(100.0, 100.0), ScaleRule::Plan, 50.0, 100.0, 100.0), 50.0, "never larger than plot_scale");
-        assert_eq!(scale_for(&b(100.0, 100.0), ScaleRule::Plan, 75.0, 100.0, 100.0), 75.0, "off-series plot_scale used as-is");
-        assert_eq!(scale_for(&b(8000.0, 100.0), ScaleRule::Plan, 75.0, 100.0, 100.0), 100.0);
-        assert_eq!(scale_for(&b(10.0, 10.0), ScaleRule::Detail, 50.0, 100.0, 100.0), 5.0, "never 1:2 or 1:1");
-        assert_eq!(scale_for(&b(900.0, 10.0), ScaleRule::Detail, 50.0, 100.0, 100.0), 10.0);
-        assert_eq!(scale_for(&b(1e9, 10.0), ScaleRule::Detail, 50.0, 100.0, 100.0), 2000.0, "nothing fits: 1:2000");
-        assert_eq!(scale_for(&Bounds2::EMPTY, ScaleRule::Detail, 50.0, 100.0, 100.0), 50.0, "empty: plot_scale");
+        assert_eq!(scale_for(&b(4000.0, 4000.0), ScaleRule::Plan, 50.0, 100.0, 100.0, &none).0, 50.0);
+        assert_eq!(scale_for(&b(6000.0, 100.0), ScaleRule::Plan, 50.0, 100.0, 100.0, &none).0, 100.0);
+        assert_eq!(scale_for(&b(100.0, 100.0), ScaleRule::Plan, 50.0, 100.0, 100.0, &none).0, 50.0, "never larger than plot_scale");
+        assert_eq!(scale_for(&b(100.0, 100.0), ScaleRule::Plan, 75.0, 100.0, 100.0, &none).0, 75.0, "off-series plot_scale used as-is");
+        assert_eq!(scale_for(&b(8000.0, 100.0), ScaleRule::Plan, 75.0, 100.0, 100.0, &none).0, 100.0);
+        assert_eq!(scale_for(&b(10.0, 10.0), ScaleRule::Detail, 50.0, 100.0, 100.0, &none).0, 5.0, "never 1:2 or 1:1");
+        assert_eq!(scale_for(&b(900.0, 10.0), ScaleRule::Detail, 50.0, 100.0, 100.0, &none).0, 10.0);
+        assert_eq!(scale_for(&b(1e9, 10.0), ScaleRule::Detail, 50.0, 100.0, 100.0, &none).0, 2000.0, "nothing fits: 1:2000");
+        assert_eq!(scale_for(&Bounds2::EMPTY, ScaleRule::Detail, 50.0, 100.0, 100.0, &none).0, 50.0, "empty: plot_scale");
         let vp = Viewport { height: 3.0, view_height: 3.0 * 25.0 * (1.0 + 1e-9), ..Viewport::default() };
         assert_eq!(viewport_scale(&vp), 25.0);
         let vp = Viewport { height: 3.0, view_height: 3.0 * 30.0, ..Viewport::default() };
         assert!((viewport_scale(&vp) - 30.0).abs() < 1e-9);
+    }
+
+    /// Every view's block and its notes lie inside the window of each viewport on LAMB sheet `name`.
+    fn assert_whole(d: &Drawing, name: &str) -> T<Vec<f64>> {
+        let mut scales = Vec::new();
+        for (vp, view) in viewports(d, name)? {
+            let view = view.ok_or("no view")?;
+            let n = viewport_scale(&vp);
+            let half = Vec2::new(vp.width * n / 2.0, vp.view_height / 2.0);
+            let mut shown = d.extents(&Space::Block(view_block_name(view))).union(&d.extents(&Space::Block(annotation_block_name(view))));
+            for e in d.space(&Space::Block(view_block_name(view))).ok_or("no block")?.iter() {
+                if let EntityKind::Dimension(dm) = &e.kind {
+                    assert_eq!(dm.overrides.get("scale"), Some(&json!(n)), "stamped");
+                    shown = shown.union(&dimension_bounds(d, e, dm, n));
+                }
+            }
+            let (min, max) = (vp.view_center - half, vp.view_center + half);
+            assert!(
+                shown.min.x >= min.x - 1e-6 && shown.min.y >= min.y - 1e-6 && shown.max.x <= max.x + 1e-6 && shown.max.y <= max.y + 1e-6,
+                "view {} at 1:{n}: {shown:?} in {min:?}..{max:?}",
+                view.0
+            );
+            scales.push(n);
+        }
+        Ok(scales)
+    }
+
+    #[test]
+    fn a_details_notes_and_dimensions_print_whole_and_stay_so_when_it_grows() -> R {
+        let (mut s, _) = room_with("exterior_face", true, 200.0)?;
+        let detail = views(&s)?.iter().find(|v| !v.1).ok_or("no detail")?.0;
+        crate::maintain::install(&mut s);
+        for l in &mut s.doc_mut()?.layers {
+            if l.name == "GYP" {
+                l.description = "Gypsum board, taped, filled and painted".into();
+            }
+        }
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        // One beside the layers whose text goes outside its lines, past the end, and one below.
+        s.execute("dimlinear", &json!({ "p1": [990, 50], "p2": [1000, 50], "at": [995, -120] }))?;
+        s.execute("dimaligned", &json!({ "p1": [200, 0], "p2": [606, 0], "at": [400, -120] }))?;
+        s.execute("detailnotes", &json!({ "viewId": detail.0 }))?;
+        s.execute("detailsheets", &json!({}))?;
+        let name = s.doc()?.layouts.iter().map(|l| l.name.clone()).find(|n| n.starts_with("A5")).ok_or("no detail sheet")?;
+        assert_eq!(assert_whole(s.doc()?, &name)?, [5.0]);
+
+        // Settled: SHEETSET has nothing to refit.
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(r["refit"], json!([]), "{r}");
+
+        // Grown past its viewport, one SHEETSET takes a smaller scale that holds the notes there.
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        s.execute("line", &json!({ "points": [[0, -300], [1600, -300]] }))?;
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(assert_whole(s.doc()?, &name)?, [10.0]);
+        Ok(())
     }
 
     /// The rectangle a viewport of `size` at `c` and its title need, as (min x, min y, max x, max y).
@@ -1266,36 +1417,52 @@ mod tests {
 
     #[test]
     fn a_detail_viewport_takes_the_scale_that_fits_and_its_minimum_size() {
+        let none = |_: f64| Overhang::default();
         let area = Bounds2::new(Vec2::new(15.0, 15.0), Vec2::new(829.0, 594.6));
         let b = |w: f64, h: f64| Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(w, h));
-        assert_eq!(detail_viewport(&b(300.0, 300.0), &area), (5.0, 95.0, 300.0 * 1.1 / 5.0), "never larger than 1:5; a title's width");
-        assert_eq!(detail_viewport(&b(10.0, 10.0), &area), (5.0, 95.0, 40.0));
-        assert_eq!(detail_viewport(&b(6000.0, 6000.0), &area).0, 20.0, "6600 / 1:10 is too tall");
+        assert_eq!(
+            detail_viewport(&b(300.0, 300.0), &none, &area),
+            (5.0, 95.0, 300.0 * 1.1 / 5.0, none(5.0)),
+            "never larger than 1:5; a title's width"
+        );
+        assert_eq!(detail_viewport(&b(10.0, 10.0), &none, &area), (5.0, 95.0, 40.0, none(5.0)));
+        assert_eq!(detail_viewport(&b(6000.0, 6000.0), &none, &area).0, 20.0, "6600 / 1:10 is too tall");
         // Tall enough for the area but not for the area and a title: the next scale.
-        let (n, _, h) = detail_viewport(&b(100.0, 2600.0), &area);
+        let (n, _, h, _) = detail_viewport(&b(100.0, 2600.0), &none, &area);
         assert_eq!(n, 10.0);
         assert!(h + TITLE_ROOM_MM <= area.height(), "{h}");
+        // Its notes are paper mm: added as they are, and they count in choosing the scale.
+        let notes = Overhang { left: 0.0, right: 40.0, bottom: 5.0, top: 10.0 };
+        let (n, w, h, over) = detail_viewport(&b(1000.0, 200.0), &|_| notes, &area);
+        assert_eq!((n, over), (5.0, notes));
+        assert!((w - 260.0).abs() < 1e-9 && (h - 59.0).abs() < 1e-9, "{w} x {h}");
+        assert_eq!(detail_viewport(&b(3600.0, 200.0), &none, &area).0, 5.0);
+        assert_eq!(detail_viewport(&b(3600.0, 200.0), &|_| notes, &area).0, 10.0);
+        // Notes wider than any room give way to the detail.
+        let wide = Overhang { right: 900.0, ..notes };
+        let (n, w, _, over) = detail_viewport(&b(1000.0, 200.0), &|_| wide, &area);
+        assert!(n == 5.0 && (w - 220.0).abs() < 1e-9 && over == none(5.0), "1:{n}, {w} wide, {over:?}");
     }
 
     #[test]
     fn a_vertical_viewport_has_room_to_grow_and_keeps_its_scale_inside_the_area() {
         let area = Bounds2::new(Vec2::new(15.0, 15.0), Vec2::new(829.0, 594.6));
         let b = |w: f64, h: f64| Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(w, h));
-        let none = Overhang::default();
-        assert_eq!(vertical_viewport(&b(5000.0, 3000.0), none, 50.0, &area), (50.0, 125.0, 75.0), "the extents at 1:50, over again by a quarter");
-        assert_eq!(vertical_viewport(&b(1000.0, 200.0), none, 50.0, &area), (50.0, MIN_VP_WIDTH_MM, MIN_VP_HEIGHT_MM));
+        let none = |_: f64| Overhang::default();
+        assert_eq!(vertical_viewport(&b(5000.0, 3000.0), &none, 50.0, &area), (50.0, 125.0, 75.0), "the extents at 1:50, over again by a quarter");
+        assert_eq!(vertical_viewport(&b(1000.0, 200.0), &none, 50.0, &area), (50.0, MIN_VP_WIDTH_MM, MIN_VP_HEIGHT_MM));
         let over = Overhang { left: 2.0, right: 18.0, bottom: 4.0, top: 6.0 };
-        assert_eq!(vertical_viewport(&b(5000.0, 3000.0), over, 50.0, &area), (50.0, 150.0, 87.5), "the overhang is on paper");
+        assert_eq!(vertical_viewport(&b(5000.0, 3000.0), &|_| over, 50.0, &area), (50.0, 150.0, 87.5), "the overhang is on paper");
         // A view too long for the sheet at the plot scale takes the next that fits.
-        assert_eq!(vertical_viewport(&b(100_000.0, 3000.0), none, 50.0, &area).0, 200.0);
+        assert_eq!(vertical_viewport(&b(100_000.0, 3000.0), &none, 50.0, &area).0, 200.0);
         // The overhang counts in choosing the scale: this fits 1:50 alone, not with it.
         let wide = b(35_000.0, 3000.0);
-        assert_eq!(vertical_viewport(&wide, none, 50.0, &area).0, 50.0);
-        assert_eq!(vertical_viewport(&wide, Overhang { right: 60.0, ..none }, 50.0, &area).0, 100.0);
+        assert_eq!(vertical_viewport(&wide, &none, 50.0, &area).0, 50.0);
+        assert_eq!(vertical_viewport(&wide, &|_| Overhang { right: 60.0, ..Overhang::default() }, 50.0, &area).0, 100.0);
         // Nearly the area: the room is capped at it, and the same scale still fits the capped size.
-        let (n, w, h) = vertical_viewport(&b(36_000.0, 25_000.0), none, 50.0, &area);
+        let (n, w, h) = vertical_viewport(&b(36_000.0, 25_000.0), &none, 50.0, &area);
         assert_eq!((n, w, h), (50.0, area.width(), area.height() - TITLE_ROOM_MM));
-        assert_eq!(scale_for(&b(36_000.0, 25_000.0), ScaleRule::Plan, 50.0, w, h), n);
+        assert_eq!(scale_for(&b(36_000.0, 25_000.0), ScaleRule::Plan, 50.0, w, h, &none).0, n);
     }
 
     /// Plots layout `sheet` and returns, per optional content group (by layer name) whose marked

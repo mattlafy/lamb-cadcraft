@@ -407,6 +407,7 @@ pub fn project_to_drawing(project: &Project) -> Result<(Drawing, IdMap, ImportRe
             stud_grid_heading: None,
             stud_move: false,
             hole: None,
+            view_scaled: None,
         };
         let deferred = data.ai_origin.is_some();
         if !deferred {
