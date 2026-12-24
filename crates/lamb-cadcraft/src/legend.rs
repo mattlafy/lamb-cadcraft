@@ -19,14 +19,15 @@ use std::sync::Arc;
 
 use cadcraft_doc::{Block, Common, Drawing, EntityKind, HAlign, Insert, Space, Text, VAlign};
 use cadcraft_engine::Result;
-use cadcraft_geom::Vec3;
+use cadcraft_fonts::{TextFont, text_width};
+use cadcraft_geom::{Bounds2, Vec3};
 use lamb_core::derivation::datums::named_grids;
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
 use lamb_core::derivation::read::{ProjectRead, ViewKind};
 
 use crate::annotations::{
-    CUT_TEXT_MM, Item, LEVEL_TEXT_MM, common_of, cut_symbol, elevation_marker, ensure_grid_linetype, entity_of, grid_bubble, is_elevation, k,
-    room_tag_items, wall_tag_symbol,
+    CUT_TEXT_MM, Item, LEVEL_TEXT_MM, common_of, cut_symbol, elevation_marker, ensure_grid_linetype, entity_of, grid_bubble, is_elevation,
+    item_bounds, k, level_mark, room_tag_items, text_font, wall_tag_symbol,
 };
 use crate::bom::{self, Refreshed};
 use crate::bubbles::{BUBBLE_BLOCK, BUBBLE_RADIUS_MM, bubble_insert};
@@ -46,10 +47,10 @@ pub const LEGEND_BLOCK: &str = "LAMB_LEGEND";
 pub const LEGEND_TITLE: &str = "Legend";
 const TITLE_MM: f64 = 3.5;
 const TEXT_MM: f64 = 2.5;
-/// The width of the symbol column; a sample is centred in it.
+/// The least width of the symbol column, which is as wide as the widest sample; a sample is centred in it.
 const SYMBOL_COL_MM: f64 = 40.0;
-/// Where each description starts.
-const TEXT_X_MM: f64 = 45.0;
+/// Each description starts this far past the symbol column.
+const TEXT_GAP_MM: f64 = 5.0;
 /// A row's least sample height, and the space added to every row.
 const MIN_ROW_MM: f64 = 8.0;
 const ROW_GAP_MM: f64 = 4.0;
@@ -73,6 +74,7 @@ enum Sample {
 fn rows(d: &Drawing) -> Vec<(Sample, &'static str)> {
     let f = f();
     let h = CUT_TEXT_MM * f;
+    let font = text_font(d);
     let mut out = Vec::new();
     let Ok(dp) = DrawingProject::new(d) else { return out };
     let doc = dp.document();
@@ -83,16 +85,20 @@ fn rows(d: &Drawing) -> Vec<(Sample, &'static str)> {
         .map(|c| is_elevation(&dp, c.source_view_id))
         .collect();
     if shown.contains(&false) {
-        let s = cut_symbol(v(-10.0, 0.0), v(10.0, 0.0), (0.0, 1.0), "A", Some("1/A301"), f);
+        // The ends stand a text height further apart than their texts are wide.
+        let sheet = "1/A301";
+        let half = (0.5 * (text_width(&font, sheet, h, 1.0) + h)).max(10.0);
+        let s = cut_symbol(&font, v(-half, 0.0), v(half, 0.0), (0.0, 1.0), "A", Some(sheet), f);
         out.push((Sample::Items(s), "Section — name, and the sheet that shows it"));
     }
     if shown.contains(&true) {
-        let s = elevation_marker(Vec3::ZERO, (0.0, 1.0), "North", Some("1/A201"), f);
+        let s = elevation_marker(&font, Vec3::ZERO, (0.0, 1.0), "North", Some("1/A201"), f);
         out.push((Sample::Items(s), "Elevation — name, and the sheet that shows it"));
     }
     if !doc.levels.is_empty() && !placed(ViewKind::Vertical).is_empty() {
-        let s = vec![Item::Line(v(-20.0, 0.0), v(0.0, 0.0)), Item::Label(v(-20.0, LEVEL_TEXT_MM * f), "Level 1 +0".into(), LEVEL_TEXT_MM * f)];
-        out.push((Sample::Items(s), "Level — name and floor elevation"));
+        let (label, height) = ("Level 1 +0", LEVEL_TEXT_MM * f);
+        let s = level_mark((0.0, 0.0, text_width(&font, label, height, 1.0)), 0.0, label.into(), height);
+        out.push((Sample::Items(s.to_vec()), "Level — name and floor elevation"));
     }
     if named_grids(&dp, &crate::gridname::overrides(doc)).is_ok_and(|g| !g.is_empty()) {
         let mut s = vec![Item::CenterLine(v(-20.0, 0.0), v(0.0, 0.0))];
@@ -104,7 +110,7 @@ fn rows(d: &Drawing) -> Vec<(Sample, &'static str)> {
         || d.blocks.iter().filter(|(n, _)| !n.eq_ignore_ascii_case(LEGEND_BLOCK)).any(|(_, b)| b.entities.iter().any(|e| is_bubble(e)))
         || d.layouts.iter().any(|l| l.entities.iter().any(|e| is_bubble(e)));
     if bubble_used {
-        let s = bubble_insert(Vec3::ZERO, "D1", "1/A501", f);
+        let s = bubble_insert(&font, Vec3::ZERO, "D1", "1/A501", f);
         out.push((Sample::Insert(s, BUBBLE_RADIUS_MM * f), "Detail — detail name, and the sheet that shows it"));
     }
     if doc.views.iter().any(|w| !enlarged_windows(d, w.id()).is_empty()) {
@@ -136,27 +142,13 @@ fn v(x: f64, y: f64) -> Vec3 {
     Vec3::new(x, y, 0.0)
 }
 
-/// The vertical extent (low, high) of `items`, a text taken as its height centred on its point.
-fn y_range(items: &[Item]) -> (f64, f64) {
-    let mut r = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut add = |lo: f64, hi: f64| r = (r.0.min(lo), r.1.max(hi));
-    for i in items {
-        match i {
-            Item::Line(a, b) | Item::CenterLine(a, b) => add(a.y.min(b.y), a.y.max(b.y)),
-            Item::Text(at, _, h) | Item::Label(at, _, h) => add(at.y - h / 2.0, at.y + h / 2.0),
-            Item::Dim(a, b, ..) => add(a.y.min(b.y), a.y.max(b.y)),
-            Item::Circle(c, r) => add(c.y - r, c.y + r),
-        }
-    }
-    if r.0 > r.1 { (0.0, 0.0) } else { r }
-}
-
 fn shifted(i: &Item, dx: f64, dy: f64) -> Item {
     let m = |p: &Vec3| v(p.x + dx, p.y + dy);
     match i {
         Item::Line(a, b) => Item::Line(m(a), m(b)),
         Item::CenterLine(a, b) => Item::CenterLine(m(a), m(b)),
         Item::Text(at, s, h) => Item::Text(m(at), s.clone(), *h),
+        Item::Narrow(at, s, h, factor) => Item::Narrow(m(at), s.clone(), *h, *factor),
         Item::Label(at, s, h) => Item::Label(m(at), s.clone(), *h),
         Item::Dim(a, b, r, l, sc) => Item::Dim(m(a), m(b), *r, m(l), *sc),
         Item::Circle(c, r) => Item::Circle(m(c), *r),
@@ -191,24 +183,25 @@ fn label(at: Vec3, value: &str, height: f64) -> EntityKind {
 
 /// The legend block's entities for `rows`, in block order, each with its common properties
 /// ([`common_of`] for a generated item, else layer `0`), and its total height.
-fn contents(rows: Vec<(Sample, &'static str)>) -> (Vec<(Common, EntityKind)>, f64) {
+fn contents(font: &TextFont, rows: Vec<(Sample, &'static str)>) -> (Vec<(Common, EntityKind)>, f64) {
     let plain = || Common { layer: "0".into(), ..Common::default() };
     let mut out = vec![(plain(), label(v(0.0, -TITLE_MM / 2.0), LEGEND_TITLE, TITLE_MM))];
     let mut top = -(TITLE_MM + ROW_GAP_MM);
-    let cx = SYMBOL_COL_MM / 2.0;
+    let covers = |sample: &Sample| match sample {
+        Sample::Items(items) => items.iter().fold(Bounds2::EMPTY, |b, i| b.union(&item_bounds(font, i))),
+        Sample::Insert(i, half) => Bounds2::from_points([i.insert.xy()]).expand(*half),
+    };
+    let column = rows.iter().map(|(s, _)| covers(s)).map(|b| b.max.x - b.min.x).fold(SYMBOL_COL_MM, f64::max);
     for (sample, text) in rows {
-        let (lo, hi) = match &sample {
-            Sample::Items(items) => y_range(items),
-            Sample::Insert(i, half) => (i.insert.y - half, i.insert.y + half),
-        };
-        let height = (hi - lo).max(MIN_ROW_MM) + ROW_GAP_MM;
+        let b = covers(&sample);
+        let height = (b.max.y - b.min.y).max(MIN_ROW_MM) + ROW_GAP_MM;
         let yc = top - height / 2.0;
-        let dy = yc - (lo + hi) / 2.0;
+        let (dx, dy) = (column / 2.0 - (b.min.x + b.max.x) / 2.0, yc - (b.min.y + b.max.y) / 2.0);
         match sample {
-            Sample::Items(items) => out.extend(items.iter().map(|i| shifted(i, cx, dy)).map(|i| (common_of(&i), entity_of(&i)))),
-            Sample::Insert(i, _) => out.push((plain(), EntityKind::Insert(shifted_insert(i, cx, dy)))),
+            Sample::Items(items) => out.extend(items.iter().map(|i| shifted(i, dx, dy)).map(|i| (common_of(&i), entity_of(&i)))),
+            Sample::Insert(i, _) => out.push((plain(), EntityKind::Insert(shifted_insert(i, dx, dy)))),
         }
-        out.push((plain(), label(v(TEXT_X_MM, yc), text, TEXT_MM)));
+        out.push((plain(), label(v(column + TEXT_GAP_MM, yc), text, TEXT_MM)));
         top -= height;
     }
     (out, -top)
@@ -237,7 +230,7 @@ pub(crate) fn refresh_legend(d: &mut Drawing) -> Result<Option<Refreshed>> {
         return Ok((had_block || existing.is_some()).then_some(Refreshed::Updated));
     }
     let samples: Vec<Item> = rows.iter().filter_map(|(s, _)| if let Sample::Items(i) = s { Some(i.clone()) } else { None }).flatten().collect();
-    let (want, _) = contents(rows);
+    let (want, _) = contents(&text_font(d), rows);
     let same = d.block(LEGEND_BLOCK).is_some_and(|b| {
         b.entities.len() == want.len()
             && b.entities.iter().zip(&want).all(|(e, (c, w))| {
@@ -294,7 +287,7 @@ pub(crate) fn legend_rows(d: &Drawing) -> Vec<String> {
     b.entities
         .iter()
         .filter_map(|e| match &e.kind {
-            EntityKind::Text(t) if t.halign == HAlign::Left && (t.insert.x - TEXT_X_MM).abs() < 1e-9 => Some(t.value.clone()),
+            EntityKind::Text(t) if t.halign == HAlign::Left && t.height == TEXT_MM => Some(t.value.clone()),
             _ => None,
         })
         .collect()
@@ -371,6 +364,31 @@ mod tests {
 
         s.undo()?;
         assert!(s.doc()?.block(LEGEND_BLOCK).is_none() && legend_insert(s.doc()?).is_none(), "undone with the set");
+        Ok(())
+    }
+
+    #[test]
+    fn the_legend_never_prints_over_itself_and_stays_right_of_its_point() -> R {
+        let (mut s, plan) = set()?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        crate::annotations::tests::datum_line(&mut s, plan, [1000.0, -1000.0], [1000.0, 4000.0])?;
+        let r = s.execute(
+            "newelevationline",
+            &json!({ "name": "North", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 6000}, "cutTo": {"x": 5000, "y": 6000} }),
+        )?;
+        s.execute("editview", &json!({ "viewId": r["viewId"] }))?;
+        s.execute("line", &json!({ "points": [[0, 0], [5000, 0]] }))?;
+        s.execute("editview", &json!({}))?;
+        s.execute("walltags", &json!({ "viewId": plan.0 }))?;
+        s.execute("sheetset", &json!({}))?;
+        let d = s.doc()?;
+        assert_eq!(legend_rows(d), [CUT, ELEV, LEVEL, GRID, BUBBLE, WALL, ROOM]);
+        let kinds: Vec<EntityKind> = d.block(LEGEND_BLOCK).ok_or("no block")?.entities.iter().map(|e| e.kind.clone()).collect();
+        let bad = crate::annotations::tests::overprints(d, &kinds);
+        assert!(bad.is_empty(), "{bad:?}");
+        let (texts, lines, _) = crate::annotations::tests::drawn(d, &kinds);
+        let left = texts.iter().map(|(_, b)| b.min.x).chain(lines.iter().map(|(a, b)| a.x.min(b.x))).fold(f64::INFINITY, f64::min);
+        assert!(left > -1e-6, "nothing reaches left of the legend's point: {left}");
         Ok(())
     }
 

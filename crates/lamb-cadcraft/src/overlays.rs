@@ -23,7 +23,7 @@ use lamb_core::derivation::projection::{Uz, vertical_uz_to_local};
 use lamb_core::derivation::read::ProjectRead;
 use lamb_core::model::Id;
 
-use crate::annotations::{CUT_TEXT_MM, Item, LEVEL_OVERRUN_MM, common_of, cut_symbol, entity_of, k};
+use crate::annotations::{LEVEL_OVERRUN_MM, common_of, cut_symbol, entity_of, k, text_font};
 use crate::project::DrawingProject;
 use crate::schema::view_block_name;
 
@@ -116,17 +116,11 @@ fn crossing_span(d: &Drawing, dp: &DrawingProject<'_>, space: &Space, id: Id, f:
 /// ends of `span`; the line itself is [`base`]'s.
 fn crossing_ends(d: &Drawing, c: &VerticalCutLineOverlay, span: (f64, f64), color: Rgb, f: f64, opts: &Options) -> DisplayList {
     let end = |y: f64| Vec3::new(c.local_x, y, 0.0);
-    let half_name = 0.5 * CUT_TEXT_MM * f * c.name.chars().count() as f64;
-    let items = cut_symbol(end(span.0), end(span.1), (c.gaze_x, 0.0), &c.name, None, f);
+    let items = cut_symbol(&text_font(d), end(span.0), end(span.1), (c.gaze_x, 0.0), &c.name, None, f);
     let handle = Handle(c.source_view_id.0);
     let entities: Vec<Entity> = items
         .into_iter()
         .skip(1) // the finite cut line
-        .map(|i| match i {
-            // Centred text runs along the arrow here: clear of the tip by half its own width.
-            Item::Text(at, s, h) => Item::Text(Vec3::new(at.x + c.gaze_x * half_name, at.y, at.z), s, h),
-            i => i,
-        })
         .map(|i| Entity { handle, common: common_of(&i), kind: entity_of(&i) })
         .collect();
     let mut list = cadcraft_render::build_entities(d, &entities, &Options { view: None, ..opts.clone() });

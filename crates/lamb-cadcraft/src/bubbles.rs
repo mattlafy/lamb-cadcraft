@@ -18,7 +18,8 @@
 //! change lands in the command's own undo step. A bubble moved on its own (its grip) drags the
 //! leader's last vertex with it; otherwise the bubble goes to the leader's last vertex. The
 //! bubble's attributes have Lock position set, so they have no grips: the text can't be dragged
-//! off the bubble.
+//! off the bubble. A detail name of one word and up to four characters stands inside the circle, a
+//! longer one above it, and text wider than the circle there is narrowed (LAMB T824).
 //!
 //! A bubble is the same size on paper at any scale (LAMB T644): the block and the lengths here are
 //! their values at 1:50, the `Insert` takes the uniform scale of its view's
@@ -31,10 +32,12 @@ use cadcraft_doc::{
     Attrib, AttribModes, Block, Circle, Common, Drawing, Entity, EntityKind, Group, HAlign, Handle, Insert, Line, LwPolyline, Space, Text, VAlign,
 };
 use cadcraft_engine::Session;
+use cadcraft_fonts::TextFont;
 use cadcraft_geom::Vec3;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, Id};
 
+use crate::annotations::{circle_width_factor, fits_inside, text_font};
 use crate::schema::{read_document, read_entity_data, view_block_name};
 use crate::sheets::{sheet_refs, view_scale};
 
@@ -48,18 +51,46 @@ pub const BUBBLE_RADIUS_MM: f64 = 250.0;
 pub const GROUP_DESCRIPTION: &str = "LAMB detail tag";
 /// The bubble attributes' text height.
 pub const BUBBLE_TEXT_MM: f64 = 120.0;
-/// `DETAIL` sits centred just above the bubble's line, `SHEET` centred below it.
-const DETAIL_OFFSET_MM: f64 = 60.0;
-const SHEET_OFFSET_MM: f64 = -180.0;
+/// The middle of `DETAIL` is this far above the bubble's line and the middle of `SHEET` this far below.
+const TEXT_OFFSET_MM: f64 = 100.0;
+/// The middle of a `DETAIL` too long for the bubble, half its height clear of the circle's top.
+const ABOVE_OFFSET_MM: f64 = BUBBLE_RADIUS_MM + BUBBLE_TEXT_MM;
 
-/// One bubble a tag leader wants: where, on which layer, its two attribute values, and what its
+/// One attribute a bubble wants: its value, how far above the bubble's line its middle is at 1:50, and
+/// its width factor.
+#[derive(Clone, Debug, PartialEq)]
+struct Label {
+    value: String,
+    dy: f64,
+    width_factor: f64,
+}
+
+impl Label {
+    /// `value` inside the circle with its middle `dy` above the line, narrowed to fit.
+    fn inside(font: &TextFont, value: String, dy: f64) -> Label {
+        let width_factor = circle_width_factor(font, &value, BUBBLE_TEXT_MM, BUBBLE_RADIUS_MM, dy.abs() + BUBBLE_TEXT_MM / 2.0);
+        Label { value, dy, width_factor }
+    }
+
+    /// `DETAIL`: inside, above the line, when it is short enough ([`fits_inside`]), else above the circle.
+    fn detail(font: &TextFont, name: String) -> Label {
+        if fits_inside(&name) { Label::inside(font, name, TEXT_OFFSET_MM) } else { Label { value: name, dy: ABOVE_OFFSET_MM, width_factor: 1.0 } }
+    }
+
+    /// `SHEET`: inside, below the line.
+    fn sheet(font: &TextFont, sheet: String) -> Label {
+        Label::inside(font, sheet, -TEXT_OFFSET_MM)
+    }
+}
+
+/// One bubble a tag leader wants: where, on which layer, its two attributes, and what its
 /// lengths are multiplied by.
 #[derive(Clone, Debug, PartialEq)]
 struct Wanted {
     at: Vec3,
     layer: String,
-    detail: String,
-    sheet: String,
+    detail: Label,
+    sheet: Label,
     k: f64,
 }
 
@@ -71,21 +102,21 @@ fn same_size(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * b.abs().max(1.0)
 }
 
-fn attrib(tag: &str, at: Vec3, dy: f64, value: &str, k: f64) -> Attrib {
-    let p = Vec3::new(at.x, at.y + dy * k, at.z);
+fn attrib(tag: &str, at: Vec3, label: &Label, k: f64) -> Attrib {
+    let p = Vec3::new(at.x, at.y + label.dy * k, at.z);
     Attrib {
         tag: tag.into(),
         text: Text {
             insert: p,
             align_pt: Some(p),
             height: BUBBLE_TEXT_MM * k,
-            value: value.into(),
+            value: label.value.clone(),
             rotation: 0.0,
-            width_factor: 1.0,
+            width_factor: label.width_factor,
             oblique: 0.0,
             style: "Standard".into(),
             halign: HAlign::Center,
-            valign: VAlign::Bottom,
+            valign: VAlign::Middle,
             backwards: false,
             upside_down: false,
         },
@@ -98,21 +129,20 @@ fn attrib(tag: &str, at: Vec3, dy: f64, value: &str, k: f64) -> Attrib {
     }
 }
 
-fn insert_of(w: &Wanted) -> Insert {
-    bubble_insert(w.at, &w.detail, &w.sheet, w.k)
+/// A bubble [`Insert`] of [`BUBBLE_BLOCK`] at `at`, its lengths × `k`, with `DETAIL` and `SHEET`
+/// attributes `detail` and `sheet`, laid out for `font`. (Its layer is the entity's, not the insert's.)
+pub(crate) fn bubble_insert(font: &TextFont, at: Vec3, detail: &str, sheet: &str, k: f64) -> Insert {
+    insert_of(&Wanted { at, layer: String::new(), detail: Label::detail(font, detail.into()), sheet: Label::sheet(font, sheet.into()), k })
 }
 
-/// A bubble [`Insert`] of [`BUBBLE_BLOCK`] at `at`, its lengths × `k`, with `DETAIL` and `SHEET`
-/// attributes `detail` and `sheet`. (Its layer is the entity's, not the insert's.)
-pub(crate) fn bubble_insert(at: Vec3, detail: &str, sheet: &str, k: f64) -> Insert {
-    let w = Wanted { at, layer: String::new(), detail: detail.into(), sheet: sheet.into(), k };
+fn insert_of(w: &Wanted) -> Insert {
     Insert {
         clip: None,
         block: BUBBLE_BLOCK.into(),
         insert: w.at,
         scale: Vec3::new(w.k, w.k, w.k),
         rotation: 0.0,
-        attribs: vec![attrib("DETAIL", w.at, DETAIL_OFFSET_MM, &w.detail, w.k), attrib("SHEET", w.at, SHEET_OFFSET_MM, &w.sheet, w.k)],
+        attribs: vec![attrib("DETAIL", w.at, &w.detail, w.k), attrib("SHEET", w.at, &w.sheet, w.k)],
         cols: 1,
         rows: 1,
         col_spacing: 0.0,
@@ -120,14 +150,19 @@ pub(crate) fn bubble_insert(at: Vec3, detail: &str, sheet: &str, k: f64) -> Inse
     }
 }
 
+#[cfg(test)]
 fn attrib_value<'a>(i: &'a Insert, tag: &str) -> Option<&'a str> {
     i.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).map(|a| a.text.value.as_str())
 }
 
-/// Whether attribute `tag` of `i` has the height and position `w` wants, `dy` above the bubble.
-fn attrib_fits(i: &Insert, tag: &str, dy: f64, w: &Wanted) -> bool {
+/// Whether attribute `tag` of `i` is `label`, at the height, position and width `w` wants.
+fn attrib_fits(i: &Insert, tag: &str, label: &Label, w: &Wanted) -> bool {
     i.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).is_some_and(|a| {
-        same_size(a.text.height, BUBBLE_TEXT_MM * w.k) && near(a.text.align_pt.unwrap_or(a.text.insert), Vec3::new(w.at.x, w.at.y + dy * w.k, w.at.z))
+        a.text.value == label.value
+            && a.text.valign == VAlign::Middle
+            && same_size(a.text.height, BUBBLE_TEXT_MM * w.k)
+            && same_size(a.text.width_factor, label.width_factor)
+            && near(a.text.align_pt.unwrap_or(a.text.insert), Vec3::new(w.at.x, w.at.y + label.dy * w.k, w.at.z))
     })
 }
 
@@ -136,10 +171,8 @@ fn matches(e: &Entity, i: &Insert, w: &Wanted) -> bool {
     e.common.layer == w.layer
         && near(i.insert, w.at)
         && [i.scale.x, i.scale.y, i.scale.z].iter().all(|s| same_size(*s, w.k))
-        && attrib_fits(i, "DETAIL", DETAIL_OFFSET_MM, w)
-        && attrib_fits(i, "SHEET", SHEET_OFFSET_MM, w)
-        && attrib_value(i, "DETAIL") == Some(w.detail.as_str())
-        && attrib_value(i, "SHEET") == Some(w.sheet.as_str())
+        && attrib_fits(i, "DETAIL", &w.detail, w)
+        && attrib_fits(i, "SHEET", &w.sheet, w)
         && i.attribs.len() == 2
         && i.attribs.iter().all(|a| a.modes.lock_position)
 }
@@ -245,6 +278,7 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
     let blocks: Vec<(Id, String)> = doc.views.iter().map(|v| (v.id(), view_block_name(v.id()))).collect();
     let refs = sheet_refs(d, &blocks);
     let sheet_of = |id: Id| refs.iter().find(|(v, _, _)| *v == id).map_or_else(String::new, |(_, n, l)| format!("{n}/{l}"));
+    let font = text_font(d);
     let grouped = |h: Handle| d.groups.iter().any(|g| is_tag_group(g) && g.members.contains(&h));
     let mut out = Plan::default();
     // Each plan and section view block is reconciled on its own.
@@ -276,8 +310,8 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
             let wanted_at = |at: Vec3| Wanted {
                 at,
                 layer: e.common.layer.clone(),
-                detail: name_of(tag.detail_view_id).unwrap_or_else(|| "?".into()),
-                sheet: sheet_of(tag.detail_view_id),
+                detail: Label::detail(&font, name_of(tag.detail_view_id).unwrap_or_else(|| "?".into())),
+                sheet: Label::sheet(&font, sheet_of(tag.detail_view_id)),
                 k,
             };
             let mine = d
@@ -491,9 +525,9 @@ mod tests {
         let d = &i.attribs[0].text;
         assert_eq!(
             (d.align_pt, d.height, d.halign, d.valign),
-            (Some(Vec3::new(1500.0, -940.0, 0.0)), BUBBLE_TEXT_MM, HAlign::Center, VAlign::Bottom)
+            (Some(Vec3::new(1500.0, -900.0, 0.0)), BUBBLE_TEXT_MM, HAlign::Center, VAlign::Middle)
         );
-        assert_eq!(i.attribs[1].text.align_pt, Some(Vec3::new(1500.0, -1180.0, 0.0)));
+        assert_eq!(i.attribs[1].text.align_pt, Some(Vec3::new(1500.0, -1100.0, 0.0)));
         let def = s.doc()?.block(BUBBLE_BLOCK).ok_or("no block definition")?;
         assert_eq!(def.entities.len(), 2);
         assert!(def.entities.iter().all(|e| e.common.layer == "0"));
@@ -578,6 +612,49 @@ mod tests {
     }
 
     #[test]
+    fn a_bubble_never_prints_over_itself_and_only_a_short_name_stays_inside() -> R {
+        let (mut s, plan, detail) = room()?;
+        tag(&mut s, detail, (2500.0, 0.0))?;
+        s.execute("newsheet", &json!({ "name": "A501", "viewIds": [plan.0, detail.0] }))?;
+        let bubble = |s: &Session| -> T<Insert> {
+            let hb = bubbles(s, plan)?[0].0;
+            match &s.doc()?.entity(hb).ok_or("gone")?.kind {
+                EntityKind::Insert(i) => Ok(i.clone()),
+                _ => Err("not an insert".into()),
+            }
+        };
+        for (name, inside) in [("D1", true), ("WWWW", true), ("W1 Exterior Wall", false), ("Eaves", false), ("D 1", false)] {
+            s.execute("viewprops", &json!({ "mode": "rename", "viewId": detail.0, "name": name }))?;
+            let i = bubble(&s)?;
+            assert_eq!((attrib_value(&i, "DETAIL"), attrib_value(&i, "SHEET")), (Some(name), Some("2/A501")));
+            let up = i.attribs[0].text.align_pt.ok_or("no point")?.y - i.insert.y;
+            assert_eq!(up < BUBBLE_RADIUS_MM, inside, "{name} {up}");
+            let bad = crate::annotations::tests::overprints(s.doc()?, &[EntityKind::Insert(i)]);
+            assert!(bad.is_empty(), "{name}: {bad:?}");
+        }
+        assert!(bubble(&s)?.attribs[1].text.width_factor < 1.0, "the sheet is narrowed");
+        let bytes = cadcraft_io::write(s.doc()?, "t.dxf").map_err(|e| format!("{e:?}"))?;
+        let back = cadcraft_io::read(&bytes, "t.dxf").map_err(|e| format!("{e:?}"))?;
+        let again = plan_for(&back)?;
+        assert!(again.is_empty(), "a round trip changes nothing: {again:?}");
+
+        // An old drawing's bubble, its texts at full width on their bottoms, is laid out again.
+        let want = bubble(&s)?;
+        let hb = bubbles(&s, plan)?[0].0;
+        let space = Space::Block(view_block_name(plan));
+        s.doc_mut()?.space_mut(&space).ok_or("no block")?.modify(hb, |e| {
+            if let EntityKind::Insert(i) = &mut e.kind {
+                for a in &mut i.attribs {
+                    (a.text.width_factor, a.text.valign) = (1.0, VAlign::Bottom);
+                }
+            }
+        });
+        s.execute("line", &json!({ "points": [[9000, 9000], [9500, 9000]] }))?;
+        assert_eq!(bubble(&s)?, want);
+        Ok(())
+    }
+
+    #[test]
     fn the_sheet_attribute_names_the_sheet_showing_the_detail() -> R {
         let (mut s, plan, detail) = room()?;
         tag(&mut s, detail, (2500.0, 0.0))?;
@@ -613,7 +690,7 @@ mod tests {
             let EntityKind::Insert(i) = &s.doc()?.entity(hb).ok_or("gone")?.kind else { return Err("not an insert".into()) };
             Ok((i.scale, i.attribs[0].text.height, i.attribs[1].text.align_pt))
         };
-        let at_50 = (Vec3::new(1.0, 1.0, 1.0), BUBBLE_TEXT_MM, Some(Vec3::new(1500.0, -1180.0, 0.0)));
+        let at_50 = (Vec3::new(1.0, 1.0, 1.0), BUBBLE_TEXT_MM, Some(Vec3::new(1500.0, -1100.0, 0.0)));
         assert_eq!(size(&s)?, at_50);
         let out = s.execute("newsheet", &json!({ "name": "P1", "viewIds": [plan.0] }))?;
         let vp = out["viewports"][0].as_str().ok_or("no viewport")?.to_owned();
@@ -621,11 +698,11 @@ mod tests {
         assert_eq!(size(&s)?, at_50, "the viewport has not changed");
         let before: Vec<_> = leader_points(&s, &leader)?;
         s.execute("vpview", &json!({ "handle": vp, "viewId": plan.0 }))?;
-        let at_100 = (Vec3::new(2.0, 2.0, 2.0), 2.0 * BUBBLE_TEXT_MM, Some(Vec3::new(1500.0, -1360.0, 0.0)));
+        let at_100 = (Vec3::new(2.0, 2.0, 2.0), 2.0 * BUBBLE_TEXT_MM, Some(Vec3::new(1500.0, -1200.0, 0.0)));
         assert_eq!(size(&s)?, at_100);
         assert_eq!(leader_points(&s, &leader)?, before, "the leader is not touched");
         let EntityKind::Insert(i) = &s.doc()?.entity(bubbles(&s, plan)?[0].0).ok_or("gone")?.kind else { return Err("not an insert".into()) };
-        assert_eq!(i.attribs[0].text.align_pt, Some(Vec3::new(1500.0, -880.0, 0.0)));
+        assert_eq!(i.attribs[0].text.align_pt, Some(Vec3::new(1500.0, -800.0, 0.0)));
 
         let b0 = bubbles(&s, plan)?;
         s.execute("line", &json!({ "points": [[9000, 9000], [9500, 9000]] }))?;
@@ -688,7 +765,7 @@ mod tests {
         let b = bubbles(&s, plan)?;
         assert_eq!((b.len(), b[0].0, b[0].1), (1, hb, (1900.0, -1250.0)), "same bubble, where it was dragged");
         let EntityKind::Insert(i) = &s.doc()?.entity(hb).ok_or("gone")?.kind else { return Err("not an insert".into()) };
-        assert_eq!(i.attribs[0].text.align_pt, Some(Vec3::new(1900.0, -1190.0, 0.0)), "the attributes went with it");
+        assert_eq!(i.attribs[0].text.align_pt, Some(Vec3::new(1900.0, -1150.0, 0.0)), "the attributes went with it");
         s.undo()?;
         assert_eq!((end_of(&s, leader)?, bubbles(&s, plan)?[0].1), ((1500.0, -1000.0), (1500.0, -1000.0)));
 
