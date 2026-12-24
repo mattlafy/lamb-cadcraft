@@ -17,8 +17,8 @@
 //! `auto_dim_elevations`, each marked opening's floor-to-sill-to-head chain (LAMB T713); sections
 //! get no marks, but one in `auto_dim_sections` gets each cut opening's floor-to-sill-to-head chain
 //! beside its wall (LAMB T714).
-//! A plan in `wall_tag_plans` gets each wall type tag, its mark in a hexagon inside the run
-//! ([`crate::walltypes::wall_tags`], LAMB T690).
+//! A plan or section in `wall_tag_plans` gets each wall type tag, its mark in a hexagon inside the run
+//! ([`crate::walltypes::wall_tags`], LAMB T690, T810).
 //! An edge detail in `detail_note_views` gets a leader and a `<thickness> <material>` note per layer
 //! and one per repeat ([`crate::detailnotes`], LAMB T689).
 //! A placed plan, section or elevation with an enlarged sheet gets a box around each enlarged area and
@@ -305,6 +305,14 @@ pub(crate) fn wall_tag_symbol(centre: Vec3, mark: &str, height: f64) -> Vec<Item
     out
 }
 
+/// `view`'s wall type tags, each [`MARK_OFFSET_MM`] × `f` inside its run's inner face.
+fn tag_items(tags: &[WallTag], view: Id, f: f64) -> impl Iterator<Item = Item> + '_ {
+    tags.iter().filter(move |t| t.plan == view).flat_map(move |t| {
+        let off = t.half_width + MARK_OFFSET_MM * f;
+        wall_tag_symbol(v(t.at.x + t.inward.x * off, t.at.y + t.inward.y * off), &t.mark, CUT_TEXT_MM * f)
+    })
+}
+
 /// A room tag: `name`, `number` and `area` centred on `at`, 0.35 × `height` apart.
 pub(crate) fn room_tag_items(at: Vec3, name: &str, number: &str, area: &str, height: f64) -> Vec<Item> {
     let step = 1.35 * height;
@@ -316,7 +324,7 @@ pub(crate) fn room_tag_items(at: Vec3, name: &str, number: &str, area: &str, hei
 }
 
 /// What view `id` wants, in write order: a plan its cut symbols, opening marks and room tags, a vertical view
-/// its level lines (an elevation then its opening marks, a section last the rooms it cuts), and either the box of each enlarged area; a detail in `detail_note_views` its layer
+/// its level lines (an elevation then its opening marks, a section last its wall type tags and the rooms it cuts), and either the box of each enlarged area; a detail in `detail_note_views` its layer
 /// notes ([`crate::detailnotes`]); nothing for an unplaced plan or vertical view or any other detail.
 fn wanted(
     dp: &DrawingProject,
@@ -361,6 +369,7 @@ fn wanted(
         out.extend(grid_items(d, dp, id, true, k(scale))?);
         out.extend(enlarged_boxes(d, id, scale));
         out.extend(crate::heightmarks::items(d, dp, id, scale));
+        out.extend(tag_items(tags, id, k(scale)));
         out.extend(crate::sectionrooms::items(dp, id, scale, rooms, sides));
         return Ok(out);
     }
@@ -381,10 +390,7 @@ fn wanted(
         let off = MARK_OFFSET_MM * f;
         out.push(Item::Text(v(m.at.x + m.out.x * off, m.at.y + m.out.y * off), m.mark.clone(), height));
     }
-    for t in tags.iter().filter(|t| t.plan == plan) {
-        let off = t.half_width + MARK_OFFSET_MM * f;
-        out.extend(wall_tag_symbol(v(t.at.x + t.inward.x * off, t.at.y + t.inward.y * off), &t.mark, height));
-    }
+    out.extend(tag_items(tags, plan, f));
     for r in rooms.iter().filter(|r| r.plan == plan) {
         out.extend(room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height));
     }

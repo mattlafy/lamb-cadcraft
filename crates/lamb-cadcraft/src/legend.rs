@@ -114,7 +114,7 @@ fn rows(d: &Drawing) -> Vec<(Sample, &'static str)> {
         out.push((Sample::Items(s), "Enlarged area — the sheet that shows it at a larger scale"));
     }
     if !wall_tags(d).is_empty() {
-        out.push((Sample::Items(wall_tag_symbol(Vec3::ZERO, "W1", h)), "Wall type — see A604"));
+        out.push((Sample::Items(wall_tag_symbol(Vec3::ZERO, "W1", h)), "Wall, floor or roof type — see A604"));
     }
     if !plan_marks(d).is_empty() {
         out.push((Sample::Items(vec![Item::Text(Vec3::ZERO, "D01".into(), h)]), "Door or window mark — see A602"));
@@ -315,7 +315,7 @@ mod tests {
     const ELEV: &str = "Elevation — name, and the sheet that shows it";
     const LEVEL: &str = "Level — name and floor elevation";
     const BUBBLE: &str = "Detail — detail name, and the sheet that shows it";
-    const WALL: &str = "Wall type — see A604";
+    const WALL: &str = "Wall, floor or roof type — see A604";
     const ROOM: &str = "Room — name, number and area — see A603";
     const GRID: &str = "Grid line — the same name on every plan, section and elevation";
 
