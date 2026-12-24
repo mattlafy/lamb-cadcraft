@@ -25,7 +25,8 @@
 //! [`crate::bom`] table when there is framing to count; with none an existing one is left alone.
 //! `A602` holds the [`crate::schedule`] opening schedule (LAMB T639) likewise, when a placed plan has
 //! openings, `A603` the [`crate::rooms`] room schedule (LAMB T657) when a plan has named rooms, and
-//! `A604` the [`crate::walltypes`] Wall Types legend (LAMB T688) when a wall has an edge detail.
+//! `A604` the [`crate::walltypes`] Wall Types legend (LAMB T688) when a wall has an edge detail, and
+//! `A605` the [`crate::floorareas`] table (LAMB T803) when a placed plan's walls close.
 //! The set's general notes ([`crate::titleblock`], `generalnote`) go on `A001` too, as a `General
 //! Notes` table right of the Drawing List. Below the Drawing List `A001` carries a `Legend` of the generated
 //! symbols the set uses ([`crate::legend`], LAMB T696), made, updated or removed the same way. Each table is compared with what it would become and replaced, at its own corner, only when its
@@ -101,6 +102,7 @@ use serde_json::{Value, json};
 use crate::bom::{self, Refreshed};
 use crate::commands::{bad, edited_view, id_value, name_input, other, point_param};
 use crate::detailsheets::{lay_detail_sheets, next_sheet_name};
+use crate::floorareas::{self, FLOOR_AREAS_TITLE, refresh_floor_areas};
 use crate::longtable;
 use crate::project::DrawingProject;
 use crate::rooms::refresh_room_schedule;
@@ -506,14 +508,23 @@ pub(crate) fn sheetset(s: &mut Session, p: &Value) -> Result<Value> {
     let (refit, refit_labels, unplaced) = refit_viewports(&mut d)?;
     // The BOM's row in the list needs the BOM, so the BOM goes first; set order in what is reported.
     let left = refresh_long_tables(&mut d, &mut parts, &mut sheets)?;
-    if let Some(change) = refresh_wall_types(&mut d)? {
-        let (part, sheet) = table_report(walltypes::DEFAULT_LAYOUT, "schedule", WALL_TYPES_TITLE, change);
+    let short = [
+        (walltypes::DEFAULT_LAYOUT, WALL_TYPES_TITLE, refresh_wall_types(&mut d)?),
+        (floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE, refresh_floor_areas(&mut d)?),
+    ];
+    for (layout, title, change) in short.into_iter().filter_map(|(l, t, c)| Some((l, t, c?))) {
+        let (part, sheet) = table_report(layout, "schedule", title, change);
         parts.push(part);
         sheets.push(sheet);
     }
     refresh_cover(&mut d, &known, &mut parts, &mut sheets)?;
     let mut off_sheet: Vec<String> = Vec::new();
-    for (layout, title) in [(LIST_SHEET, LIST_TITLE), (LIST_SHEET, NOTES_TITLE), (walltypes::DEFAULT_LAYOUT, WALL_TYPES_TITLE)] {
+    for (layout, title) in [
+        (LIST_SHEET, LIST_TITLE),
+        (LIST_SHEET, NOTES_TITLE),
+        (walltypes::DEFAULT_LAYOUT, WALL_TYPES_TITLE),
+        (floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE),
+    ] {
         if bom::table_runs_off(&d, layout, title)? {
             off_sheet.push(format!("{layout} {title}"));
         }
@@ -1060,14 +1071,15 @@ pub(crate) mod tests {
             ("A301".to_owned(), "section".to_owned(), vec![sec.0]),
             ("A401".to_owned(), "framing".to_owned(), vec![ground.0]),
             ("A501".to_owned(), "details".to_owned(), details.iter().map(|d| d.0).collect()),
+            ("A605".to_owned(), "schedule".to_owned(), vec![]),
         ];
         assert_eq!(laid(&r), want, "{r}");
         assert_eq!(
             r["message"],
-            "Sheet set: A001 Drawing List, A001 Legend, A101 Ground Floor, A102 First, A201 North, A301 Section A, A401 Ground Floor framing, A501 (2 details); 6 lines weighted by role."
+            "Sheet set: A001 Drawing List, A001 Legend, A101 Ground Floor, A102 First, A201 North, A301 Section A, A401 Ground Floor framing, A501 (2 details), A605 Floor Areas; 6 lines weighted by role."
         );
         assert_eq!(view_sheet_ref(s.doc()?, ground), Some((1, "A101".to_owned())));
-        let mut want_tabs: Vec<String> = ["A001", "A101", "A102", "A201", "A301", "A401", "A501"].map(String::from).to_vec();
+        let mut want_tabs: Vec<String> = ["A001", "A101", "A102", "A201", "A301", "A401", "A501", "A605"].map(String::from).to_vec();
         want_tabs.extend(before);
         assert_eq!(tabs(&s)?, want_tabs, "set sheets lead, other layouts follow in order");
 
@@ -1271,7 +1283,7 @@ pub(crate) mod tests {
         s.execute("newsheet", &json!({ "name": "Mine", "viewIds": [elev.0] }))?;
         let r = s.execute("sheetset", &json!({}))?;
         let names: Vec<String> = laid(&r).into_iter().map(|(l, _, _)| l).collect();
-        assert_eq!(names, ["A001", "A001", "A101", "A102", "A301", "A401", "A501"], "{r}");
+        assert_eq!(names, ["A001", "A001", "A101", "A102", "A301", "A401", "A501", "A605"], "{r}");
         assert_eq!(r["alreadyOnSheets"], 1);
         assert!(r["message"].as_str().unwrap_or_default().contains("; 1 already on sheets;"), "{r}");
         assert_eq!(view_sheet_ref(s.doc()?, elev), Some((1, "Mine".to_owned())));
@@ -1305,7 +1317,7 @@ pub(crate) mod tests {
         let path = dir.join("set.pdf");
         let path_s = path.to_string_lossy().into_owned();
         let r = s.execute("sheetset", &json!({ "pdf": path_s }))?;
-        assert_eq!(r["pdf"]["pages"], 7, "{r}");
+        assert_eq!(r["pdf"]["pages"], 8, "{r}");
         let bytes = std::fs::read(&path)?;
         // A001's Drawing List rows link to the other sheets' pages.
         {
@@ -1318,13 +1330,13 @@ pub(crate) mod tests {
                 .filter(|a| a.get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_str() == "Link"))
                 .filter(|a| a.get::<Array<'_>>(b"Dest").is_some() || a.get::<Dict<'_>>(b"A").is_some_and(|x| x.get::<Array<'_>>(b"D").is_some()))
                 .count();
-            assert!(goto >= 6, "A001 links to the six other sheets: {goto}");
+            assert!(goto >= 7, "A001 links to the seven other sheets: {goto}");
             assert!(r["pdf"]["links"].as_u64().is_some_and(|n| n as usize >= goto), "{r}");
         }
         let pdf = craft_pdf::open_slice(&bytes, None).map_err(|e| format!("the PDF opens: {e:?}"))?;
-        assert_eq!(pdf.pages().len(), 7, "the framing and list sheets are pages");
+        assert_eq!(pdf.pages().len(), 8, "the framing, floor area and list sheets are pages");
         let marks = bookmarks(&bytes)?;
-        assert_eq!(marks.len(), 7, "{marks:?}");
+        assert_eq!(marks.len(), 8, "{marks:?}");
         assert_eq!(marks.first().map(String::as_str), Some("A001 Drawing List"), "{marks:?}");
         let d = s.doc()?;
         let doc = read_document(d)?;
@@ -1339,7 +1351,7 @@ pub(crate) mod tests {
         }
         // A re-run with nothing new still plots the set.
         let r = s.execute("sheetset", &json!({ "pdf": path_s }))?;
-        assert_eq!(r["pdf"]["pages"], 7, "{r}");
+        assert_eq!(r["pdf"]["pages"], 8, "{r}");
 
         // Counted framing: the BOM sheet is a page too.
         let (mut s, _) = stud_room()?;
@@ -1498,20 +1510,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn counted_framing_opens_on_the_list_and_ends_on_the_bom_in_one_undo_step() -> R {
+    fn counted_framing_opens_on_the_list_and_ends_on_the_schedules_in_one_undo_step() -> R {
         let (mut s, plan) = stud_room()?;
         let n = undo_len(&s)?;
         let r = s.execute("sheetset", &json!({}))?;
         assert_eq!(undo_len(&s)?, n + 1, "one undo step");
         let got = laid(&r);
         assert_eq!(got.first(), Some(&("A001".to_owned(), "list".to_owned(), vec![])), "{r}");
-        // The stud room's wall carries an edge detail, so the Wall Types legend follows the BOM.
-        let tail: Vec<_> = got.iter().rev().take(2).rev().cloned().collect();
-        assert_eq!(tail, [("A601".to_owned(), "bom".to_owned(), vec![]), ("A604".to_owned(), "schedule".to_owned(), vec![])], "{r}");
+        // The stud room's wall carries an edge detail, so the Wall Types legend follows the BOM, and its
+        // walls close, so the Floor Areas come last.
+        let tail: Vec<_> = got.iter().rev().take(3).rev().cloned().collect();
+        let want = [("A601", "bom"), ("A604", "schedule"), ("A605", "schedule")].map(|(l, g)| (l.to_owned(), g.to_owned(), vec![]));
+        assert_eq!(tail, want, "{r}");
 
         let names: Vec<String> = tabs(&s)?.into_iter().filter(|n| is_set_name(n)).collect();
         assert_eq!(names.first().map(String::as_str), Some("A001"));
-        assert_eq!(names.last().map(String::as_str), Some("A604"));
+        assert_eq!(names.last().map(String::as_str), Some("A605"));
         assert_eq!(tabs(&s)?[..names.len()], names[..], "the set leads the tabs");
         let list = table(&s, "A001", "Drawing List")?;
         assert_eq!(list.cells[1].iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Sheet", "Title", "Rev"]);
@@ -1520,7 +1534,8 @@ pub(crate) mod tests {
         let rows = body(&list);
         assert_eq!(rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), names, "every set sheet in tab order");
         assert_eq!(rows[0], row("A001", "Drawing List"));
-        assert_eq!(rows.last(), Some(&row("A604", "Wall Types")));
+        assert_eq!(rows.last(), Some(&row("A605", "Floor Areas")));
+        assert!(rows.contains(&row("A604", "Wall Types")), "{rows:?}");
         assert!(rows.contains(&row("A601", "Framing BOM")), "{rows:?}");
         assert!(rows.contains(&row("A101", "Ground")), "{rows:?}");
 
@@ -1569,6 +1584,7 @@ pub(crate) mod tests {
                 row("A301", "Section A"),
                 row("A401", "Ground Floor framing"),
                 row("A501", "Details"),
+                row("A605", "Floor Areas"),
             ]
         );
         s.execute("newoffsetplan", &json!({ "mode": "offset", "fromViewId": ground.0, "floorToFloorMm": 6000, "name": "Later" }))?;

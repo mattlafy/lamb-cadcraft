@@ -1103,7 +1103,8 @@ pub(crate) mod tests {
         let before = s.execute("sheetset", &json!({ "pdf": path }))?["pdf"]["pages"].as_u64().ok_or("no pages")?;
         opening(&mut s, "WINDOW", (2000.0, 100.0), (3000.0, 100.0))?;
         let after = s.execute("sheetset", &json!({ "pdf": path }))?["pdf"]["pages"].as_u64().ok_or("no pages")?;
-        assert_eq!(after, before + 1);
+        // The window also closes the room, which adds the Floor Areas sheet.
+        assert_eq!(after, before + 2);
         Ok(())
     }
 

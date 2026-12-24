@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 
 use common::{VIEW, add_layer, on_layer, project, pt, wall};
 use lamb_core::derivation::wall_junctions::wall_graph;
-use lamb_core::derivation::wall_spaces::{SideKind, SideParams, WallSides, outside_on_left, wall_sides};
+use lamb_core::derivation::wall_spaces::{SideKind, SideParams, WallSides, floor_areas_mm2, outside_on_left, wall_sides};
 use lamb_core::derivation::walls::{RunCurve, WallRunParams};
 use lamb_core::geometry::Point2;
 use lamb_core::model::{AnyView, DrawingEntity, Project};
@@ -366,4 +366,98 @@ fn output_identical_with_entity_order_shuffled() {
         }),
         SideParams::default(),
     );
+}
+
+/// Gross and inside area of walls drawn as `entities`, m².
+fn areas(entities: Vec<DrawingEntity>) -> Option<(f64, f64)> {
+    floor_areas_mm2(&sides_of(entities)).map(|(g, i)| (g / 1e6, i / 1e6))
+}
+
+#[track_caller]
+fn assert_areas(got: Option<(f64, f64)>, gross: f64, inside: f64) {
+    let Some((g, i)) = got else { panic!("no closed walls") };
+    assert!((g - gross).abs() < 1e-6 && (i - inside).abs() < 1e-6, "gross {g} vs {gross}, inside {i} vs {inside}");
+}
+
+#[test]
+fn floor_areas_of_two_rooms_are_the_outer_rectangle_and_that_less_the_walls() {
+    assert_areas(areas(two_rooms("layer-wall-ext")), 40.0, 4.7 * 3.6 * 2.0);
+}
+
+#[test]
+fn an_outline_steps_where_the_wall_thickness_changes_with_the_corner_mitred() {
+    // South wall 400, the others 200.
+    let e = vec![wall(1, &rect(0.0, 0.0, 10000.0, 8000.0)), wall(2, &rect(200.0, 400.0, 9800.0, 7800.0))];
+    assert_areas(areas(e), 80.0, 9.6 * 7.4);
+}
+
+#[test]
+fn an_l_shaped_plan_is_measured_to_its_outside_faces() {
+    // 10 × 8 less its 4 × 3 north-east corner, 200 walls.
+    let outer = [(0.0, 0.0), (10000.0, 0.0), (10000.0, 5000.0), (6000.0, 5000.0), (6000.0, 8000.0), (0.0, 8000.0), (0.0, 0.0)];
+    let inner = [(200.0, 200.0), (9800.0, 200.0), (9800.0, 4800.0), (5800.0, 4800.0), (5800.0, 7800.0), (200.0, 7800.0), (200.0, 200.0)];
+    assert_areas(areas(vec![wall(1, &outer), wall(2, &inner)]), 68.0, 9.6 * 4.6 + 5.6 * 3.0);
+}
+
+#[test]
+fn a_detached_garage_adds_its_own_area() {
+    let mut e = closed_room(1, 0.0);
+    e.extend(closed_room(3, 8000.0));
+    assert_areas(areas(e), 40.0, 4.6 * 3.6 * 2.0);
+}
+
+#[test]
+fn a_loose_room_inside_a_larger_one_is_counted_once() {
+    let e = vec![
+        wall(1, &rect(0.0, 0.0, 10000.0, 8000.0)),
+        wall(2, &rect(200.0, 200.0, 9800.0, 7800.0)),
+        wall(3, &rect(3000.0, 3000.0, 6000.0, 5000.0)),
+        wall(4, &rect(3200.0, 3200.0, 5800.0, 4800.0)),
+    ];
+    assert_areas(areas(e), 80.0, 9.6 * 7.6 - 3.0 * 2.0 + 2.6 * 1.6);
+}
+
+#[test]
+fn a_door_in_the_outside_wall_is_bridged() {
+    let p = with_doors(room_with_door(1, 0.0), |l| door(10, l, 0.0));
+    let got = floor_areas_mm2(&sides(&p, &SideParams::default())).map(|(g, i)| (g / 1e6, i / 1e6));
+    assert_areas(got, 20.0, 4.6 * 3.6);
+}
+
+#[test]
+fn a_garden_wall_off_a_corner_or_between_two_rooms_adds_no_floor() {
+    let mut e = closed_room(1, 0.0);
+    e.extend(closed_room(3, 8000.0));
+    // From the first room's east face to the second's west face, then one off the second's east.
+    for (k, (x0, x1)) in [(5000.0, 8000.0), (13000.0, 16000.0)].into_iter().enumerate() {
+        e.push(wall(10 + 2 * k as u64, &[(x0, 1500.0), (x1, 1500.0)]));
+        e.push(wall(11 + 2 * k as u64, &[(x0, 1700.0), (x1, 1700.0)]));
+    }
+    let s = sides_of(e);
+    assert_eq!((s.spaces.len(), s.outlines.len()), (2, 2), "{:?}", s.outlines);
+    assert_areas(floor_areas_mm2(&s).map(|(g, i)| (g / 1e6, i / 1e6)), 40.0, 4.6 * 3.6 * 2.0);
+}
+
+#[test]
+fn a_courtyard_counts_as_gross_floor_even_marked_outside() {
+    let p = project(courtyard());
+    let open = floor_areas_mm2(&sides(&p, &SideParams::default()));
+    let marked = floor_areas_mm2(&sides(&p, &SideParams { outside_points: vec![pt(6000.0, 6000.0)], ..SideParams::default() }));
+    let (Some(open), Some(marked)) = (open, marked) else { panic!("no closed walls") };
+    assert!((open.0 - 144e6).abs() < 1.0 && (marked.0 - 144e6).abs() < 1.0, "{open:?} {marked:?}");
+    assert!((open.1 - marked.1 - 3600.0 * 3600.0).abs() < 1.0, "{open:?} {marked:?}");
+}
+
+#[test]
+fn a_round_wall_is_measured_to_its_faces_within_its_one_degree_chords() {
+    // Faces at radii 5100 and 4900.
+    let ring = |id: u64, r: f64| on_layer(id, "layer-wall-ext", &[(r, 0.0), (-r, 0.0), (r, 0.0)], &[1.0, 1.0]);
+    let Some((gross, inside)) = areas(vec![ring(1, 5100.0), ring(2, 4900.0)]) else { panic!("no closed walls") };
+    assert!((gross - PI * 5.1 * 5.1).abs() < 0.02 && (inside - PI * 4.9 * 4.9).abs() < 0.02, "{gross} {inside}");
+}
+
+#[test]
+fn walls_that_do_not_close_have_no_floor_areas() {
+    assert_eq!(areas(vec![wall(1, &[(0.0, 0.0), (5000.0, 0.0)]), wall(2, &[(0.0, 200.0), (5000.0, 200.0)])]), None);
+    assert_eq!(areas(Vec::new()), None);
 }

@@ -54,6 +54,8 @@
 //! - `walltypes {layout?, at?}` (`wtype`): the wall-type legend — each edge detail on a wall, marked
 //!   `W1`…, with its build-up, thickness and repeats — as a table on layout `A604` — see
 //!   [`crate::walltypes`].
+//! - `floorareas {layout?, at?}` (`farea`): each level's gross and inside floor area with a total, as
+//!   a table on layout `A605` — see [`crate::floorareas`].
 //! - `walltags {viewId?, off?}` (`wtag`): tags each wall of a placed plan with its wall type mark in a
 //!   hexagon, generated into its annotation block — see [`crate::walltypes`].
 //! - `gridname {viewId?, entityId, segmentIndex, name}` / `{grid, name}` (`gn`, LAMB ▸ Levels & Cuts
@@ -1029,6 +1031,12 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_NOTES)
             .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::walltypes::walltypes_machine),
+        CommandSpec::new("floorareas", "Floor Areas", crate::floorareas::floorareas)
+            .alias(&["farea"])
+            .params("{layout?, at?} → {layout, handle, rows: [{level, plan, gross_m2, inside_m2}], notMeasured, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_INSERT_SCHEDULES)
+            .interactive(crate::floorareas::floorareas_machine),
         CommandSpec::new("walltags", "Wall Tags", crate::walltypes::walltags)
             .alias(&["wtag"])
             .params("{viewId?, off?} → {viewId, tags, message}")
@@ -1373,6 +1381,7 @@ mod tests {
                     "room",
                     "roomschedule",
                     "walltypes",
+                    "floorareas",
                     "walltags",
                     "generalnote",
                     "detailnotes",
