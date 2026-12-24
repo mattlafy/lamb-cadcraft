@@ -2,7 +2,8 @@
 //! ([`crate::bom`]) says how many sticks or sheets to order.
 //!
 //! A size is a [`StockSizeRecord`], at most one per layer the BOM counts, and only ever typed: none
-//! is suggested, defaulted or read from a layer name. A layer is matched ignoring case; a record
+//! is suggested, defaulted or read from a layer name. A layer's size is also that of its floor item
+//! (`OSB (floor)`, LAMB T814), which has an order of its own. A layer is matched ignoring case; a record
 //! whose layer the BOM no longer counts (renamed, or drawn nowhere) is ignored and can be cleared.
 //!
 //! [`order`] works on one level total ([`crate::bom::level_totals`]). A stick (`length`) cuts
@@ -37,6 +38,8 @@ const CMD: &str = "stocksize";
 const NO_ALLOWANCE: &str = "No waste, saw cut, lap or opening allowance is added.";
 /// How the BOM names an item that is a placed detail.
 const DETAIL_ITEMS: [&str; 3] = [" (corner)", " (jamb)", " (end)"];
+/// How the BOM names the item that is a layer's sheets on a floor, after the layer.
+pub(crate) const FLOOR_ITEM: &str = " (floor)";
 
 /// What a level total takes in its stock size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,9 +79,18 @@ impl Order {
     }
 }
 
-/// The stock size of the BOM item `item`.
+/// The layer the BOM item `item` is on: a floor item's own, else the item itself.
+fn layer_of(item: &str) -> &str {
+    match item.len().checked_sub(FLOOR_ITEM.len()).and_then(|at| item.split_at_checked(at)) {
+        Some((layer, end)) if !layer.is_empty() && end.eq_ignore_ascii_case(FLOOR_ITEM) => layer,
+        _ => item,
+    }
+}
+
+/// The stock size of the BOM item `item`: its layer's.
 pub(crate) fn size_of(sizes: &[StockSizeRecord], item: &str) -> Option<StockSize> {
-    sizes.iter().find(|r| r.layer.eq_ignore_ascii_case(item)).map(|r| r.size)
+    let layer = layer_of(item);
+    sizes.iter().find(|r| r.layer.eq_ignore_ascii_case(layer)).map(|r| r.size)
 }
 
 /// `amount` in pieces of `each`, a part piece being a whole one; `slack` is what rounding may add.
@@ -163,12 +175,13 @@ fn is_detail(d: &Drawing, item: &str) -> bool {
     DETAIL_ITEMS.iter().any(|s| item.ends_with(s)) && d.layer(item).is_none()
 }
 
-/// The items of `totals`, each once.
+/// The items of `totals`, each once, a floor item as its layer.
 fn items(totals: &[BomRow]) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for t in totals {
-        if !out.contains(&t.item.as_str()) {
-            out.push(&t.item);
+        let item = layer_of(&t.item);
+        if !out.contains(&item) {
+            out.push(item);
         }
     }
     out
@@ -229,6 +242,7 @@ fn wanted(p: &Value) -> Result<Option<StockSize>> {
 /// STOCKSIZE's JSON form. See the module doc.
 pub(crate) fn stocksize(s: &mut Session, p: &Value) -> Result<Value> {
     let name = p.get("layer").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(CMD, "`layer` is required"))?;
+    let name = layer_of(name);
     let size = wanted(p)?;
     let mut doc = read_document(s.doc()?).map_err(other)?;
     let held = doc.stock_sizes.iter().position(|r| r.layer.eq_ignore_ascii_case(name));
@@ -237,7 +251,7 @@ pub(crate) fn stocksize(s: &mut Session, p: &Value) -> Result<Value> {
         let layer = counted_layer(s.doc()?, &totals, name)?;
         let record = StockSizeRecord { layer: layer.clone(), size };
         let set = set_orders(&totals, std::slice::from_ref(&record));
-        let message = set.first().map(|o| set_message(&layer, o)).unwrap_or_default();
+        let message = set_message(&layer, size, &set);
         match held.and_then(|i| doc.stock_sizes.get_mut(i)) {
             Some(r) => *r = record,
             None => doc.stock_sizes.push(record),
@@ -259,10 +273,22 @@ pub(crate) fn stocksize(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "layer": layer, "size": size, "message": message }))
 }
 
-fn set_message(layer: &str, o: &SetOrder) -> String {
-    let short = if o.missing.is_empty() { String::new() } else { format!(" {} has no order number.", o.missing.join(", ")) };
-    let order = if o.pieces > 0 { format!("{layer}: order {}.", o.text()) } else { format!("{layer} is bought as {}.", size_text(o.size)) };
-    format!("{order}{short} {NO_ALLOWANCE} BOMTABLE or SHEETSET updates the Framing BOM.")
+/// What `layer`, bought in `size`, needs over the set: `set` is its own item and its floor item.
+fn set_message(layer: &str, size: StockSize, set: &[SetOrder]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for o in set {
+        if o.pieces > 0 {
+            out.push(format!("{}: order {}.", o.item, o.text()));
+        }
+        if !o.missing.is_empty() {
+            let of = if set.len() > 1 { format!(" for {}", o.item) } else { String::new() };
+            out.push(format!("{} has no order number{of}.", o.missing.join(", ")));
+        }
+    }
+    if set.iter().all(|o| o.pieces == 0) {
+        out.insert(0, format!("{layer} is bought as {}.", size_text(size)));
+    }
+    format!("{} {NO_ALLOWANCE} BOMTABLE or SHEETSET updates the Framing BOM.", out.join(" "))
 }
 
 /// Which prompt STOCKSIZE has got to.
@@ -405,7 +431,7 @@ pub(crate) fn stocksize_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
 mod tests {
     use super::*;
     use crate::assembly::tests::undo_len;
-    use crate::bom::tests::stud_room;
+    use crate::bom::tests::{FLOOR_3000, floor_house, floor_section, new_handle, stud_room};
     use crate::bom::{DEFAULT_LAYOUT, bom_table, sized_bom_table, titled_table};
     use lamb_core::geometry::Point2;
 
@@ -539,6 +565,50 @@ mod tests {
         assert!(read_document(s.doc()?)?.stock_sizes.is_empty());
         s.execute("sheetset", &json!({}))?;
         assert_eq!(table(&s)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_on_walls_and_floor_has_one_size_and_an_order_for_each() -> R {
+        let (mut s, ground, fd) = floor_house()?;
+        // A wall detail with an OSB band, tagged on the ground floor's walls.
+        let wd = s.execute("newdetail", &json!({ "name": "WD" }))?["viewId"].as_u64().ok_or("no id")?;
+        s.execute("editview", &json!({ "viewId": wd }))?;
+        s.execute("layer.current", &json!({ "name": "0" }))?;
+        let r = new_handle(&mut s, "line", json!({ "points": [[0, 0], [1000, 0]] }))?;
+        s.execute("detailref", &json!({ "handle": r, "kind": "exterior_face" }))?;
+        s.execute("layer.current", &json!({ "name": "OSB" }))?;
+        s.execute("line", &json!({ "points": [[0, 200], [1000, 200]] }))?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        s.execute("detailtag", &json!({ "detailViewId": wd, "tip": {"x": 5000, "y": 0}, "bubble": {"x": 5000, "y": -1000} }))?;
+        let sheet = [size("OSB", PLY)];
+        let walls = bom_rows(s.doc()?);
+        let osb = walls.iter().find(|r| r.item == "OSB").ok_or("no wall OSB")?;
+        assert!(osb.plan && osb.area_m2 > 80.0, "{walls:?}");
+        let before = orders(&walls, &sheet);
+
+        floor_section(&mut s, ground, "A-A", Some(fd), &[FLOOR_3000])?;
+        let rows = bom_rows(s.doc()?);
+        assert_eq!(rows.iter().filter(|r| r.plan).collect::<Vec<_>>(), walls.iter().collect::<Vec<_>>());
+        let after = orders(&rows, &sheet);
+        assert_eq!(after.iter().filter(|o| o.1 == "OSB").collect::<Vec<_>>(), before.iter().filter(|o| o.1 == "OSB").collect::<Vec<_>>());
+        // 80 m² in sheets of 2.9768.
+        let floor: Vec<_> = after.into_iter().filter(|o| o.1 == "OSB (floor)").collect();
+        assert_eq!(floor, own(&[("Level 1", "OSB (floor)", "27 × 1220×2440"), ("Set total", "OSB (floor)", "27 × 1220×2440")]));
+
+        let listed: Vec<String> = layers(s.doc()?)?.into_iter().map(|(l, _)| l).collect();
+        assert_eq!(listed.iter().filter(|l| l.starts_with("OSB")).collect::<Vec<_>>(), ["OSB"], "{listed:?}");
+        assert!(listed.iter().any(|l| l == "GYP") && !listed.iter().any(|l| l.ends_with(FLOOR_ITEM)), "{listed:?}");
+        let r = s.execute(CMD, &json!({ "layer": "osb", "width": 1220, "height": 2440 }))?;
+        let said = r["message"].as_str().unwrap_or_default();
+        assert!(said.starts_with("OSB: order ") && said.contains(" OSB (floor): order 27 × 1220×2440. No waste"), "{said}");
+        // A layer only on the floor takes a size, by the item's name too.
+        let r = s.execute(CMD, &json!({ "layer": "GYP (floor)", "width": 1220, "height": 2440 }))?;
+        assert_eq!(r["layer"], "GYP");
+        assert!(r["message"].as_str().is_some_and(|m| m.starts_with("GYP (floor): order 27 × ")), "{r}");
+        assert_eq!(read_document(s.doc()?)?.stock_sizes, [size("OSB", PLY), size("GYP", PLY)]);
+        let r = s.execute(CMD, &json!({ "layer": "GYP", "length": 3000 }))?;
+        assert!(r["message"].as_str().is_some_and(|m| m.starts_with("GYP is bought as 3.00 m. No waste")), "{r}");
         Ok(())
     }
 

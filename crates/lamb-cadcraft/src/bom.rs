@@ -34,6 +34,16 @@
 //! `Each` value below. With no vertical view measuring it the area is left blank: the table never
 //! guesses a roof height. Openings are not deducted; the opening schedule gives their sizes.
 //!
+//! A floor's own sheets have an area too (LAMB T814), from sections, since no plan lays them. A floor
+//! run is a straight horizontal run of a placed section whose first face is on a layer starting
+//! `FLOOR` or `SLAB`, with a laid edge detail. Its floor is the level whose floor elevation lies
+//! within the run's thickness, and each of its band layers that is no member layer is one row
+//! `"<layer> (floor)"` holding that level's gross floor area ([`crate::floorareas`]), on the BOM
+//! level the run's joists count on. A floor and layer show once, in the first section that has them,
+//! however many bays or sections do. With no such level, two of them, or no closed walls on it,
+//! there is no row: nothing is taken from nearness. Floor areas are gross: stairs, shafts and other
+//! openings are not deducted, nor is a build-up that stops short, and the command's message says so.
+//!
 //! A plan's level is its placement's level; a floating plan is skipped. In a vertical view a run
 //! belongs to the level with the greatest floor elevation at or below its centreline's mid-point
 //! height (view-local y is absolute z), a corner or opening to the one below the mid-point of its
@@ -44,7 +54,8 @@
 //! Each level ends with a total per item (LAMB T718, [`level_totals`]), the number to order from:
 //! counted from the item's plan rows on that level when there are any, else from its one section or
 //! elevation row with the greatest count, since two sections through one floor cut the same
-//! members and summing them would double count. Its `Each` is the item's cut length on the level.
+//! members and summing them would double count; floor rows, which have no count, by the greatest
+//! area. Its `Each` is the item's cut length on the level.
 //! The table writes a `"<level> total"` row (View blank) after the level's rows only for an item
 //! with two or more rows there; a single row is its own total.
 //!
@@ -58,7 +69,7 @@
 //! Once a counted layer has a stock size ([`crate::stocksize`], LAMB T806) the table has an `Order`
 //! column before `View`: the sticks or sheets a level takes, on the row that is the level's number
 //! to order from (its `total` row, or the single row), and after the last level a `Set total` row
-//! per sized layer sums them. With no sizes neither is there.
+//! per sized item sums them, a layer's floor rows apart from its others. With no sizes neither is there.
 //!
 //! `bomtable {layout?, at?}` (`bom`): the table (`Level | Item | Count | Each | Length | Area | View`, titled
 //! `Framing BOM`, a zero count, cut length, length or area left blank, a cut length written `2.44 m`, a length `12.4 m`, an area `37.2 m²`) on layout `layout` (default `A601`, the BOM's sheet in the set
@@ -72,8 +83,9 @@
 //! changed. Returns `{layout, handle, rows: [{level, item, count, eachMm, lengthMm, areaM2, view}],
 //! totals: [{level, item, count, eachMm, lengthMm, areaM2, order}], message}`, `order` a total's
 //! `{pieces, lengthMm?, widthMm?, heightMm?}` or null, the message's item count
-//! summing the totals.
+//! summing the totals. With a floor row it ends `Floor areas are gross: openings are not deducted.`
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use cadcraft_doc::{Common, Drawing, EntityKind, Layout, Space, Table, TableCell};
@@ -82,17 +94,18 @@ use cadcraft_geom::Vec3;
 use cadcraft_render::Sheet;
 use lamb_core::derivation::assembly::AssemblyLine;
 use lamb_core::derivation::projection::vertical_local_to_uz;
-use lamb_core::derivation::read::view_ref;
+use lamb_core::derivation::read::{ViewRef, view_ref};
 use lamb_core::derivation::walls::RunCurve;
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::polyline::sweep_angle;
-use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::model::{AnyView, Id, Level, Placement};
+use lamb_core::geometry::tolerance::{TOLERANCE, rad_to_deg};
+use lamb_core::model::{AnyView, Id, Level, Placement, VerticalIntent};
 use serde_json::{Value, json};
 
 use crate::assembly::{RunAssembly, assembly_lines, corner_assembly, end_assembly, opening_assembly};
 use crate::commands::{bad, name_input, other, point_param};
 use crate::detailtags::graph_and_sides;
+use crate::floorareas::{FloorArea, floor_areas};
 use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::repeats::detail_repeats;
@@ -100,11 +113,13 @@ use crate::schedule::titled_on;
 use crate::schema::{StockSizeRecord, read_document, view_block_name};
 use crate::sheets::{sheet_page, usable_area};
 use crate::stocksize;
+use crate::walltypes::section_letter;
 
 pub const BOM_TITLE: &str = "Framing BOM";
 pub(crate) const DEFAULT_LAYOUT: &str = "A601";
 const NO_LEVEL: &str = "—";
 const SET_TOTAL: &str = "Set total";
+const GROSS_FLOORS: &str = "Floor areas are gross: openings are not deducted.";
 const TEXT_HEIGHT: f64 = 2.5;
 const ROW_HEIGHT: f64 = 7.0;
 const HEADER: [&str; 7] = ["Level", "Item", "Count", "Each", "Length", "Area", "View"];
@@ -135,6 +150,23 @@ fn level_at(levels: &[Level], z: f64) -> Option<&Level> {
         .iter()
         .filter(|l| l.floor_elevation.value <= z + TOLERANCE.coincidence_mm)
         .max_by(|a, b| a.floor_elevation.value.total_cmp(&b.floor_elevation.value))
+}
+
+/// The height of the centreline of a straight run that is horizontal in `view`, a vertical one.
+fn flat_height(view: &ViewRef<'_>, c: &RunCurve) -> Option<f64> {
+    let RunCurve::Line { from, to } = *c else { return None };
+    let (a, b) = (vertical_local_to_uz(view, from), vertical_local_to_uz(view, to));
+    let tilt = rad_to_deg((b.z - a.z).abs().atan2((b.u - a.u).abs()));
+    (tilt <= TOLERANCE.angle_deg).then_some((a.z + b.z) / 2.0)
+}
+
+/// The one of `areas` whose level's floor lies within a floor build-up `width` thick centred on
+/// height `z`; none when several do.
+fn floor_within<'a>(levels: &[Level], areas: &'a [FloorArea], z: f64, width: f64) -> Option<&'a FloorArea> {
+    let reach = width / 2.0 + TOLERANCE.coincidence_mm;
+    let mut on = areas.iter().filter(|a| levels.iter().any(|l| l.id == a.level_id && (l.floor_elevation.value - z).abs() <= reach));
+    let first = on.next()?;
+    on.next().is_none().then_some(first)
 }
 
 /// The height from `level`'s floor to the next floor above it by elevation; none for the top level.
@@ -258,7 +290,12 @@ fn top_level_areas(rows: Vec<BomRow>, top: &HashSet<String>, cut: &Cuts) -> Vec<
         .collect()
 }
 
-/// Every framing count and band length the assembly plans lay, per (level, item, view), sorted.
+/// Whether `r` is a floor's own sheets: the only rows of a vertical view with an area.
+fn is_floor_row(r: &BomRow) -> bool {
+    !r.plan && r.area_m2 > 0.0
+}
+
+/// Every framing count, band length and floor area the assembly plans lay, per (level, item, view), sorted.
 pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
     let Ok(doc) = read_document(d) else { return Vec::new() };
     let Ok(p) = DrawingProject::new(d) else { return Vec::new() };
@@ -280,6 +317,10 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
         entry.2 += length;
         entry.3 += area;
     };
+    // The floor sheets: (level name, item, view index) → (level order, area), each floor and layer once.
+    let mut floors: HashMap<(String, String, usize), (f64, f64)> = HashMap::new();
+    let mut shown: HashSet<(Id, String)> = HashSet::new();
+    let measured: OnceCell<Vec<FloorArea>> = OnceCell::new();
     for (vi, v) in doc.views.iter().enumerate() {
         let id = v.id();
         // The level of a point in this view's local space: a plan's fixed one, or by height.
@@ -296,6 +337,7 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
             Some(vr) => level_at(levels, vertical_local_to_uz(vr, pt).z),
             None => fixed,
         };
+        let section = matches!(v, AnyView::Vertical(x) if x.intent == VerticalIntent::Section && x.placement.is_some());
         if let Some(runs) = laid.get(vi).and_then(Option::as_ref) {
             let (graph, _) = graph_and_sides(&p, id);
             for r in runs {
@@ -305,6 +347,21 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                 }
                 if vertical.is_some() {
                     add_cuts(&mut cut, level, r.member_lines(), &members);
+                    if section
+                        && r.bands > 0
+                        && let (Some(vr), Some(run)) = (&vertical, graph.runs.get(r.run))
+                        && section_letter(&p, run) == 'F'
+                        && let Some(z) = flat_height(vr, &run.centreline)
+                        && let Some(floor) = floor_within(levels, measured.get_or_init(|| floor_areas(d)), z, run.width)
+                    {
+                        for layer in band_lengths(r).into_keys().filter(|l| !members.contains(*l)) {
+                            if shown.insert((floor.level_id, layer.to_owned())) {
+                                let key = (level_name(level), format!("{layer}{}", stocksize::FLOOR_ITEM), vi);
+                                let row = floors.entry(key).or_insert((level.map_or(f64::INFINITY, |l| l.order), 0.0));
+                                row.1 = row.1.max(floor.gross_m2);
+                            }
+                        }
+                    }
                 } else {
                     let storey = level.and_then(|l| storey_height(levels, l));
                     if let Some(l) = level
@@ -343,6 +400,10 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                 place(format!("{} (end)", detail_name(e.detail)), 1, &e.member_lines());
             }
         }
+    }
+    for (key, (order, area)) in floors {
+        let row = counts.entry(key).or_insert((order, 0, 0.0, 0.0));
+        row.3 = row.3.max(area);
     }
     let mut rows: Vec<((f64, String, String, usize), (usize, f64, f64))> = counts
         .into_iter()
@@ -411,8 +472,8 @@ pub(crate) fn same_heights(a: &Table, b: &Table) -> bool {
 }
 
 /// One total per (level, item) of `rows`, in row order: counted from the item's plan rows on that
-/// level (summed), else from its one vertical-view row with the greatest count (first on a tie),
-/// since two sections through one floor cut the same members. `each_mm` is the longest over all
+/// level (summed), else from its one vertical-view row with the greatest count, then the greatest
+/// area (first on a tie), since two sections through one floor cut the same members. `each_mm` is the longest over all
 /// the item's rows on the level; `view` is empty and `plan` says whether plans were the source.
 pub fn level_totals(rows: &[BomRow]) -> Vec<BomRow> {
     let mut keys: Vec<(&str, &str)> = Vec::new();
@@ -429,7 +490,7 @@ pub fn level_totals(rows: &[BomRow]) -> Vec<BomRow> {
                 of.iter()
                     .copied()
                     .fold(None, |best: Option<&BomRow>, r| match best {
-                        Some(b) if b.count >= r.count => Some(b),
+                        Some(b) if b.count > r.count || (b.count == r.count && b.area_m2 >= r.area_m2) => Some(b),
                         _ => Some(r),
                     })
                     .into_iter()
@@ -647,7 +708,10 @@ pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
     longtable::commit(s, d)?;
     let totals = level_totals(&rows);
     let items: usize = totals.iter().map(|t| t.count).sum();
-    let message = format!("{BOM_TITLE} on \"{layout}\": {} rows, {items} items.", rows.len());
+    let mut message = format!("{BOM_TITLE} on \"{layout}\": {} rows, {items} items.", rows.len());
+    if rows.iter().any(is_floor_row) {
+        message.push_str(&format!(" {GROSS_FLOORS}"));
+    }
     Ok(json!({
         "layout": layout,
         "handle": format!("{:X}", handle.0),
@@ -760,6 +824,175 @@ pub(crate) mod tests {
         line(s, [x0, y1], [x0, y0])?;
         s.execute("editview", &json!({ "viewId": back.0 }))?;
         Ok(())
+    }
+
+    /// `Level 1` at 0 and `First` at 3000, each a house 10 × 8 m to its outside faces, and the section
+    /// detail `FD`, 300 thick: `GYP` below, `OSB` above, a `JOIST` repeat. Returns (session, ground
+    /// plan, FD), editing the ground plan.
+    pub(crate) fn floor_house() -> T<(Session, Id, Id)> {
+        let (mut s, ground) = crate::schedule::tests::project()?;
+        let first = s.execute("newoffsetplan", &json!({ "mode": "offset", "fromViewId": ground.0, "floorToFloorMm": 3000, "name": "First" }))?;
+        for plan in [first["viewId"].as_u64().ok_or("no id")?, ground.0] {
+            s.execute("editview", &json!({ "viewId": plan }))?;
+            use_layer(&mut s, "WALL-EXT")?;
+            s.execute("pline", &json!({ "vertices": [[0, 0], [10000, 0], [10000, 8000], [0, 8000]], "closed": true }))?;
+            s.execute("pline", &json!({ "vertices": [[200, 200], [9800, 200], [9800, 7800], [200, 7800]], "closed": true }))?;
+        }
+        let fd = floor_detail(&mut s, "FD", &[("GYP", 13.0), ("OSB", 280.0), ("OSB", 300.0)])?;
+        repeat_on(&mut s, fd, "JOIST")?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        Ok((s, ground, fd))
+    }
+
+    /// Section detail `name`, its reference on layer `0`, with `bands` as (layer, offset) lines.
+    fn floor_detail(s: &mut Session, name: &str, bands: &[(&str, f64)]) -> T<Id> {
+        let fd = Id(s.execute("newdetail", &json!({ "name": name, "cutDirection": "vertical" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": fd.0 }))?;
+        use_layer(s, "0")?;
+        let r = line(s, [0.0, 0.0], [1000.0, 0.0])?;
+        s.execute("detailref", &json!({ "handle": r.hex(), "kind": "exterior_face" }))?;
+        for (layer, y) in bands {
+            use_layer(s, layer)?;
+            line(s, [0.0, *y], [1000.0, *y])?;
+        }
+        Ok(fd)
+    }
+
+    /// Section `name` through `plan` with a 300 thick cut build-up per `slabs` (layer, underside from,
+    /// to), each tagged `detail` from below when given; then edits `plan`.
+    pub(crate) fn floor_section(s: &mut Session, plan: Id, name: &str, detail: Option<Id>, slabs: &[(&str, [f64; 2], [f64; 2])]) -> T<Id> {
+        let r = s.execute(
+            "newsectionline",
+            &json!({ "name": name, "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 4000}, "cutTo": {"x": 10000, "y": 4000} }),
+        )?;
+        let sec = Id(r["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        for (layer, a, b) in slabs {
+            use_layer(s, layer)?;
+            for up in [0.0, 300.0] {
+                s.execute("line", &json!({ "points": [[a[0], a[1] + up], [b[0], b[1] + up]] }))?;
+            }
+        }
+        let drawn: Vec<String> = s.doc()?.block(&view_block_name(sec)).ok_or("no block")?.entities.iter().map(|e| e.handle.hex()).collect();
+        s.execute("setrole", &json!({ "handles": drawn, "role": "cut" }))?;
+        use_layer(s, "TAGS")?;
+        for (_, a, b) in slabs {
+            let (x, y) = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0);
+            if let Some(fd) = detail {
+                s.execute("detailtag", &json!({ "detailViewId": fd.0, "tip": {"x": x, "y": y}, "bubble": {"x": x, "y": y - 800.0} }))?;
+            }
+        }
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        Ok(sec)
+    }
+
+    /// A floor on layer `FLOOR` across the house, its top at 3000.
+    pub(crate) const FLOOR_3000: (&str, [f64; 2], [f64; 2]) = ("FLOOR", [200.0, 2700.0], [9800.0, 2700.0]);
+
+    /// The floor rows as (level, item, area, view).
+    fn floor_rows(s: &Session) -> T<Vec<(String, String, f64, String)>> {
+        let rows = bom_rows(s.doc()?).into_iter().filter(|r| r.item.ends_with(" (floor)"));
+        Ok(rows.map(|r| (r.level, r.item, (r.area_m2 * 1e3).round() / 1e3, r.view)).collect())
+    }
+
+    fn floor_row(item: &str, view: &str) -> (String, String, f64, String) {
+        ("Level 1".into(), item.into(), 80.0, view.into())
+    }
+
+    #[test]
+    fn a_floor_s_sheets_have_the_level_s_gross_area_once_however_many_bays_and_sections() -> R {
+        let (mut s, ground, fd) = floor_house()?;
+        floor_section(&mut s, ground, "A-A", Some(fd), &[FLOOR_3000])?;
+        let want = [floor_row("GYP (floor)", "A-A"), floor_row("OSB (floor)", "A-A")];
+        assert_eq!(floor_rows(&s)?, want);
+        let rows = bom_rows(s.doc()?);
+        let joists: Vec<&BomRow> = rows.iter().filter(|r| r.item.starts_with("JOIST")).collect();
+        assert!(matches!(joists[..], [j] if j.count > 10 && j.each_mm > 0.0 && j.area_m2 == 0.0 && j.level == "Level 1"), "{rows:?}");
+        let osb = rows.iter().find(|r| r.item == "OSB (floor)").ok_or("no OSB")?;
+        assert_eq!((osb.count, osb.each_mm, osb.length_mm), (0, 0.0, 0.0));
+        let r = s.execute("bomtable", &json!({}))?;
+        assert!(r["message"].as_str().is_some_and(|m| m.ends_with(" items. Floor areas are gross: openings are not deducted.")), "{r}");
+
+        // A second section, cutting the floor in two bays.
+        floor_section(
+            &mut s,
+            ground,
+            "B-B",
+            Some(fd),
+            &[("FLOOR", [200.0, 2700.0], [4900.0, 2700.0]), ("FLOOR", [5100.0, 2700.0], [9800.0, 2700.0])],
+        )?;
+        assert_eq!(floor_rows(&s)?, want);
+        // A third with another build-up adds the layer only it has.
+        let tiled = floor_detail(&mut s, "TD", &[("OSB", 250.0), ("TILE", 300.0)])?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        floor_section(&mut s, ground, "C-C", Some(tiled), &[("slab-1", [200.0, 2700.0], [9800.0, 2700.0])])?;
+        let [gyp, osb] = want;
+        assert_eq!(floor_rows(&s)?, [gyp, osb, floor_row("TILE (floor)", "C-C")]);
+        let totals = level_totals(&bom_rows(s.doc()?));
+        assert!(totals.iter().filter(|t| t.item.ends_with(" (floor)")).all(|t| close(t.area_m2, 80.0)), "{totals:?}");
+
+        s.execute("sheetset", &json!({}))?;
+        let check = s.execute("setcheck", &json!({}))?;
+        let findings = check["findings"].as_array().ok_or("no findings")?;
+        assert!(findings.iter().all(|f| f["kind"] != "outOfDate"), "{check}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_floor_with_no_level_of_its_own_a_slope_and_a_roof_have_no_floor_row() -> R {
+        let (mut s, ground, fd) = floor_house()?;
+        let attic = ("FLOOR", [200.0, 5700.0], [9800.0, 5700.0]);
+        let slope = ("FLOOR", [200.0, 2700.0], [9800.0, 2900.0]);
+        let roof = ("ROOF", [200.0, 2700.0], [9800.0, 2700.0]);
+        for (name, slab) in [("A-A", attic), ("B-B", slope), ("C-C", roof)] {
+            let sec = floor_section(&mut s, ground, name, Some(fd), &[slab])?;
+            let laid = assembly_lines(s.doc()?, sec)?;
+            assert!(laid.iter().any(|r| r.bands > 0), "{name} is laid: {laid:?}");
+        }
+        // The floor stands in a section with no detail on it.
+        floor_section(&mut s, ground, "D-D", None, &[FLOOR_3000])?;
+        assert_eq!(floor_rows(&s)?, []);
+        let r = s.execute("bomtable", &json!({}))?;
+        assert!(r["message"].as_str().is_some_and(|m| m.ends_with(" items.")), "{r}");
+        // A level at the attic floor with no closed walls has no area to give.
+        add_level(&mut s, "Attic", 6000.0)?;
+        assert_eq!(floor_rows(&s)?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_floor_s_level_is_one_within_its_thickness_and_two_of_them_are_none() {
+        let level = |id: u64, z: f64| Level {
+            id: Id(id),
+            name: format!("L{id}"),
+            order: z,
+            floor_elevation: authored_field(z, Id(0), Actor::User { user_id: "local".into() }, "2026-12-24T00:00:00Z"),
+        };
+        let area =
+            |id: u64| FloorArea { level_id: Id(id), level: format!("L{id}"), plan: "P".into(), others: Vec::new(), gross_m2: 80.0, inside_m2: 70.0 };
+        let levels = [level(1, 0.0), level(2, 3000.0), level(3, 2900.0)];
+        let at = |areas: &[FloorArea], z: f64| floor_within(&levels, areas, z, 300.0).map(|a| a.level_id);
+        assert_eq!(at(&[area(1), area(2)], 2850.0), Some(Id(2)), "the top");
+        assert_eq!(at(&[area(1), area(2)], 3150.0), Some(Id(2)), "the underside");
+        assert_eq!(at(&[area(1), area(2)], 2849.0), None);
+        assert_eq!(at(&[area(1)], 2850.0), None, "no closed walls on it");
+        assert_eq!(at(&[area(1), area(2), area(3)], 2850.0), None, "either of two");
+    }
+
+    #[test]
+    fn a_level_s_floor_total_is_its_greatest_area() {
+        let row = |view: &str, area_m2: f64| BomRow {
+            level: "L".into(),
+            item: "OSB (floor)".into(),
+            count: 0,
+            each_mm: 0.0,
+            length_mm: 0.0,
+            area_m2,
+            view: view.into(),
+            plan: false,
+        };
+        let totals = level_totals(&[row("A-A", 60.0), row("B-B", 80.0), row("C-C", 70.0)]);
+        assert_eq!(totals.iter().map(|t| t.area_m2).collect::<Vec<_>>(), [80.0]);
     }
 
     fn length_of(rows: &[BomRow], item: &str) -> f64 {
