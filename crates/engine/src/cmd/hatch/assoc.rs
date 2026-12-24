@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cadcraft_doc::{Drawing, EntityKind, Handle, Hatch, HatchLoop, Space, ViewportBounds};
-use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, region, shoelace};
+use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, point_in_polygon, region, shoelace};
 
 use super::enforce::{self, Fix, Why};
 use super::{closed_loop, gap_tolerance, object_polys};
@@ -463,6 +463,7 @@ fn follow(
     order.sort_by_key(|&i| !h.loops[i].outer);
     let mut used = HashSet::new();
     let mut out: Vec<Option<HatchLoop>> = vec![None; h.loops.len()];
+    let mut cut = false;
     for i in order {
         let Some(l) = h.loops.get(i) else { continue };
         if l.sources.is_empty() {
@@ -486,6 +487,14 @@ fn follow(
                 out[i] = Some(linked);
                 continue;
             }
+            // Left open, with an object the command didn't touch to close it, such as a cutting edge.
+            if matches!(refilled, Refill::Open)
+                && let Some(closed) = std::iter::once(l).chain(&moved).find_map(|l| pieces.close(handle, h, l, within))
+            {
+                out[i] = Some(closed);
+                cut |= l.outer;
+                continue;
+            }
         }
         match refilled {
             Refill::Loop(vertices) => {
@@ -498,7 +507,12 @@ fn follow(
             Refill::Open => return Some(Followed::Unbound(Why::Open)),
         }
     }
-    let loops: Vec<HatchLoop> = out.into_iter().flatten().collect();
+    let mut loops: Vec<HatchLoop> = out.into_iter().flatten().collect();
+    if cut {
+        // An island in the part that was cut off is no island of what is left.
+        let outers: Vec<Vec<Vec2>> = loops.iter().filter(|l| l.outer).map(|l| outline_of(&l.vertices, 1e-3)).collect();
+        loops.retain(|l| l.outer || outline_of(&l.vertices, 1e-3).iter().any(|p| outers.iter().any(|o| point_in_polygon(o, *p))));
+    }
     if !loops.iter().any(|l| l.outer) && h.loops.iter().any(|l| l.outer) {
         return Some(Followed::Unbound(Why::NoOuter));
     }

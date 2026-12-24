@@ -1066,6 +1066,207 @@ fn enforce_links_a_long_exploded_polyline() {
     assert_linked(&s, &h, want, &[2000], "explode");
 }
 
+// ---------------- HATCHENFORCE: a boundary closed by an object already there (LAMB T798) ----------------
+
+fn rect(s: &mut Session, a: [f64; 2], b: [f64; 2]) -> String {
+    handle(&s.execute("rectang", &json!({ "p1": a, "p2": b })).unwrap())
+}
+
+/// A hatched 10 x 10 rectangle with a 1 x 1 island at (1, 1), and the edge `edge` draws across it.
+fn cut_by(edge: impl Fn(&mut Session) -> String) -> (Session, String, String, String, String) {
+    let mut s = enforced();
+    let r = rect(&mut s, [0.0, 0.0], [10.0, 10.0]);
+    let i = rect(&mut s, [1.0, 1.0], [2.0, 2.0]);
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone(), i.clone()] })).unwrap());
+    assert_eq!(hatch(&s, &h).loops.len(), 2);
+    let e = edge(&mut s);
+    (s, r, i, h, e)
+}
+
+fn lists(s: &Session, h: &str, l: usize) -> Vec<String> {
+    let mut hs: Vec<String> = hatch(s, h).loops[l].sources.iter().map(|x| x.hex()).collect();
+    hs.sort();
+    hs
+}
+
+fn sorted(hs: &[&String]) -> Vec<String> {
+    let mut hs: Vec<String> = hs.iter().map(|h| (*h).clone()).collect();
+    hs.sort();
+    hs
+}
+
+#[test]
+fn enforce_fills_what_a_trim_leaves_up_to_a_line_it_did_not_change() {
+    // At 6 the old inside point stays in, at 4 the cut takes it away.
+    for x in [6.0, 4.0] {
+        let (mut s, r, i, h, e) = cut_by(|s| line(s, [x, -5.0], [x, 15.0]));
+        // Around it, touching nothing.
+        rect(&mut s, [-50.0, -50.0], [50.0, 50.0]);
+        let before = model(&s);
+        let from = s.log.len();
+        s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+        assert_linked(&s, &h, 10.0 * x - 1.0, &[2, 1], "trim to a line");
+        assert_eq!(lists(&s, &h, 0), sorted(&[&r, &e]));
+        assert_eq!(lists(&s, &h, 1), [i]);
+        assert!(said(&s, from).is_empty());
+        s.execute("move", &json!({ "handles": [e], "delta": [-1, 0] })).unwrap();
+        assert_linked(&s, &h, 10.0 * (x - 1.0) - 1.0, &[2, 1], "the line moved");
+        s.execute("u", &json!({})).unwrap();
+        undone(&mut s, &before, "trim to a line");
+    }
+}
+
+#[test]
+fn enforce_fills_what_a_trim_of_one_side_leaves() {
+    // The other sides run on past the cutting edge, which can be a closed shape around the cut part.
+    for closed in [false, true] {
+        let mut s = enforced();
+        let (ls, h) = square_of_lines(&mut s);
+        let e = if closed { rect(&mut s, [4.0, -5.0], [20.0, 15.0]) } else { line(&mut s, [4.0, -5.0], [4.0, 15.0]) };
+        let before = model(&s);
+        s.execute("trim", &json!({ "handle": ls[2], "pick": [8, 10], "edges": [e] })).unwrap();
+        assert_linked(&s, &h, 40.0, &[4], "trim of one side");
+        assert_eq!(lists(&s, &h, 0), sorted(&[&ls[0], &ls[2], &ls[3], &e]));
+        undone(&mut s, &before, "trim of one side");
+    }
+}
+
+#[test]
+fn enforce_fills_up_to_an_arc_or_a_polyline() {
+    // Through (6, 0) and (6, 10), bulging right to x = 7.
+    let (rad, a) = (13.0_f64, (5.0_f64 / 13.0).asin());
+    let segment = rad * rad * (a - a.sin() * a.cos());
+    let arc = |s: &mut Session| handle(&s.execute("arc", &json!({ "center": [-6, 5], "radius": 13, "start": -40, "end": 40 })).unwrap());
+    let zigzag = |s: &mut Session| handle(&s.execute("pline", &json!({ "points": [[6, -5], [6, 4], [8, 5], [6, 6], [6, 15]] })).unwrap());
+    let edges: [(&dyn Fn(&mut Session) -> String, f64); 2] = [(&arc, 59.0 + segment), (&zigzag, 61.0)];
+    for (n, (edge, want)) in edges.into_iter().enumerate() {
+        let (mut s, r, i, h, e) = cut_by(edge);
+        let before = model(&s);
+        s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+        assert_linked(&s, &h, want, &[2, 1], "trim to a curve");
+        assert_eq!(lists(&s, &h, 0), sorted(&[&r, &e]));
+        assert_eq!(lists(&s, &h, 1), [i]);
+        assert_eq!(hatch(&s, &h).loops[0].vertices.iter().filter(|v| v.bulge != 0.0).count(), 1 - n);
+        undone(&mut s, &before, "trim to a curve");
+    }
+}
+
+#[test]
+fn enforce_keeps_the_hatch_where_a_line_lies_along_the_opening() {
+    // BREAK beside a line, longer or shorter than the side.
+    for (y0, y1) in [(-5.0, 15.0), (2.0, 8.0)] {
+        let (mut s, r, i, h, e) = cut_by(|s| line(s, [10.0, y0], [10.0, y1]));
+        let before = model(&s);
+        s.execute("break", &json!({ "handle": r, "p1": [10, 3], "p2": [10, 7] })).unwrap();
+        assert!(present(&s, &h) && hatch(&s, &h).associative);
+        assert!(close(area(&hatch(&s, &h)), 99.0));
+        assert!(lists(&s, &h, 0).contains(&e) && lists(&s, &h, 0).contains(&r));
+        assert_eq!(lists(&s, &h, 1), [i]);
+        undone(&mut s, &before, "break");
+    }
+    // One side erased, with an island.
+    let mut s = enforced();
+    let ls = [([0.0, 0.0], [10.0, 0.0]), ([10.0, 0.0], [10.0, 10.0]), ([10.0, 10.0], [0.0, 10.0]), ([0.0, 10.0], [0.0, 0.0])]
+        .map(|(a, b)| line(&mut s, a, b));
+    let i = rect(&mut s, [4.0, 4.0], [6.0, 6.0]);
+    let h = handle(&s.execute("hatch", &json!({ "points": [[1, 1]] })).unwrap());
+    let e = line(&mut s, [10.0, -5.0], [10.0, 15.0]);
+    let before = model(&s);
+    s.execute("erase", &json!({ "handles": [ls[1]] })).unwrap();
+    assert_linked(&s, &h, 96.0, &[4, 1], "erase");
+    assert_eq!(lists(&s, &h, 0), sorted(&[&ls[0], &ls[2], &ls[3], &e]));
+    assert_eq!(lists(&s, &h, 1), [i]);
+    undone(&mut s, &before, "erase");
+}
+
+#[test]
+fn enforce_drops_an_island_in_the_part_cut_off() {
+    let (mut s, r, _, h, e) = cut_by(|s| line(s, [6.0, -5.0], [6.0, 15.0]));
+    s.execute("trim", &json!({ "handle": r, "pick": [0, 5], "edges": [e] })).unwrap();
+    assert_linked(&s, &h, 40.0, &[2], "trim of the side with the island");
+}
+
+#[test]
+fn enforce_does_not_adopt_an_outline_around_the_hatch_or_a_hidden_edge() {
+    let mut s = enforced();
+    let (ls, h) = square_of_lines(&mut s);
+    rect(&mut s, [-1.0, -1.0], [11.0, 11.0]);
+    s.execute("circle", &json!({ "center": [5, 5], "radius": 1 })).unwrap();
+    let e = line(&mut s, [10.0, -5.0], [10.0, 15.0]);
+    s.execute("layer.new", &json!({ "name": "OFF" })).unwrap();
+    s.execute("chprop", &json!({ "handles": [e], "layer": "OFF" })).unwrap();
+    s.execute("layer.set", &json!({ "name": "OFF", "on": false })).unwrap();
+    let before = model(&s);
+    let from = s.log.len();
+    s.execute("erase", &json!({ "handles": [ls[1]] })).unwrap();
+    assert!(!present(&s, &h));
+    assert_eq!(said(&s, from), [format!("Hatch {h}: its boundary is gone, so it was deleted.")]);
+    undone(&mut s, &before, "erase");
+    // Shown again, the line closes it.
+    s.execute("layer.set", &json!({ "name": "OFF", "on": true })).unwrap();
+    s.execute("erase", &json!({ "handles": [ls[1]] })).unwrap();
+    assert_linked(&s, &h, 100.0, &[4], "erase with the line shown");
+    s.execute("u", &json!({})).unwrap();
+    // Off: as before.
+    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 0 })).unwrap();
+    s.execute("erase", &json!({ "handles": [ls[1]] })).unwrap();
+    assert!(present(&s, &h) && !hatch(&s, &h).associative);
+}
+
+/// `cargo test --release -p cadcraft-engine --test it -- --ignored --nocapture trim_among`.
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn trim_among_a_hundred_thousand_objects_costs_little_more_with_enforcement() {
+    use cadcraft_engine::doc::{Common, Space};
+    let (s, r, _, h, e) = cut_by(|s| line(s, [6.0, -5.0], [6.0, 15.0]));
+    let mut d = cadcraft_engine::doc::Drawing::clone(s.doc().unwrap());
+    let shape = d.entity(Handle::parse_hex(&r).unwrap()).unwrap().kind.clone();
+    for i in 0..100_000 {
+        let mut k = shape.clone();
+        if let EntityKind::LwPolyline(p) = &mut k {
+            let at = Vec2::new(100.0 + (i % 320) as f64 * 15.0, (i / 320) as f64 * 15.0);
+            p.vertices.iter_mut().for_each(|v| v.p += at);
+        }
+        d.add(&Space::Model, Common::default(), k).unwrap();
+    }
+    let mut s = Session::new();
+    s.open_drawing(d, "big.dxf", None);
+    // Milliseconds of one TRIM. The spatial index of the drawing: built, as a pick leaves it; of the
+    // drawing one edit earlier; or none, when a script trims before anything asked for one.
+    let mut run = |on: bool, index: &str| {
+        s.settings.hatch_enforce = on;
+        cadcraft_engine::spatial::clear_cache();
+        if index != "none" {
+            cadcraft_engine::spatial::index(s.doc().unwrap(), &Space::Model).unwrap();
+        }
+        let edited = index == "one edit old";
+        if edited {
+            s.execute("line", &json!({ "points": [[-20, 0], [-20, 5]] })).unwrap();
+        }
+        let t = std::time::Instant::now();
+        s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+        let took = t.elapsed().as_secs_f64() * 1e3;
+        if on {
+            assert_linked(&s, &h, 59.0, &[2, 1], "trim");
+        }
+        (0..=usize::from(edited)).for_each(|_| assert!(s.execute("u", &json!({})).is_ok()));
+        took
+    };
+    run(false, "built");
+    let mut slow = false;
+    for index in ["none", "one edit old", "built"] {
+        let mut mid = |on| {
+            let mut ts: Vec<f64> = (0..9).map(|_| run(on, index)).collect();
+            ts.sort_by(f64::total_cmp);
+            ts[4]
+        };
+        let (off, on) = (mid(false), mid(true));
+        println!("TRIM, index {index}: off {off:.1} ms, on {on:.1} ms, {:.1} ms more", on - off);
+        slow |= on - off >= 50.0;
+    }
+    assert!(!slow);
+}
+
 // ---------------- HATCHTIE (LAMB T780) ----------------
 
 /// `d` written to DXF and read again: a file whose hatches have no boundary object.

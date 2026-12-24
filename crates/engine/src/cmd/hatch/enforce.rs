@@ -4,7 +4,8 @@
 //!
 //! - moved, reshaped or lifted without its boundary: it goes back to where it was;
 //! - its boundary taken apart, cut or joined: it is linked to the objects the command added or
-//!   changed that close it again ([`Pieces`], LAMB T779), and to no others;
+//!   changed that close it again ([`Pieces`], LAMB T779), and otherwise also to the objects already
+//!   there that do, such as the cutting edge of a TRIM ([`Lazy::close`], LAMB T798);
 //! - its boundary erased, or no longer closed, with nothing to take its place: it is deleted with it;
 //! - a new hatch (a copy, a paste, an exploded block) without its boundary: it is linked to the
 //!   objects that arrived with it where they trace its loops ([`Pieces::relink`]), and otherwise gets
@@ -18,11 +19,11 @@ use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cadcraft_doc::{Common, Drawing, Entity, EntityKind, EntityStore, Handle, Hatch, HatchLoop, Space, entity_bounds};
+use cadcraft_doc::{Common, Drawing, Entity, EntityKind, EntityStore, Handle, Hatch, HatchLoop, Space, ViewportBounds, entity_bounds};
 use cadcraft_geom::{Bounds2, PolyVertex, Vec2, Vec3, point_in_polygon, region, shoelace};
 
 use super::assoc::{Curves, MAX_SOURCES, changed, detach, exists, outline_of, same_shape};
-use super::{gap_tolerance, on_outline, outline_tol, tie};
+use super::{gap_tolerance, object_polys, on_outline, outline_tol, tie};
 use crate::cmd::helpers::lwpoly;
 use crate::cmd::props::elevation_of;
 
@@ -156,7 +157,7 @@ struct Piece {
     added: bool,
 }
 
-/// The objects of one space the command added or changed: the only ones a loop that lost its
+/// The objects of one space the command added or changed: the first ones a loop that lost its
 /// boundary is linked to, so the search costs what the command did.
 pub(super) struct Pieces {
     /// By the left edge of their boxes.
@@ -173,11 +174,13 @@ pub(super) struct Lazy<'a> {
     after: &'a Drawing,
     store: &'a EntityStore,
     pieces: OnceCell<Pieces>,
+    /// Whether [`Lazy::unchanged`] has read a space without an index.
+    scanned: Cell<bool>,
 }
 
 impl<'a> Lazy<'a> {
     pub(super) fn new(before: &'a Drawing, after: &'a Drawing, store: &'a EntityStore) -> Self {
-        Lazy { before, after, store, pieces: OnceCell::new() }
+        Lazy { before, after, store, pieces: OnceCell::new(), scanned: Cell::new(false) }
     }
 
     pub(super) fn get(&self) -> &Pieces {
@@ -188,13 +191,237 @@ impl<'a> Lazy<'a> {
     pub(super) fn holds(&self, l: &HatchLoop) -> bool {
         l.sources.iter().all(|s| self.store.contains(*s))
     }
+
+    /// The loop `l` of the hatch `handle` (`h`), which what the command added or changed doesn't
+    /// close, closed with the objects around it, whether the command touched them or not (LAMB
+    /// T798). First with those at the open ends of what is left of its boundary, where the loop
+    /// may also be the part of the old one that is still enclosed; then with every object in reach,
+    /// for a loop around the old one's inside point. `None` when they make none, or when there are
+    /// more than [`MAX_SOURCES`].
+    ///
+    /// `within`: as for [`Pieces::relink`].
+    pub(super) fn close(&self, handle: Handle, h: &Hatch, l: &HatchLoop, within: Option<f64>) -> Option<HatchLoop> {
+        let d = self.after;
+        let region = |s: &Handle| d.entity(*s).is_some_and(|e| matches!(e.kind, EntityKind::Region(_)));
+        let own: Vec<Handle> = l.sources.iter().copied().filter(|s| exists(d, *s) && (l.outer || !region(s))).collect();
+        let bounds = Bounds2::from_points(outline_of(&l.vertices, 1e-3));
+        if own.is_empty() || own.len() > MAX_SOURCES || bounds.is_empty() {
+            return None;
+        }
+        let gap = gap_tolerance(d);
+        let eps = 1e-4 * (1.0 + bounds.width() + bounds.height());
+        let touch = eps.max(gap);
+        let reach = bounds.expand(touch);
+        let pieces = self.get();
+        // The objects of the hatch's other loops bound those.
+        let taken: HashSet<Handle> = h.loops.iter().flat_map(|l| &l.sources).copied().collect();
+        let changed = pieces.near(reach).filter(|p| d.entity(p.handle).is_some_and(|e| closes(e))).map(|p| (p.handle, p.bounds));
+        let mut near: Vec<(Handle, Bounds2)> = self.unchanged(handle, &reach)?;
+        near.extend(changed);
+        near.retain(|(s, _)| !taken.contains(s));
+        if near.is_empty() || near.len() > MAX_SOURCES {
+            return None;
+        }
+        pieces.spend(near.len().saturating_mul(1000))?;
+        let open = Open { d, l, outline: outline_of(&l.vertices, outline_tol(bounds)), eps, gap, own, pieces, within };
+
+        let left = Curves::of(d, &open.own, &[])?;
+        let ends: Vec<Vec2> = region::free_ends(&left.polys, left.snap)?.into_iter().filter(|p| reach.contains(*p)).collect();
+        pieces.spend(near.len().saturating_mul(ends.len()))?;
+        let mut view = ViewportBounds::new(&[]);
+        let mut touching: Vec<Handle> = Vec::new();
+        for (s, b) in &near {
+            let b = b.expand(touch);
+            let at: Vec<Vec2> = ends.iter().copied().filter(|p| b.contains(*p)).collect();
+            let Some(e) = d.entity(*s).filter(|_| !at.is_empty()) else { continue };
+            let polys = object_polys(d, e, &mut view, outline_tol(bounds), bounds);
+            pieces.spend(polys.iter().map(Vec::len).sum::<usize>().saturating_mul(at.len()))?;
+            if polys.iter().flat_map(|p| p.windows(2)).any(|w| at.iter().any(|p| on_outline(w, *p, touch))) {
+                touching.push(*s);
+            }
+        }
+        let first = (!touching.is_empty()).then(|| open.around(&touching).or_else(|| open.rest(&touching))).flatten();
+        first.or_else(|| {
+            let all: Vec<Handle> = near.iter().map(|(s, _)| *s).collect();
+            (all.len() > touching.len()).then(|| open.around(&all)).flatten()
+        })
+    }
+
+    /// The objects in `b` that can close a loop and that the command left as they were, in the space
+    /// of `handle`; `None` when more than [`MAX_SOURCES`] objects are there. Read from the index of
+    /// the drawing before the command, which the pick that started it has usually built. Without one,
+    /// the first hatch reads the boxes of the space once, which takes a fraction of the time an index
+    /// does; an index is built for a second.
+    fn unchanged(&self, handle: Handle, b: &Bounds2) -> Option<Vec<(Handle, Bounds2)>> {
+        let space = self.after.space_of(handle)?;
+        let Some(store) = self.before.space(&space) else { return Some(Vec::new()) };
+        let stays = |e: &Entity| !changed(self.before, self.after, e.handle) && self.after.entity(e.handle).is_some_and(|e| self.after.is_visible(e));
+        let cached = crate::spatial::cached_index(self.before, &space);
+        let index = cached.or_else(|| self.scanned.replace(true).then(|| crate::spatial::index(self.before, &space)).flatten());
+        let Some(ix) = index else {
+            let boxed = store.iter().filter(|e| closes(e)).map(|e| (e, entity_bounds(self.before, e, 0)));
+            let found = boxed.filter(|(e, o)| o.intersects(b) && stays(e)).map(|(e, o)| (e.handle, o));
+            return Some(found.take(MAX_SOURCES + 1).collect());
+        };
+        let found = ix.query_at_most(b, false, MAX_SOURCES)??;
+        let entities = found.into_iter().filter_map(|i| ix.entity(i).map(|e| (e, ix.bounds(i))));
+        Some(entities.filter(|(e, _)| closes(e) && stays(e)).map(|(e, o)| (e.handle, o)).collect())
+    }
+}
+
+/// Whether `e` is a curve that can close the boundary of a hatch the command left open.
+fn closes(e: &Entity) -> bool {
+    matches!(
+        e.kind,
+        EntityKind::Line(_)
+            | EntityKind::Arc(_)
+            | EntityKind::Circle(_)
+            | EntityKind::Ellipse(_)
+            | EntityKind::LwPolyline(_)
+            | EntityKind::Polyline3d(_)
+            | EntityKind::Spline(_)
+    )
+}
+
+/// How many shapes that are no part of the boundary are set aside to find the loop around them.
+const MAX_ASIDE: usize = 8;
+/// How many parts of the old loop are tried, from the largest down.
+const MAX_PARTS: usize = 16;
+
+/// A loop whose boundary the command left open ([`Lazy::close`]).
+struct Open<'a> {
+    d: &'a Drawing,
+    l: &'a HatchLoop,
+    outline: Vec<Vec2>,
+    eps: f64,
+    gap: f64,
+    /// Its own objects that are left.
+    own: Vec<Handle>,
+    pieces: &'a Pieces,
+    within: Option<f64>,
+}
+
+impl Open<'_> {
+    /// Its own curves and those of `with`. Each has a vertex where an end of the other lies on it: two
+    /// that run along one another don't cross there, and the trace would not pass from one to the other.
+    fn curves(&self, with: &[Handle]) -> Option<Curves> {
+        let pool: Vec<Handle> = self.own.iter().chain(with).copied().collect();
+        let mut c = Curves::of(self.d, &pool, &[])?;
+        let n = c.owners.iter().take_while(|o| self.own.contains(o)).count();
+        let snap = c.snap;
+        let (own, others) = c.polys.split_at_mut_checked(n)?;
+        let ends = |polys: &[Vec<Vec2>]| -> Vec<Vec2> { polys.iter().flat_map(|p| [p.first(), p.last()]).flatten().copied().collect() };
+        let (own_ends, other_ends) = (ends(own), ends(others));
+        for (polys, ends) in [(own, other_ends), (others, own_ends)] {
+            self.pieces.spend(polys.iter().map(Vec::len).sum::<usize>().saturating_mul(ends.len()))?;
+            polys.iter_mut().for_each(|p| split_at(p, &ends, snap));
+        }
+        Some(c)
+    }
+
+    /// The face around `q`, and the objects on it.
+    fn face(&self, c: &Curves, q: Vec2) -> Option<(HatchLoop, Vec<Vec2>)> {
+        let (pts, edges) = region::enclosing_loop_edges_gap(&c.polys, q, c.snap, self.gap)?;
+        let (pts, edges) = without_spurs(&pts, &edges);
+        if pts.len() < 3 {
+            return None;
+        }
+        let mut sources: Vec<Handle> = edges.iter().flatten().filter_map(|&i| c.owners.get(i).copied()).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        Some((HatchLoop { vertices: c.with_arcs(&pts, &edges), sources, ..self.l.clone() }, pts))
+    }
+
+    /// Whether one of the old objects, or a piece the command made, lies on `l`.
+    fn uses_old(&self, l: &HatchLoop) -> bool {
+        l.sources.iter().any(|s| self.own.contains(s) || self.pieces.list.iter().any(|p| p.added && p.handle == *s))
+    }
+
+    /// The smallest loop around the old one's inside point that an old object lies on. A shape
+    /// around that point that is no part of the boundary is set aside.
+    fn around(&self, with: &[Handle]) -> Option<HatchLoop> {
+        let q = region::interior_point(&self.outline)?;
+        let mut with = with.to_vec();
+        for _ in 0..=MAX_ASIDE {
+            let (found, pts) = self.face(&self.curves(&with)?, q)?;
+            if self.uses_old(&found) {
+                return self.within.is_none_or(|w| shoelace(&pts).abs() < w * (1.0 - 1e-6)).then_some(found);
+            }
+            let n = with.len();
+            with.retain(|s| !found.sources.contains(s));
+            if with.len() == n {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The largest part of the old loop that is still enclosed, when a cut took its inside point away.
+    fn rest(&self, with: &[Handle]) -> Option<HatchLoop> {
+        let c = self.curves(with)?;
+        self.pieces.spend(c.polys.iter().map(Vec::len).sum::<usize>().saturating_mul(2).saturating_mul(self.outline.len()))?;
+        let area = |pts: &[Vec2]| shoelace(pts).abs();
+        let most = area(&self.outline) * (1.0 + 1e-6);
+        let inside = |p: &Vec2| point_in_polygon(&self.outline, *p) || on_outline(&self.outline, *p, self.eps);
+        let mut parts = region::faces(&c.polys, c.snap);
+        parts.retain(|f| area(&f.outer) <= most && f.outer.iter().all(inside));
+        parts.sort_by(|a, b| area(&b.outer).total_cmp(&area(&a.outer)));
+        parts.iter().take(MAX_PARTS).find_map(|f| {
+            let q = f.interior_point().filter(|q| point_in_polygon(&self.outline, *q))?;
+            self.face(&c, q).map(|(l, _)| l).filter(|l| self.uses_old(l))
+        })
+    }
+}
+
+/// Give the polyline `poly` a vertex at each of `at` that lies on it, within `tol`.
+fn split_at(poly: &mut Vec<Vec2>, at: &[Vec2], tol: f64) {
+    let mut out: Vec<Vec2> = Vec::with_capacity(poly.len());
+    for w in poly.windows(2) {
+        let [a, b] = w else { continue };
+        out.push(*a);
+        let mut on: Vec<Vec2> = at.iter().copied().filter(|p| !p.near(*a, tol) && !p.near(*b, tol) && on_outline(w, *p, tol)).collect();
+        on.sort_by(|p, q| p.dist(*a).total_cmp(&q.dist(*a)));
+        out.extend(on);
+    }
+    out.extend(poly.last());
+    *poly = out;
+}
+
+/// The closed loop `pts` (`edges`: what each edge comes from) without the open ends it runs out
+/// along and back.
+fn without_spurs(pts: &[Vec2], edges: &[Option<usize>]) -> (Vec<Vec2>, Vec<Option<usize>>) {
+    let mut out: std::collections::VecDeque<(Vec2, Option<usize>)> = std::collections::VecDeque::with_capacity(pts.len());
+    for (&p, &e) in pts.iter().zip(edges) {
+        if out.len().checked_sub(2).and_then(|i| out.get(i)).is_some_and(|(q, _)| *q == p) {
+            out.truncate(out.len().saturating_sub(2));
+        }
+        out.push_back((p, e));
+    }
+    // The same where the loop starts.
+    while out.len() >= 3 {
+        let at = |i: usize| out.get(i).map(|(p, _)| *p);
+        if at(0) == at(out.len() - 2) {
+            out.truncate(out.len() - 2);
+        } else if at(1) == at(out.len() - 1) {
+            out.pop_front();
+            out.pop_back();
+        } else {
+            break;
+        }
+    }
+    out.into_iter().unzip()
 }
 
 impl Pieces {
     fn of(before: &Drawing, d: &Drawing, store: &EntityStore) -> Self {
         let everywhere = Bounds2 { min: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), max: Vec2::new(f64::INFINITY, f64::INFINITY) };
+        // A chunk the two drawings share holds nothing the command touched, and looking up each of
+        // its objects in both is most of the time in a large drawing.
+        let kept: HashSet<usize> = crate::assoc::assoc_stores(before).flat_map(|st| st.chunk_slices().map(|(key, _)| key)).collect();
         let mut list: Vec<Piece> = store
-            .iter()
+            .chunk_slices()
+            .filter(|(key, _)| !kept.contains(key))
+            .flat_map(|(_, items)| items)
             .filter(|e| !matches!(e.kind, EntityKind::Hatch(_) | EntityKind::Text(_) | EntityKind::MText(_) | EntityKind::Dimension(_)))
             .filter_map(|e| {
                 let added = before.entity(e.handle).is_none();
@@ -208,6 +435,12 @@ impl Pieces {
         list.sort_by(|a, b| a.bounds.min.x.total_cmp(&b.bounds.min.x));
         let widest = list.iter().fold(0.0, |w: f64, p| w.max(p.bounds.width()));
         Pieces { list, widest, budget: Cell::new(MAX_COMPARED) }
+    }
+
+    /// Take `n` from the comparisons left; `None` when there are not so many.
+    fn spend(&self, n: usize) -> Option<()> {
+        self.budget.set(self.budget.get().checked_sub(n)?);
+        Some(())
     }
 
     /// Whether the command added any object.
@@ -277,7 +510,7 @@ impl<'a> Near<'a> {
         let inside: Vec<Handle> = self.all.iter().filter(|p| reach.contains_box(&p.bounds)).map(|p| p.handle).collect();
         let curves = Curves::of(d, &inside, &[])?;
         let compared = curves.polys.iter().map(Vec::len).sum::<usize>().saturating_mul(2).saturating_mul(self.outline.len());
-        self.pieces.budget.set(self.pieces.budget.get().checked_sub(compared)?);
+        self.pieces.spend(compared)?;
         let on = |p: Vec2| on_outline(&self.outline, p, self.eps);
         let mut off: HashSet<Handle> = HashSet::new();
         for (owner, poly) in curves.owners.iter().zip(&curves.polys) {
