@@ -231,7 +231,7 @@ pub(crate) fn walltypes(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.is_empty() {
         return Err(other("No wall types: tag a wall with an edge detail first (DETAILTAG)"));
     }
-    let (layout, handle) = write_schedule(s, "walltypes", p, DEFAULT_LAYOUT, WALL_TYPES_TITLE, &|at| wall_type_table(&rows, at))?;
+    let (layout, handle) = write_schedule(s, "walltypes", p, DEFAULT_LAYOUT, WALL_TYPES_TITLE, &|at| wall_type_table(&rows, at), None)?;
     let message = format!("{WALL_TYPES_TITLE} on \"{layout}\": {} type{}.", rows.len(), if rows.len() == 1 { "" } else { "s" });
     let rows: Vec<Value> = rows
         .iter()

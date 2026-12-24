@@ -64,6 +64,7 @@ mod layerhatch;
 mod legend;
 mod levellinecmd;
 mod linkcmds;
+mod longtable;
 pub mod maintain;
 mod makeview;
 mod newviews;
