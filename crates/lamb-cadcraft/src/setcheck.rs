@@ -7,7 +7,7 @@
 //! 1. `notOnSheet`: a placed plan, a drawn placed elevation or section, or an assigned detail that no
 //!    sheet shows;
 //! 2. `lostView`: a set sheet's viewport whose view is gone or not placed; `emptySheet`: a set sheet
-//!    with no viewport and no table;
+//!    with nothing on it but its generated border and title strip;
 //! 3. `noReference`: a section mark, elevation mark or detail bubble on a set sheet whose view is on
 //!    no sheet. An enlarged area's box exists only with the sheet it names, so it always has one;
 //! 4. `outOfDate`: a table SHEETSET writes that does not read as SHEETSET would write it now, or that
@@ -37,7 +37,7 @@ use crate::project::DrawingProject;
 use crate::schema::{LambDocument, read_document, read_entity_data, view_block_name};
 use crate::sheets::{is_enlarged, numbered_viewports, sheet_refs, view_drawn, view_placed};
 use crate::sheetset::{LIST_SHEET, LIST_TITLE, list_table, proposed_by_view, set_sheets};
-use crate::titleblock::{NOTES_TITLE, notes_table};
+use crate::titleblock::{NOTES_TITLE, frame_of, notes_table};
 use crate::{bom, detailsheets, floorareas, longtable, rooms, schedule, walltypes};
 
 /// The most findings of one kind on one sheet or view that get a line each.
@@ -152,9 +152,9 @@ impl<'a> Checker<'a> {
             let mut filled = false;
             for e in layout.entities.iter() {
                 match &e.kind {
-                    EntityKind::Table(_) => filled = true,
                     // Id 1 is the paper itself.
-                    EntityKind::Viewport(vp) if vp.id != 1 => {
+                    EntityKind::Viewport(vp) if vp.id == 1 => {}
+                    EntityKind::Viewport(_) => {
                         filled = true;
                         let Some(view) = read_entity_data(&e.common).ok().and_then(|x| x.assembly_of.or(x.view_id)) else { continue };
                         if view_placed(&self.doc, view) {
@@ -167,7 +167,7 @@ impl<'a> Checker<'a> {
                         };
                         self.add("lostView", Some(sheet.clone()), Some(view), text, "viewports show a view that is gone or not placed");
                     }
-                    _ => {}
+                    _ => filled |= frame_of(e).is_none(),
                 }
             }
             if !filled {
@@ -517,6 +517,33 @@ mod tests {
         assert_eq!(of(&mut s, "emptySheet")?, one(Some("A109"), None, "A109 has no viewport and no table"));
         s.doc_mut()?.layouts.retain(|l| l.name != "A109");
         assert_eq!(message(&mut s)?, COMPLETE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sheet_with_only_plain_drafting_on_it_is_not_empty() -> R {
+        let (mut s, ..) = house()?;
+        for (name, tab) in [("A109", 90), ("C-100", 91)] {
+            s.doc_mut()?.layouts.push(Layout::new(name, tab));
+        }
+        let d = s.doc_mut()?;
+        let mut lines = Vec::new();
+        for y in [10.0, 20.0] {
+            let line = cadcraft_doc::Line { a: cadcraft_geom::Vec3::new(0.0, y, 0.0), b: cadcraft_geom::Vec3::new(90.0, y, 0.0) };
+            lines.push(d.add(&Space::Paper("C-100".into()), cadcraft_doc::Common::default(), EntityKind::Line(line))?);
+        }
+        // Any recorded command runs the observers, which draw both borders.
+        s.execute("sheetset", &json!({}))?;
+        for name in ["A109", "C-100"] {
+            let l = s.doc()?.layout(name).ok_or("no sheet")?;
+            assert_eq!(l.entities.iter().filter(|e| frame_of(e).is_some()).count(), 1, "{name} has its border");
+        }
+        let bare = |name: &str| (Some(name.to_owned()), None, format!("{name} has no viewport and no table"));
+        assert_eq!(of(&mut s, "emptySheet")?, [bare("A109")]);
+        for h in lines {
+            s.doc_mut()?.remove_entity(h);
+        }
+        assert_eq!(of(&mut s, "emptySheet")?, [bare("A109"), bare("C-100")]);
         Ok(())
     }
 

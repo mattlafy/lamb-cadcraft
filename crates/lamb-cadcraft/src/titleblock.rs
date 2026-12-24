@@ -317,7 +317,8 @@ fn insert_of(w: &Wanted) -> Insert {
     }
 }
 
-fn frame_of(e: &Entity) -> Option<&Insert> {
+/// The insert of a sheet's generated border and title strip, when `e` is one.
+pub(crate) fn frame_of(e: &Entity) -> Option<&Insert> {
     match &e.kind {
         EntityKind::Insert(i) if i.block.to_ascii_uppercase().starts_with(FRAME_PREFIX) => Some(i),
         _ => None,
