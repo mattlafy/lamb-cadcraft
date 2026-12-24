@@ -7,7 +7,8 @@
 //!   is drawn in it in global X and Y, round the building's outline [`crate::annotations`] keeps there.
 //! - `newsectionline` / `newelevationline {name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}` (`nsl`,
 //!   `nel`): a vertical view placed on a straight cut line in the host view; a floating host plan
-//!   is placed first, in the same undo step ([`crate::viewlife::place_floating_plan`]).
+//!   is placed first, in the same undo step ([`crate::viewlife::place_floating_plan`]). A site plan is
+//!   refused as host: it stands on no level.
 //! - `editview {viewId?}`: edit inside the view's block; no `viewId` returns to Model.
 //! - `newsheet {name, viewIds?, assemblyIds?}` (`nsh`): a paper layout with one viewport per view
 //!   (default every view, when neither list is given), then one per plan in `assemblyIds` showing
@@ -277,6 +278,9 @@ fn newdetail(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Why a section or elevation line is refused in a site plan.
+const SITE_HOST: &str = "A site plan stands on no level: draw the line in a floor plan";
+
 fn new_vertical(s: &mut Session, p: &Value, cmd: &str, intent: VerticalIntent) -> Result<Value> {
     let name = str_param(cmd, p, "name")?.to_owned();
     let host = p.get("hostViewId").and_then(id_value).ok_or_else(|| bad(cmd, "`hostViewId` is required"))?;
@@ -286,6 +290,7 @@ fn new_vertical(s: &mut Session, p: &Value, cmd: &str, intent: VerticalIntent) -
     let doc = read_document(s.doc()?).map_err(other)?;
     let host_view = doc.views.iter().find(|v| v.id() == host).ok_or_else(|| other("No such host view"))?;
     match host_view {
+        AnyView::Plan(_) if doc.is_site_plan(host) => return Err(other(SITE_HOST)),
         AnyView::Vertical(v) if v.placement.is_none() => return Err(other("Host vertical view must be placed")),
         // A floating plan host is placed first, in this command's undo step (LAMB T507).
         AnyView::Plan(PlanView { placement: None, .. }) => {
@@ -646,11 +651,15 @@ impl Interactive for NewVertical {
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         self.host = edited_view(s);
-        if self.host.is_none() {
+        let Some(host) = self.host else {
             s.echo("Edit a plan or section first (EDITVIEW).");
             return Ok(Step::Done);
+        };
+        if read_document(s.doc()?).map_err(other)?.is_site_plan(host) {
+            s.echo(SITE_HOST);
+            return Ok(Step::Done);
         }
-        self.one_click = self.host.is_some_and(|h| newviews::is_placed_vertical(s, h));
+        self.one_click = newviews::is_placed_vertical(s, host);
         // The command stays in the view it was started in, so it does not promise to open the new one.
         s.echo(if self.intent == VerticalIntent::Elevation {
             "NEWELEVATIONLINE: draw where the building is looked at from; an elevation to draw in is added to the views."
@@ -1611,6 +1620,28 @@ mod tests {
         assert_eq!(*host_view_id, plan);
         assert_eq!(cut_line, &line2(Point2 { x: 0.0, y: 0.0 }, Point2 { x: 5000.0, y: 1000.0 }));
         assert_eq!(space(&s)?, Space::Block(view_block_name(plan)), "stays in the host");
+        Ok(())
+    }
+
+    #[test]
+    fn a_site_plan_refuses_section_and_elevation_lines_typed_and_interactive() -> R {
+        let mut s = session()?;
+        let r = s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?;
+        let site = r.get("viewId").and_then(id_value).ok_or("no id")?;
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
+        let undo = s.state()?.undo.len();
+        for cmd in ["newsectionline", "newelevationline"] {
+            let p = json!({ "name": "A-A", "hostViewId": site.0, "cutFrom": {"x": 0, "y": 0}, "cutTo": {"x": 5000, "y": 1000} });
+            let e = s.execute(cmd, &p).err().ok_or("accepted")?;
+            assert!(e.to_string().contains(SITE_HOST), "{e}");
+            s.log.clear();
+            s.start(cmd)?;
+            assert!(s.running.is_none(), "{cmd} refused at once");
+            assert!(s.log.iter().any(|l| l == SITE_HOST), "{:?}", s.log);
+        }
+        let doc = read_document(s.doc()?)?;
+        assert_eq!((s.state()?.undo.len(), doc.views.len()), (undo, 1));
+        assert!(doc.is_site_plan(site));
         Ok(())
     }
 

@@ -5,13 +5,14 @@
 //!
 //! - `duplicateview {viewId?, name?}` (no alias: `dv` is DVIEW's): every entity of the view's block copied verbatim
 //!   (`Common` and `EntityKind` cloned, so `ext["LAMB"]` — role, AI origin, corner tags — rides
-//!   along) into a new **unplaced** view of the same kind; no links copied. Returns
-//!   `{viewId, entities}`.
+//!   along) into a new **unplaced** view of the same kind; no links copied. A site plan's copy is a
+//!   site plan. Returns `{viewId, entities}`.
 //! - `placeview {viewId, kind:"plan", levelId, cutElevation, transform}` |
 //!   `{viewId, kind:"vertical", cutLine, hostViewId, transform, intent?}`: placing a floating view
 //!   as the other kind converts it. Interactively (LAMB T506, alias `pv`): name, `Place it as
 //!   [Plan/Section/Elevation]`, then a level, cut height and base/target point pairs (translation
 //!   and rotation, no scale), or a cut line clicked in a placed plan plus a base point's elevation.
+//!   A site plan placed is an ordinary view from then on, unplaced again or not.
 //! - `unplaceview {viewId?}`: back to floating, dropping every link with an end on one of the
 //!   view's entities. Returns `{droppedLinks}`.
 //! - `level {mode:"create", name, floorElevationMm, order?}` | `{mode:"rename", levelId, name}` |
@@ -89,10 +90,16 @@ pub(crate) fn duplicateview(s: &mut Session, p: &Value) -> Result<Value> {
         AnyView::Vertical(v) => AnyView::Vertical(VerticalView { id: Id(0), name, intent: v.intent, entities: Vec::new(), placement: None }),
         AnyView::Detail(_) => return Err(other("DUPLICATEVIEW does not support detail views")),
     };
+    let site = doc.is_site_plan(id);
     let copies: Vec<(Common, EntityKind)> =
         s.doc()?.block(&view_block_name(id)).map(|b| b.entities.iter().map(|e| (e.common.clone(), e.kind.clone())).collect()).unwrap_or_default();
     let d = s.doc_mut()?;
     let new_id = create_view(d, view).map_err(other)?;
+    if site {
+        let mut doc = read_document(d).map_err(other)?;
+        doc.site_plans.push(new_id);
+        write_document(d, &doc).map_err(other)?;
+    }
     let space = Space::Block(view_block_name(new_id));
     for (common, kind) in copies.iter().cloned() {
         d.add(&space, common, kind).map_err(other)?;
@@ -163,6 +170,7 @@ pub(crate) fn placeview(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(CMD, "`kind` must be \"plan\" or \"vertical\"")),
     };
     doc.views[idx] = new_view;
+    doc.site_plans.retain(|v| *v != id);
     write_document(s.doc_mut()?, &doc).map_err(other)?;
     Ok(Value::Null)
 }
@@ -968,6 +976,58 @@ mod tests {
         let e = s.execute("duplicateview", &json!({ "viewId": 999_999 })).err().ok_or("accepted")?;
         assert!(e.to_string().contains("No such view"), "{e}");
         assert_eq!(undo_len(&s)?, n);
+        Ok(())
+    }
+
+    #[test]
+    fn a_duplicated_site_plan_is_a_site_plan_with_the_outline_and_its_own_sheet() -> E<()> {
+        let (mut s, _) = crate::sheetset::tests::set()?;
+        let site = Id(s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
+        s.execute("pline", &json!({ "vertices": [[-6000, 2000], [24000, 2000], [24000, 42000], [-6000, 42000]], "closed": true }))?;
+        s.execute("editview", &json!({}))?;
+        let before = read_document(s.doc()?)?;
+        let n = undo_len(&s)?;
+        let copy = Id(s.execute("duplicateview", &json!({ "viewId": site.0 }))?["viewId"].as_u64().ok_or("no id")?);
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        let doc = read_document(s.doc()?)?;
+        assert!(doc.is_site_plan(site) && doc.is_site_plan(copy));
+        let outline = |s: &Session, v: Id| -> E<Vec<EntityKind>> {
+            let b = s.doc()?.block(&crate::schema::annotation_block_name(v)).ok_or("no outline")?;
+            Ok(b.entities.iter().map(|e| e.kind.clone()).collect())
+        };
+        assert!(!outline(&s, copy)?.is_empty());
+        assert_eq!(outline(&s, copy)?, outline(&s, site)?);
+
+        s.undo()?;
+        let doc = read_document(s.doc()?)?;
+        assert_eq!((doc.views.len(), &doc.site_plans), (before.views.len(), &before.site_plans), "view and entry gone");
+        s.redo()?;
+        let r = s.execute("sheetset", &json!({}))?;
+        let sheets = r["sheets"].as_array().ok_or("no sheets")?;
+        for v in [site, copy] {
+            let on = |x: &&Value| x["viewIds"].as_array().is_some_and(|l| l.contains(&json!(v.0)));
+            assert_eq!(sheets.iter().filter(on).count(), 1, "{r}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_site_plan_placed_and_unplaced_is_an_ordinary_floating_plan() -> E<()> {
+        let (mut s, _, _) = floating_and_placed()?;
+        let site = Id(s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?["viewId"].as_u64().ok_or("no id")?);
+        let level = read_document(s.doc()?)?.levels.first().ok_or("no level")?.id;
+        let n = undo_len(&s)?;
+        let t = json!({ "originX": 0, "originY": 0, "rotation": 0 });
+        s.execute("placeview", &json!({ "viewId": site.0, "kind": "plan", "levelId": level.0, "cutElevation": 1200, "transform": t }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        s.undo()?;
+        assert!(read_document(s.doc()?)?.is_site_plan(site), "undo gives the site plan back");
+        s.redo()?;
+        s.execute("unplaceview", &json!({ "viewId": site.0 }))?;
+        let doc = read_document(s.doc()?)?;
+        assert!(view_by_id(&s, site)?.placement().is_none());
+        assert!(!doc.is_site_plan(site) && doc.site_plans.is_empty());
         Ok(())
     }
 
