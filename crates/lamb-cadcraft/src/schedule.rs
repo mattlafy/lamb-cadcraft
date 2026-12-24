@@ -35,7 +35,9 @@
 //! Sill | Jamb detail`, titled `Opening Schedule`) on layout `layout` (default `A602`, its sheet in
 //! the set ([`crate::sheetset`]), created without viewports when absent) at paper point `at` (default
 //! where a table of that title already stands, else the top-left corner of the sheet's usable area).
-//! A table on that layout with that title is replaced; one undo step. No openings is refused,
+//! A table on that layout with that title is replaced; one undo step. On `A602` a table too long for
+//! the sheet continues in further parts and sheets ([`crate::longtable`], LAMB T799), and `layout`
+//! and `handle` are part 1's; on any other layout it is one table. No openings is refused,
 //! nothing changed. Returns `{layout, handle, rows: [{mark, type, level, width, height, sill,
 //! jambDetail}], message}`.
 
@@ -60,9 +62,10 @@ use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, DrawingLayer, Id, Placement, VerticalIntent};
 use serde_json::{Value, json};
 
-use crate::bom::{self, Refreshed};
+use crate::bom;
 use crate::commands::{bad, name_input, other, point_param};
 use crate::detailtags::{graph_and_sides, resolve_view_openings, tags_in, wall_params};
+use crate::longtable::{self, Glued, SheetChange};
 use crate::project::DrawingProject;
 use crate::schema::view_block_name;
 use crate::views::internal_layer;
@@ -576,13 +579,14 @@ pub fn opening_table(rows: &[OpeningRow], at: Point2) -> Table {
     bom::schedule_table(OPENING_TITLE, &HEADER, &COL_WIDTHS, &rows, at)
 }
 
-/// Refreshes the Opening Schedule on its set sheet from [`opening_rows`]; no rows touches nothing.
-pub(crate) fn refresh_opening_schedule(d: &mut Drawing) -> Result<Option<Refreshed>> {
+/// Refreshes the Opening Schedule on its set sheet, and those it continues on, from
+/// [`opening_rows`]; no rows touches nothing.
+pub(crate) fn refresh_opening_schedule(d: &mut Drawing) -> Result<Vec<SheetChange>> {
     let rows = opening_rows(d);
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    bom::refresh_table(d, DEFAULT_LAYOUT, OPENING_TITLE, None, &|at| opening_table(&rows, at))
+    longtable::refresh(d, DEFAULT_LAYOUT, OPENING_TITLE, None, &|at| opening_table(&rows, at), |_| false)
 }
 
 /// The handle of the opening schedule on `layout`, and its table.
@@ -601,8 +605,9 @@ pub(crate) fn titled_on(d: &Drawing, layout: &str, title: &str) -> Option<(Handl
 
 /// A schedule command's `{layout?, at?}`: writes the table `make` builds, titled `title`, on
 /// `layout` (default `default_layout`) at `at` (default where it stands, else the sheet's usable
-/// top-left), replacing one of that title. One undo step, none when nothing changes. Returns the
-/// layout and the table's handle.
+/// top-left), replacing one of that title. With `split`, on `default_layout`, a table too long for
+/// the sheet continues in further parts ([`crate::longtable`]). One undo step, none when nothing
+/// changes. Returns the layout and the table's handle, part 1's.
 pub(crate) fn write_schedule(
     s: &mut Session,
     cmd: &str,
@@ -610,6 +615,7 @@ pub(crate) fn write_schedule(
     default_layout: &str,
     title: &str,
     make: &dyn Fn(Point2) -> Table,
+    split: Option<Glued>,
 ) -> Result<(String, Handle)> {
     let layout = match p.get("layout").filter(|v| !v.is_null()) {
         None => default_layout.to_owned(),
@@ -621,7 +627,10 @@ pub(crate) fn write_schedule(
     };
     // Build on a copy and assign it back once: one undo step, and none when nothing changes.
     let mut d = s.doc()?.clone();
-    let mut changed = bom::refresh_table(&mut d, &layout, title, None, make)?.is_some();
+    let mut changed = match split.filter(|_| layout == default_layout) {
+        Some(glued) => !longtable::refresh(&mut d, &layout, title, at, make, glued)?.is_empty(),
+        None => bom::refresh_table(&mut d, &layout, title, None, make)?.is_some(),
+    };
     let (handle, table) = titled_on(&d, &layout, title).ok_or_else(|| other("The schedule was not written"))?;
     if let Some(at) = at.filter(|at| (table.insert.x, table.insert.y) != (at.x, at.y)) {
         let l = d.layouts.iter_mut().find(|l| l.name == layout).ok_or_else(|| other("The schedule's layout is gone"))?;
@@ -633,7 +642,7 @@ pub(crate) fn write_schedule(
         changed = true;
     }
     if changed {
-        *s.doc_mut()? = d;
+        longtable::commit(s, d)?;
     }
     Ok((layout, handle))
 }
@@ -643,7 +652,7 @@ pub(crate) fn openingschedule(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.is_empty() {
         return Err(other("No openings: no placed plan has a door or window spanning a wall gap"));
     }
-    let (layout, handle) = write_schedule(s, "openingschedule", p, DEFAULT_LAYOUT, OPENING_TITLE, &|at| opening_table(&rows, at))?;
+    let (layout, handle) = write_schedule(s, "openingschedule", p, DEFAULT_LAYOUT, OPENING_TITLE, &|at| opening_table(&rows, at), Some(|_| false))?;
     let message = format!("{OPENING_TITLE} on \"{layout}\": {} openings.", rows.len());
     let rows: Vec<Value> = rows
         .iter()

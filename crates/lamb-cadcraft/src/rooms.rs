@@ -22,7 +22,8 @@
 //! created without viewports when absent) at paper point `at`, placed and replaced as
 //! [`crate::schedule`]'s opening schedule is. Rows by level (floor elevation, then order; an unplaced
 //! plan's rooms last, level `—`), then number (numerically where both parse, else as text), then a
-//! `Total` row summing the known areas. One undo step; no rooms is refused, nothing changed. Returns
+//! `Total` row summing the known areas. On `A603` a table too long for the sheet continues in further
+//! parts and sheets ([`crate::longtable`], LAMB T799), the `Total` never alone in one. One undo step; no rooms is refused, nothing changed. Returns
 //! `{layout, handle, rows: [{number, name, level, area_m2}], message}`.
 
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
@@ -31,11 +32,12 @@ use lamb_core::geometry::Point2;
 use lamb_core::model::{AnyView, Id, Placement};
 use serde_json::{Value, json};
 
-use cadcraft_doc::Table;
+use cadcraft_doc::{Table, TableCell};
 
-use crate::bom::{self, Refreshed};
+use crate::bom;
 use crate::commands::{bad, edited_view, id_value, name_input, other, point_param};
 use crate::detailtags::graph_and_sides;
+use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::schedule::write_schedule;
 use crate::schema::{LambDocument, RoomRecord, read_document, write_document};
@@ -333,13 +335,19 @@ pub fn room_table(rows: &[RoomRow], at: Point2) -> Table {
     bom::schedule_table(ROOM_TITLE, &HEADER, &COL_WIDTHS, &cells, at)
 }
 
-/// Refreshes the Room Schedule on its set sheet from [`room_rows`]; no rooms touches nothing.
-pub(crate) fn refresh_room_schedule(d: &mut Drawing) -> Result<Option<Refreshed>> {
+/// Whether `row` of a room schedule is its total: every room has a level, if only `—`.
+fn is_total(row: &[TableCell]) -> bool {
+    row.get(2).is_some_and(|c| c.text.is_empty())
+}
+
+/// Refreshes the Room Schedule on its set sheet, and those it continues on, from [`room_rows`]; no
+/// rooms touches nothing.
+pub(crate) fn refresh_room_schedule(d: &mut Drawing) -> Result<Vec<SheetChange>> {
     let rows = room_rows(d);
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    bom::refresh_table(d, DEFAULT_LAYOUT, ROOM_TITLE, None, &|at| room_table(&rows, at))
+    longtable::refresh(d, DEFAULT_LAYOUT, ROOM_TITLE, None, &|at| room_table(&rows, at), is_total)
 }
 
 /// ROOMSCHEDULE `{layout?, at?}`. See the module doc.
@@ -348,7 +356,7 @@ pub(crate) fn roomschedule(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.is_empty() {
         return Err(other("No rooms: name a plan's rooms with ROOM first"));
     }
-    let (layout, handle) = write_schedule(s, "roomschedule", p, DEFAULT_LAYOUT, ROOM_TITLE, &|at| room_table(&rows, at))?;
+    let (layout, handle) = write_schedule(s, "roomschedule", p, DEFAULT_LAYOUT, ROOM_TITLE, &|at| room_table(&rows, at), Some(is_total))?;
     let message = format!("{ROOM_TITLE} on \"{layout}\": {} room{}.", rows.len(), if rows.len() == 1 { "" } else { "s" });
     let rows: Vec<Value> = rows.iter().map(|r| json!({ "number": r.number, "name": r.name, "level": r.level, "area_m2": r.area_m2 })).collect();
     Ok(json!({ "layout": layout, "handle": format!("{:X}", handle.0), "rows": rows, "message": message }))

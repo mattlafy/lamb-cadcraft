@@ -29,7 +29,10 @@
 //! The set's general notes ([`crate::titleblock`], `generalnote`) go on `A001` too, as a `General
 //! Notes` table right of the Drawing List. Below the Drawing List `A001` carries a `Legend` of the generated
 //! symbols the set uses ([`crate::legend`], LAMB T696), made, updated or removed the same way. Each table is compared with what it would become and replaced, at its own corner, only when its
-//! text differs. A table taller than the sheet is written whole and the message says it runs off.
+//! text differs. The BOM, the opening schedule and the room schedule continue in further parts and on
+//! sheets `A611`, … when longer than their sheet ([`crate::longtable`], LAMB T799), each such sheet
+//! listed and bookmarked by its first part's title and named in the message as removed once it is no
+//! longer needed. Any other table taller than the sheet is written whole and the message says it runs off.
 //! All of it is one undo step; nothing to change changes nothing.
 //!
 //! A viewport on a set sheet whose content has outgrown it is refit (LAMB T643,
@@ -95,12 +98,13 @@ use lamb_core::model::entities::LineRole;
 use lamb_core::model::{AnyView, Id, VerticalIntent};
 use serde_json::{Value, json};
 
-use crate::bom::{self, BOM_TITLE, Refreshed};
+use crate::bom::{self, Refreshed};
 use crate::commands::{bad, edited_view, id_value, name_input, other, point_param};
 use crate::detailsheets::{lay_detail_sheets, next_sheet_name};
+use crate::longtable;
 use crate::project::DrawingProject;
-use crate::rooms::{self, ROOM_TITLE, refresh_room_schedule};
-use crate::schedule::{self, OPENING_TITLE, refresh_opening_schedule};
+use crate::rooms::refresh_room_schedule;
+use crate::schedule::refresh_opening_schedule;
 use crate::schema::{LambDocument, assembly_block_name, read_document, read_entity_data, view_block_name, write_document};
 use crate::sheets::{
     DEFAULT_SHEET_PAPER, VPORT_LAYER, create_enlarged_sheet, create_packed_sheet, create_sheet, enlarged_area, enlarged_scale, ensure_vport_layer,
@@ -119,7 +123,7 @@ const ELEVATION_GROUP: &str = "elevation";
 const SECTION_GROUP: &str = "section";
 const FRAMING_GROUP: &str = "framing";
 const LIST_PREFIX: &str = "A0";
-const BOM_PREFIX: &str = "A6";
+pub(crate) const BOM_PREFIX: &str = "A6";
 const SET_PREFIXES: [&str; 7] = [LIST_PREFIX, PLAN_PREFIX, ELEVATION_PREFIX, SECTION_PREFIX, FRAMING_PREFIX, DETAIL_PREFIX, BOM_PREFIX];
 pub(crate) const LIST_SHEET: &str = "A001";
 pub(crate) const LIST_TITLE: &str = "Drawing List";
@@ -174,14 +178,14 @@ fn assembly_on_sheet(d: &Drawing, view: Id) -> bool {
 }
 
 /// Every layout's name in tab order.
-fn tab_names(d: &Drawing) -> Vec<String> {
+pub(crate) fn tab_names(d: &Drawing) -> Vec<String> {
     let mut ls: Vec<_> = d.layouts.iter().collect();
     ls.sort_by_key(|l| l.tab_order);
     ls.into_iter().map(|l| l.name.clone()).collect()
 }
 
 /// Numbers the layouts in `order` up from the lowest tab number they have now.
-fn renumber_tabs(d: &mut Drawing, order: &[String]) {
+pub(crate) fn renumber_tabs(d: &mut Drawing, order: &[String]) {
     let base = d.layouts.iter().map(|l| l.tab_order).min().unwrap_or(0);
     for (k, name) in order.iter().enumerate() {
         if let Some(l) = d.layouts.iter_mut().find(|l| l.name == *name) {
@@ -266,6 +270,24 @@ fn table_report(layout: &str, group: &str, title: &str, change: Refreshed) -> (S
         Refreshed::Updated => format!("{layout} {title} updated"),
     };
     (part, json!({ "layout": layout, "group": group, "viewIds": [] }))
+}
+
+/// Brings the BOM, the opening schedule and the room schedule up to date, a report for each sheet
+/// they were written on. Returns how many sheets they left, which `parts` names.
+fn refresh_long_tables(d: &mut Drawing, parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> Result<usize> {
+    let mut left = 0;
+    let tables = [("bom", bom::refresh_bom(d)?), ("schedule", refresh_opening_schedule(d)?), ("schedule", refresh_room_schedule(d)?)];
+    for (group, change) in tables.into_iter().flat_map(|(group, changes)| changes.into_iter().map(move |c| (group, c))) {
+        if let Some(what) = change.what {
+            let (part, sheet) = table_report(&change.layout, group, &change.title, what);
+            parts.push(part);
+            sheets.push(sheet);
+        } else {
+            parts.push(format!("{} {} removed", change.layout, change.title));
+            left += 1;
+        }
+    }
+    Ok(left)
 }
 
 /// Brings `A001` up to date — its Drawing List, General Notes and Legend, in that order — and puts
@@ -483,21 +505,7 @@ pub(crate) fn sheetset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (refit, refit_labels, unplaced) = refit_viewports(&mut d)?;
     // The BOM's row in the list needs the BOM, so the BOM goes first; set order in what is reported.
-    if let Some(change) = bom::refresh_bom(&mut d)? {
-        let (part, sheet) = table_report(bom::DEFAULT_LAYOUT, "bom", BOM_TITLE, change);
-        parts.push(part);
-        sheets.push(sheet);
-    }
-    if let Some(change) = refresh_opening_schedule(&mut d)? {
-        let (part, sheet) = table_report(schedule::DEFAULT_LAYOUT, "schedule", OPENING_TITLE, change);
-        parts.push(part);
-        sheets.push(sheet);
-    }
-    if let Some(change) = refresh_room_schedule(&mut d)? {
-        let (part, sheet) = table_report(rooms::DEFAULT_LAYOUT, "schedule", ROOM_TITLE, change);
-        parts.push(part);
-        sheets.push(sheet);
-    }
+    let left = refresh_long_tables(&mut d, &mut parts, &mut sheets)?;
     if let Some(change) = refresh_wall_types(&mut d)? {
         let (part, sheet) = table_report(walltypes::DEFAULT_LAYOUT, "schedule", WALL_TYPES_TITLE, change);
         parts.push(part);
@@ -505,14 +513,7 @@ pub(crate) fn sheetset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     refresh_cover(&mut d, &known, &mut parts, &mut sheets)?;
     let mut off_sheet: Vec<String> = Vec::new();
-    for (layout, title) in [
-        (LIST_SHEET, LIST_TITLE),
-        (LIST_SHEET, NOTES_TITLE),
-        (bom::DEFAULT_LAYOUT, BOM_TITLE),
-        (schedule::DEFAULT_LAYOUT, OPENING_TITLE),
-        (rooms::DEFAULT_LAYOUT, ROOM_TITLE),
-        (walltypes::DEFAULT_LAYOUT, WALL_TYPES_TITLE),
-    ] {
+    for (layout, title) in [(LIST_SHEET, LIST_TITLE), (LIST_SHEET, NOTES_TITLE), (walltypes::DEFAULT_LAYOUT, WALL_TYPES_TITLE)] {
         if bom::table_runs_off(&d, layout, title)? {
             off_sheet.push(format!("{layout} {title}"));
         }
@@ -521,10 +522,10 @@ pub(crate) fn sheetset(s: &mut Session, p: &Value) -> Result<Value> {
         off_sheet.push(format!("{LIST_SHEET} {}", crate::legend::LEGEND_TITLE));
     }
     let before = s.state()?.doc.clone();
-    let changed = updated > 0 || weighted > 0 || !sheets.is_empty() || !refit.is_empty();
+    let changed = updated > 0 || weighted > 0 || left > 0 || !sheets.is_empty() || !refit.is_empty();
     if changed {
         order_tabs(&mut d, &known);
-        *s.doc_mut()? = d;
+        longtable::commit(s, d)?;
     }
 
     let mut message = if parts.is_empty() { "Sheet set: nothing new to lay out".to_owned() } else { format!("Sheet set: {}", parts.join(", ")) };
@@ -1278,7 +1279,7 @@ pub(crate) mod tests {
     }
 
     /// The titles of a PDF's top-level bookmarks, in order.
-    fn bookmarks(bytes: &[u8]) -> T<Vec<String>> {
+    pub(crate) fn bookmarks(bytes: &[u8]) -> T<Vec<String>> {
         use craft_pdf::syntax::object::{Dict, String as PdfString};
         let pdf = craft_pdf::open_slice(bytes, None).map_err(|e| format!("the PDF opens: {e:?}"))?;
         let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).ok_or("a catalog")?;
@@ -1679,13 +1680,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_table_past_the_sheets_edge_is_kept_whole_and_reported() -> R {
+    fn a_bom_moved_to_the_sheets_edge_runs_on_to_the_next_sheet_and_a_list_there_is_reported() -> R {
         let (mut s, _) = stud_room()?;
         s.execute("sheetset", &json!({}))?;
         move_table(&mut s, "A601", 40.0, 10.0)?;
         let r = s.execute("sheetset", &json!({}))?;
-        assert!(r["message"].as_str().is_some_and(|m| m.ends_with("; A601 Framing BOM runs off the sheet.")), "{r}");
-        assert_eq!(body(&table(&s, "A601", "Framing BOM")?).len(), 3, "written whole");
+        let message = r["message"].as_str().unwrap_or_default();
+        assert!(message.contains("A601 Framing BOM updated, A611 Framing BOM (2)") && !message.contains("runs off"), "{r}");
+        assert_eq!(body(&table(&s, "A601", "Framing BOM")?).len(), 1, "one row where it stands");
+        assert_eq!(body(&table(&s, "A611", "Framing BOM (2)")?).len(), 2, "the rest on the next sheet");
+
+        move_table(&mut s, "A001", 40.0, 10.0)?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A001 Drawing List runs off the sheet")), "{r}");
         Ok(())
     }
 

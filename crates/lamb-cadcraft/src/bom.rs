@@ -58,7 +58,10 @@
 //! ([`crate::sheetset`]), created without viewports when absent) at
 //! paper point `at` (default the top-left corner of the sheet's
 //! [`crate::sheets::usable_area`]). A table on that
-//! layout titled `Framing BOM` is replaced; one undo step. Nothing to count is refused, nothing
+//! layout titled `Framing BOM` is replaced; one undo step. On `A601` a table too long for the sheet
+//! continues in further parts and sheets ([`crate::longtable`], LAMB T799), part 1 staying where it
+//! stands without `at`, a level's `total` rows never first in a part, and `layout` and `handle` are
+//! part 1's; on any other layout it is one table. Nothing to count is refused, nothing
 //! changed. Returns `{layout, handle, rows: [{level, item, count, eachMm, lengthMm, areaM2, view}],
 //! totals: [{level, item, count, eachMm, lengthMm, areaM2}], message}`, the message's item count
 //! summing the totals.
@@ -82,8 +85,10 @@ use serde_json::{Value, json};
 use crate::assembly::{RunAssembly, assembly_lines, corner_assembly, end_assembly, opening_assembly};
 use crate::commands::{bad, name_input, other, point_param};
 use crate::detailtags::graph_and_sides;
+use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::repeats::detail_repeats;
+use crate::schedule::titled_on;
 use crate::schema::{read_document, view_block_name};
 use crate::sheets::{sheet_page, usable_area};
 
@@ -460,7 +465,7 @@ pub(crate) fn ensure_sheet_layout(d: &mut Drawing, layout: &str) -> Result<()> {
 }
 
 /// `layout`'s sheet, by its own page or else the project's sheet paper.
-fn layout_sheet(d: &Drawing, layout: &str) -> Result<Sheet> {
+pub(crate) fn layout_sheet(d: &Drawing, layout: &str) -> Result<Sheet> {
     match cadcraft_render::sheet(d, layout) {
         Some(sheet) => Ok(sheet),
         None => Ok(Sheet::from_page(&sheet_page(&read_document(d).map_err(other)?), 1.0)),
@@ -524,13 +529,19 @@ pub(crate) fn remove_table(d: &mut Drawing, layout: &str, title: &str) -> bool {
     !old.is_empty()
 }
 
-/// Refreshes the Framing BOM on its set sheet from [`bom_rows`]; no rows touches nothing.
-pub(crate) fn refresh_bom(d: &mut Drawing) -> Result<Option<Refreshed>> {
+/// Whether `row` of a BOM table is a level's total: it names no view.
+fn is_total(row: &[TableCell]) -> bool {
+    row.first().is_some_and(|c| c.text.ends_with(" total")) && row.last().is_some_and(|c| c.text.is_empty())
+}
+
+/// Refreshes the Framing BOM on its set sheet, and those it continues on, from [`bom_rows`]; no rows
+/// touches nothing.
+pub(crate) fn refresh_bom(d: &mut Drawing) -> Result<Vec<SheetChange>> {
     let rows = bom_rows(d);
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    refresh_table(d, DEFAULT_LAYOUT, BOM_TITLE, None, &|at| bom_table(&rows, at))
+    longtable::refresh(d, DEFAULT_LAYOUT, BOM_TITLE, None, &|at| bom_table(&rows, at), is_total)
 }
 
 /// Whether the table titled `title` on `layout` reaches below the sheet's usable area.
@@ -556,8 +567,18 @@ pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Build on a copy and assign it back once: one undo step.
     let mut d = d0.clone();
-    let handle = write_table(&mut d, &layout, BOM_TITLE, at, &|at| bom_table(&rows, at))?;
-    *s.doc_mut()? = d;
+    let make = |at| bom_table(&rows, at);
+    let handle = if layout == DEFAULT_LAYOUT {
+        let at = match at {
+            Some(at) => Some(at),
+            None => longtable::corner_if_whole(&d, &layout, &make)?,
+        };
+        longtable::refresh(&mut d, &layout, BOM_TITLE, at, &make, is_total)?;
+        titled_on(&d, &layout, BOM_TITLE).ok_or_else(|| other("The BOM was not written"))?.0
+    } else {
+        write_table(&mut d, &layout, BOM_TITLE, at, &make)?
+    };
+    longtable::commit(s, d)?;
     let totals = level_totals(&rows);
     let items: usize = totals.iter().map(|t| t.count).sum();
     let message = format!("{BOM_TITLE} on \"{layout}\": {} rows, {items} items.", rows.len());
