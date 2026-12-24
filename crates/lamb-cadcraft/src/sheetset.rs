@@ -1,6 +1,7 @@
 //! SHEETSET (LAMB T627): the automatic first try at the whole drawing set. Every placed plan that
 //! no sheet shows yet gets a sheet of its own — `A101`, `A102`, … by level order, then document
-//! order. The drawn elevations and sections no sheet shows yet share new sheets, elevations `A201`,
+//! order. Before them each site plan ([`crate::schema::LambDocument::is_site_plan`], LAMB T813) with
+//! something drawn in it gets one likewise, on `A100` when that is free. The drawn elevations and sections no sheet shows yet share new sheets, elevations `A201`,
 //! … and sections `A301`, …, packed in rows in document order ([`crate::sheets::pack_verticals`],
 //! LAMB T647), so each is numbered on its sheet in that order; an undrawn one has nothing to size a
 //! viewport from and gets a sheet of its own after them. A rerun's new views go on a new sheet and
@@ -128,17 +129,21 @@ const DETAIL_PREFIX: &str = "A5";
 const ELEVATION_GROUP: &str = "elevation";
 const SECTION_GROUP: &str = "section";
 const FRAMING_GROUP: &str = "framing";
+const SITE_GROUP: &str = "site";
+/// The first site plan's sheet, ahead of the plans'.
+const SITE_SHEET: &str = "A100";
 pub(crate) const BOM_PREFIX: &str = "A6";
 pub(crate) const LIST_SHEET: &str = "A001";
 pub(crate) const LIST_TITLE: &str = "Drawing List";
 const LIST_COL_WIDTHS: [f64; 3] = [30.0, 150.0, 15.0];
 
-/// The placed plans, elevations and sections, then the placed views with an assembly block (plans
+/// The drawn site plans, the placed plans, elevations and sections, then the placed views with an assembly block (plans
 /// in level order, then verticals in document order), as (group, prefix, [(view, name)]) in set
 /// order.
 fn set_views(d: &Drawing) -> Result<Vec<(&'static str, &'static str, Vec<(Id, String)>)>> {
     let doc = read_document(d).map_err(other)?;
     let level_order = |level: Id| doc.levels.iter().find(|l| l.id == level).map_or(f64::INFINITY, |l| l.order);
+    let site = doc.views.iter().filter(|v| doc.is_site_plan(v.id()) && view_drawn(d, v.id())).map(|v| (v.id(), v.name().to_owned())).collect();
     let mut plans: Vec<(f64, Id, String)> = Vec::new();
     let (mut elevations, mut sections, mut verticals) = (Vec::new(), Vec::new(), Vec::new());
     for v in &doc.views {
@@ -162,6 +167,7 @@ fn set_views(d: &Drawing) -> Result<Vec<(&'static str, &'static str, Vec<(Id, St
     let plans: Vec<(Id, String)> = plans.into_iter().map(|(_, id, n)| (id, n)).collect();
     let framing = plans.iter().chain(&verticals).filter(|(id, _)| d.block(&assembly_block_name(*id)).is_some()).cloned().collect();
     Ok(vec![
+        (SITE_GROUP, PLAN_PREFIX, site),
         ("plan", PLAN_PREFIX, plans),
         (ELEVATION_GROUP, ELEVATION_PREFIX, elevations),
         (SECTION_GROUP, SECTION_PREFIX, sections),
@@ -356,7 +362,7 @@ fn role_lineweight(role: LineRole) -> Option<Lineweight> {
     }
 }
 
-/// Stamps each entity in the view block of a placed plan or vertical with its role's lineweight,
+/// Stamps each entity in the view block of a placed plan or vertical, or a site plan, with its role's lineweight,
 /// unless the entity or its layer has a weight chosen. Returns how many were stamped.
 fn stamp_lineweights(d: &mut Drawing) -> Result<usize> {
     let mut stamps: Vec<(Handle, Lineweight)> = Vec::new();
@@ -489,7 +495,7 @@ fn lay_views(d: &mut Drawing, sheets: &mut Vec<Value>, parts: &mut Vec<String>) 
                 already += 1;
                 continue;
             }
-            let layout = next_sheet_name(d, prefix);
+            let layout = if group == SITE_GROUP && d.layout(SITE_SHEET).is_none() { SITE_SHEET.to_owned() } else { next_sheet_name(d, prefix) };
             if framing {
                 create_sheet(d, &layout, &[], &[view]).map_err(other)?;
                 parts.push(format!("{layout} {name} framing"));
@@ -2959,5 +2965,70 @@ pub(crate) mod tests {
     fn viewports_of(s: &Session, name: &str) -> T<Vec<String>> {
         let l = s.doc()?.layout(name).ok_or("no layout")?;
         Ok(l.entities.iter().filter(|e| matches!(&e.kind, EntityKind::Viewport(v) if v.id != 1)).map(|e| e.handle.hex()).collect())
+    }
+
+    /// The entities of every block and the LAMB document's levels and links, as text by block name.
+    fn contents(s: &Session) -> T<Vec<(String, String)>> {
+        let d = s.doc()?;
+        let doc = read_document(d)?;
+        let mut out: Vec<(String, String)> =
+            d.blocks.iter().map(|(n, b)| (n.clone(), format!("{:?}", b.entities.iter().collect::<Vec<_>>()))).collect();
+        out.push(("levels and links".into(), format!("{:?} {:?}", doc.levels, doc.links)));
+        out.sort();
+        Ok(out)
+    }
+
+    #[test]
+    fn a_site_plan_with_a_lot_drawn_goes_on_a100_showing_the_lot_and_the_house() -> R {
+        let (mut s, _) = set()?;
+        let before = contents(&s)?;
+        let n = undo_len(&s)?;
+        let site = id(&s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?)?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        let after = contents(&s)?;
+        assert!(before.iter().all(|b| after.contains(b)), "every other view, the levels and the links are as they were");
+        let r = s.execute("sheetset", &json!({}))?;
+        assert!(s.doc()?.layout("A100").is_none(), "nothing drawn on it: {r}");
+        assert!(r["message"].as_str().is_some_and(|m| !m.contains("not placed")), "{r}");
+        let checks = s.execute("setcheck", &json!({}))?;
+
+        // A 30 × 40 m lot with the house's south-west corner 6 m east of its west side; the house is
+        // 5 m deep and the lot starts 2 m up it, so the outline reaches past what is drawn.
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
+        s.execute("layer.new", &json!({ "name": "LOT", "current": true }))?;
+        s.execute("pline", &json!({ "vertices": [[-6000, 2000], [24000, 2000], [24000, 42000], [-6000, 42000]], "closed": true }))?;
+        s.execute("editview", &json!({}))?;
+        let n = undo_len(&s)?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert!(laid(&r).contains(&("A100".to_owned(), "site".to_owned(), vec![site.0])), "{r}");
+        assert_eq!(tabs(&s)?[..3], ["A001", "A100", "A101"]);
+        let (vp, _) = only_viewport(&s, "A100")?;
+        assert_eq!(viewport_scale(&vp), 100.0);
+        assert!(inside_window(&s, site, &vp)?, "the whole lot");
+        assert_eq!((vp.view_center.x, vp.view_center.y), (9000.0, 21000.0), "centred on the lot and the house");
+        let rows = body(&table(&s, "A001", LIST_TITLE)?);
+        let at = rows.iter().position(|r| r[0] == "A100").ok_or("not listed")?;
+        assert_eq!((rows[at][1].as_str(), rows[at + 1][0].as_str()), ("Site Plan", "A101"));
+        assert!(!sheet_titles(&s, "A100")?.is_empty(), "a drawing title");
+
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(undo_len(&s)?, n + 1, "a second run changes nothing");
+        let m = r["message"].as_str().ok_or("no message")?;
+        assert!(m.starts_with("Sheet set: nothing new to lay out") && !m.contains("not placed"), "{m}");
+        assert_eq!(s.execute("setcheck", &json!({}))?["findings"], checks["findings"], "nothing to check on A100");
+
+        // A lot drawn wider is refit, and a second site plan takes the next free number.
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
+        s.execute("line", &json!({ "points": [[24000, 2000], [90000, 2000]] }))?;
+        let other = id(&s.execute("newplan", &json!({ "name": "Site Plan 2", "site": true }))?)?;
+        s.execute("editview", &json!({ "viewId": other.0 }))?;
+        s.execute("line", &json!({ "points": [[0, -2000], [9000, -2000]] }))?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(refit_layouts(&r), [("A100".to_owned(), 200.0)], "{r}");
+        assert!(inside_window(&s, site, &only_viewport(&s, "A100")?.0)?);
+        assert_eq!(view_sheet_ref(s.doc()?, other), Some((1, "A103".to_owned())));
+        s.execute("enlargedsheet", &json!({ "viewId": site.0, "from": {"x": 0, "y": 0}, "to": {"x": 5000, "y": 4000} }))?;
+        Ok(())
     }
 }

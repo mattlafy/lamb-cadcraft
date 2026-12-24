@@ -8,9 +8,9 @@
 //!   the from-plan's transform; then edit the new plan. In `height` mode `fromViewId` may be
 //!   omitted: identity transform, level order one past the highest.
 //! - Interactive NEWPLAN (LAMB T507, the TS app's New Plan) is the same machine:
-//!   `New plan [Offset/Height/Floating] <Offset>` from the edited placed plan, else the first placed
-//!   plan; `[Height/Floating] <Height>` with none. Plans are placed by default; `Floating` asks a
-//!   name and makes the old floating plan. Neither machine refuses for want of a placed plan.
+//!   `New plan [Offset/Height/Floating/Site] <Offset>` from the edited placed plan, else the first placed
+//!   plan; `[Height/Floating/Site] <Height>` with none. Plans are placed by default; `Floating` asks a
+//!   name and makes the old floating plan, and `Site` likewise a site plan (LAMB T813). Neither machine refuses for want of a placed plan.
 //! - `newplanline {fromVerticalViewId, localPoint:{x,y}, name?, cutHeightMm?}` (`npln`, Plan Here):
 //!   one point in a section or elevation gives a new level and plan at that point's absolute
 //!   height, with the host plan's transform; the edit space stays where it is. A floating host plan
@@ -333,10 +333,20 @@ enum Mode {
     Height,
     /// NEWPLAN only: `Enter plan name`, then a floating plan.
     Floating,
+    /// NEWPLAN only: `Enter plan name`, then a site plan.
+    Site,
 }
 
-/// NEWOFFSETPLAN / NEWPLAN: `New plan or [Offset/Height(/Floating)/Infer] <Offset>:` from a placed plan
-/// (`[Height(/Floating)/Infer] <Height>` with none), then the distance, elevation or name.
+/// `Site Plan`, or the first `Site Plan N` from 2 when a view has that name.
+fn site_plan_name(s: &Session) -> String {
+    const NAME: &str = "Site Plan";
+    let doc = read_document_of(s);
+    let taken = |n: &str| doc.as_ref().is_some_and(|d| d.views.iter().any(|v| v.name() == n));
+    std::iter::once(NAME.to_owned()).chain((2..).map(|k| format!("{NAME} {k}"))).find(|n| !taken(n)).unwrap_or_default()
+}
+
+/// NEWOFFSETPLAN / NEWPLAN: `New plan or [Offset/Height(/Floating/Site)/Infer] <Offset>:` from a placed plan
+/// (`[Height(/Floating/Site)/Infer] <Height>` with none), then the distance, elevation or name.
 struct NewOffsetPlan {
     name: &'static str,
     from: Option<Id>,
@@ -350,7 +360,7 @@ impl NewOffsetPlan {
     fn keywords(&self) -> Vec<&'static str> {
         let mut k = if self.from.is_some() { vec!["Offset", "Height"] } else { vec!["Height"] };
         if self.name == "newplan" {
-            k.push("Floating");
+            k.extend(["Floating", "Site"]);
         }
         k.push(INFER);
         k
@@ -367,13 +377,14 @@ impl Interactive for NewOffsetPlan {
             Some(Mode::Offset) => Prompt::new("Specify floor-to-floor distance", Accept::NUMBER).default(remembered(&LAST_OFFSET).to_string()),
             Some(Mode::Height) => Prompt::new("Specify absolute floor elevation", Accept::NUMBER).default(remembered(&LAST_HEIGHT).to_string()),
             Some(Mode::Floating) => Prompt::new("Enter plan name", Accept::TEXT).default(next_name(s, "Plan", is_plan_view)),
+            Some(Mode::Site) => Prompt::new("Enter plan name", Accept::TEXT).default(site_plan_name(s)),
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         // The edited placed plan, else the first one (LAMB T507: plans are placed by default).
         self.from = edited_view(s).filter(|&id| is_placed_plan(s, id)).or_else(|| first_placed_plan(s));
         if self.name == "newplan" {
-            s.echo("NEWPLAN: adds a floor plan on a new level, or a floating one.");
+            s.echo("NEWPLAN: adds a floor plan on a new level, a floating one or a site plan.");
         }
         Ok(Step::Continue)
     }
@@ -394,14 +405,16 @@ impl Interactive for NewOffsetPlan {
                 Some("Offset") => Some(Mode::Offset),
                 Some("Height") => Some(Mode::Height),
                 Some("Floating") => Some(Mode::Floating),
+                Some("Site") => Some(Mode::Site),
                 _ => return Err(other("Unrecognized mode (try O for offset or H for height)")),
             };
             return Ok(Step::Continue);
         };
-        if mode == Mode::Floating {
-            let default = next_name(s, "Plan", is_plan_view);
+        if matches!(mode, Mode::Floating | Mode::Site) {
+            let site = mode == Mode::Site;
+            let default = if site { site_plan_name(s) } else { next_name(s, "Plan", is_plan_view) };
             let Some(name) = name_input(i, &default) else { return Ok(Step::Continue) };
-            match newplan(s, &json!({ "name": name })) {
+            match newplan(s, &json!({ "name": name, "site": site })) {
                 Ok(r) => {
                     if let Some(id) = echo_created(s, "Plan", &name, &r) {
                         enter_space(s, Space::Block(view_block_name(id)))?;
@@ -624,7 +637,7 @@ mod tests {
         let loose = s.execute("newplan", &json!({ "name": "Loose" }))?["viewId"].as_u64().ok_or("no id")?;
         s.execute("editview", &json!({ "viewId": loose }))?;
         s.start("newplan")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height/Floating/Infer] <Offset>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Offset/Height/Floating/Site/Infer] <Offset>:"));
         s.input(Input::Enter)?;
         s.input(Input::Text("3000".into()))?;
         let doc = read_document(s.doc()?)?;

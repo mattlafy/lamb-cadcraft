@@ -1,8 +1,10 @@
 //! LAMB's view commands as engine `CommandSpec`s, registered once per process with
 //! `cadcraft_engine::register_command_provider(lamb_cadcraft::commands)` (FORK.md patch 4).
 //!
-//! - `newplan {name}` (`npl`): a floating plan view. Interactively NEWPLAN is the TS app's New
-//!   Plan and places by default (`New plan [Offset/Height/Floating]`) — see [`crate::newviews`].
+//! - `newplan {name, site?}` (`npl`): a floating plan view. Interactively NEWPLAN is the TS app's New
+//!   Plan and places by default (`New plan [Offset/Height/Floating/Site]`) — see [`crate::newviews`].
+//!   `site: true` makes a site plan ([`crate::schema::LambDocument::is_site_plan`], LAMB T813): the lot
+//!   is drawn in it in global X and Y, round the building's outline [`crate::annotations`] keeps there.
 //! - `newsectionline` / `newelevationline {name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}` (`nsl`,
 //!   `nel`): a vertical view placed on a straight cut line in the host view; a floating host plan
 //!   is placed first, in the same undo step ([`crate::viewlife::place_floating_plan`]).
@@ -238,7 +240,18 @@ pub(crate) fn create(s: &mut Session, view: AnyView) -> Result<Value> {
 
 pub(crate) fn newplan(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_param("newplan", p, "name")?.to_owned();
-    create(s, AnyView::Plan(PlanView { id: Id(0), name, entities: Vec::new(), placement: None }))
+    let site = match p.get("site").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad("newplan", "`site` must be true or false"))?,
+    };
+    let r = create(s, AnyView::Plan(PlanView { id: Id(0), name, entities: Vec::new(), placement: None }))?;
+    if let (true, Some(id)) = (site, r.get("viewId").and_then(id_value)) {
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d).map_err(other)?;
+        doc.site_plans.push(id);
+        write_document(d, &doc).map_err(other)?;
+    }
+    Ok(r)
 }
 
 /// NEWDETAIL: a floating detail view (`cutDirection` plan — the default — or vertical; no
@@ -931,7 +944,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_PROJECT)
             .also(ALSO_INSERT_VIEWS)
             .interactive(crate::makeview::makeview_machine),
-        CommandSpec::new("newplan", "New Plan", newplan).alias(&["npl"]).params("{name}").menu(MENU_NEW_VIEW).also(ALSO_INSERT_VIEWS).interactive(newviews::newplan_machine),
+        CommandSpec::new("newplan", "New Plan", newplan).alias(&["npl"]).params("{name, site?: true}").menu(MENU_NEW_VIEW).also(ALSO_INSERT_VIEWS).interactive(newviews::newplan_machine),
         CommandSpec::new("newoffsetplan", "New Offset Plan", newviews::newoffsetplan)
             .alias(&["np"])
             .params("{mode: \"offset\"|\"height\", fromViewId, floorToFloorMm | floorElevationMm, name?, cutHeightMm?, inferLines?}")
@@ -1481,7 +1494,7 @@ mod tests {
     fn newplan_floating_takes_the_default_name_enters_it_and_undoes() -> R {
         let mut s = session()?;
         s.start("newplan")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Height/Floating/Infer] <Height>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Height/Floating/Site/Infer] <Height>:"));
         s.input(Input::Text("f".into()))?;
         assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Enter plan name <Plan 1>:"));
         s.input(Input::Enter)?;
@@ -1495,6 +1508,28 @@ mod tests {
         s.undo()?;
         assert!(views(&s)?.is_empty(), "undo removes the plan");
         assert_eq!(space(&s)?, Space::Model, "undo leaves the removed view's block");
+        Ok(())
+    }
+
+    #[test]
+    fn newplan_site_makes_and_opens_a_site_plan_in_one_undo_step() -> R {
+        let mut s = session()?;
+        for want in ["Site Plan", "Site Plan 2"] {
+            s.start("newplan")?;
+            s.input(Input::Text("s".into()))?;
+            assert_eq!(s.current_prompt().map(|p| p.display()), Some(format!("Enter plan name <{want}>:")));
+            s.input(Input::Enter)?;
+            let v = views(&s)?;
+            let v = v.last().ok_or("no view")?;
+            assert_eq!(v.name(), want);
+            assert_eq!(space(&s)?, Space::Block(view_block_name(v.id())));
+            assert!(read_document(s.doc()?)?.is_site_plan(v.id()));
+        }
+        s.undo()?;
+        assert_eq!((views(&s)?.len(), read_document(s.doc()?)?.site_plans.len()), (1, 1), "undo removes it whole");
+        s.execute("newplan", &json!({ "name": "Loose" }))?;
+        assert_eq!(read_document(s.doc()?)?.site_plans.len(), 1);
+        assert!(s.execute("newplan", &json!({ "name": "X", "site": "yes" })).is_err());
         Ok(())
     }
 

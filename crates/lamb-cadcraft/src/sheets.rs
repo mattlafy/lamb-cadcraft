@@ -178,11 +178,12 @@ struct Overhang {
 
 /// How far `view`'s annotation block reaches past its view block under `rule`, on paper at the
 /// annotation's current size, which is what makes it independent of the scale being chosen. A
-/// detail, an empty view block or an empty annotation block has none.
+/// detail, an empty view block or an empty annotation block has none, and neither has a site plan,
+/// whose outline is in its [`content_extents`].
 fn annotation_overhang(d: &Drawing, doc: &LambDocument, view: Id, rule: ScaleRule) -> Overhang {
     let ext = d.extents(&Space::Block(view_block_name(view)));
     let ann = d.extents(&Space::Block(annotation_block_name(view)));
-    if rule != ScaleRule::Plan || ext.is_empty() || ann.is_empty() {
+    if rule != ScaleRule::Plan || ext.is_empty() || ann.is_empty() || doc.is_site_plan(view) {
         return Overhang::default();
     }
     let n = view_scale(d, doc, view);
@@ -194,12 +195,21 @@ fn annotation_overhang(d: &Drawing, doc: &LambDocument, view: Id, rule: ScaleRul
     }
 }
 
-/// `(view_center, view_height)` of a `w` × `h` viewport showing `block` at the scale `rule` picks
-/// for the room `over` leaves: centred on the block's extents plus `over` (the origin when empty),
+/// The extents of what is drawn in `view`, and in a site plan of the building's outline too: that
+/// is real geometry, so its size on paper follows the scale. Empty while nothing is drawn.
+fn content_extents(d: &Drawing, doc: &LambDocument, view: Id) -> Bounds2 {
+    let ext = d.extents(&Space::Block(view_block_name(view)));
+    if ext.is_empty() || !doc.is_site_plan(view) {
+        return ext;
+    }
+    ext.union(&d.extents(&Space::Block(annotation_block_name(view))))
+}
+
+/// `(view_center, view_height)` of a `w` × `h` viewport showing extents `ext` at the scale `rule`
+/// picks for the room `over` leaves: centred on `ext` plus `over` (the origin when empty),
 /// `view_height = h * n`.
-fn scaled_zoom(d: &Drawing, block: &str, rule: ScaleRule, plot_scale: f64, w: f64, h: f64, over: Overhang) -> (Vec2, f64) {
-    let ext = d.extents(&Space::Block(block.to_owned()));
-    let n = scale_for(&ext, rule, plot_scale, w - over.left - over.right, h - over.bottom - over.top);
+fn scaled_zoom(ext: &Bounds2, rule: ScaleRule, plot_scale: f64, w: f64, h: f64, over: Overhang) -> (Vec2, f64) {
+    let n = scale_for(ext, rule, plot_scale, w - over.left - over.right, h - over.bottom - over.top);
     if ext.is_empty() {
         return (Vec2::new(0.0, 0.0), h * n);
     }
@@ -215,10 +225,10 @@ pub fn viewport_scale(vp: &Viewport) -> f64 {
     STANDARD_SCALES.iter().copied().find(|n| ((r - n) / n).abs() <= 1e-6).unwrap_or(r)
 }
 
-/// Whether `view` exists and is placed; a detail has no placement to lose.
+/// Whether `view` exists and is placed; a detail and a site plan have no placement to lose.
 pub(crate) fn view_placed(doc: &LambDocument, view: Id) -> bool {
     doc.views.iter().find(|v| v.id() == view).is_some_and(|v| match v {
-        AnyView::Plan(p) => p.placement.is_some(),
+        AnyView::Plan(p) => p.placement.is_some() || doc.is_site_plan(view),
         AnyView::Vertical(x) => x.placement.is_some(),
         AnyView::Detail(_) => true,
     })
@@ -230,7 +240,7 @@ pub(crate) fn view_placed(doc: &LambDocument, view: Id) -> bool {
 /// view and a view no longer placed. Otherwise the content is centred at the viewport's scale if
 /// that [`fits`], else at the next larger [`STANDARD_SCALES`] denominator that does, never a
 /// smaller one; nothing fitting takes the largest, and `None` once it is already showing that.
-/// The content is the block plus, for a view, its [`annotation_overhang`].
+/// The content is the block or, for a view, its [`content_extents`] plus its [`annotation_overhang`].
 pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Result<Option<(Vec2, f64)>, SheetError> {
     const EPS: f64 = 1e-6;
     let Some(e) = d.entity(vp) else { return Ok(None) };
@@ -239,15 +249,14 @@ pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Res
     if data.enlarged {
         return Ok(None);
     }
-    let (view, block, over) = match (data.assembly_of, data.view_id) {
-        (Some(plan), _) => (plan, assembly_block_name(plan), Overhang::default()),
+    let (view, ext, over) = match (data.assembly_of, data.view_id) {
+        (Some(plan), _) => (plan, d.extents(&Space::Block(assembly_block_name(plan))), Overhang::default()),
         (None, Some(v)) => {
             let rule = doc.views.iter().find(|x| x.id() == v).map_or(ScaleRule::Plan, rule_of);
-            (v, view_block_name(v), annotation_overhang(d, doc, v, rule))
+            (v, content_extents(d, doc, v), annotation_overhang(d, doc, v, rule))
         }
         (None, None) => return Ok(None),
     };
-    let ext = d.extents(&Space::Block(block));
     if !view_placed(doc, view) || ext.is_empty() || !(ext.width().is_finite() && ext.height().is_finite()) {
         return Ok(None);
     }
@@ -341,7 +350,8 @@ pub fn set_viewport_view(d: &mut Drawing, vp: Handle, view: Option<Id>) -> Resul
             port.frozen_layers = frozen;
             let rule = doc.views.iter().find(|x| x.id() == v).map_or(ScaleRule::Plan, rule_of);
             let over = annotation_overhang(d, &doc, v, rule);
-            (port.view_center, port.view_height) = scaled_zoom(d, &block, rule, doc.defaults.plot_scale, port.width, port.height, over);
+            (port.view_center, port.view_height) =
+                scaled_zoom(&content_extents(d, &doc, v), rule, doc.defaults.plot_scale, port.width, port.height, over);
         }
         None => port.frozen_layers.retain(|l| !is_view_layer(l)),
     }
@@ -533,10 +543,10 @@ pub(crate) fn pack_verticals(d: &Drawing, views: &[Id]) -> Result<Vec<Vec<(Id, P
     let sized: Vec<(Id, f64, f64, Vec2, f64)> = views
         .iter()
         .map(|v| {
-            let block = view_block_name(*v);
+            let ext = content_extents(d, &doc, *v);
             let over = annotation_overhang(d, &doc, *v, ScaleRule::Plan);
-            let (_, w, h) = vertical_viewport(&d.extents(&Space::Block(block.clone())), over, plot_scale, &area);
-            let (view_center, view_height) = scaled_zoom(d, &block, ScaleRule::Plan, plot_scale, w, h, over);
+            let (_, w, h) = vertical_viewport(&ext, over, plot_scale, &area);
+            let (view_center, view_height) = scaled_zoom(&ext, ScaleRule::Plan, plot_scale, w, h, over);
             (*v, w, h, view_center, view_height)
         })
         .collect();
@@ -741,10 +751,11 @@ pub fn create_sheet(d: &mut Drawing, name: &str, views: &[Id], assemblies: &[Id]
         let center = Vec2::new(area.min.x + cell.x * (c as f64 + 0.5), area.max.y - cell.y * (r as f64 + 0.5));
         let rule = dt.view_id.and_then(|v| doc.views.iter().find(|x| x.id() == v)).map_or(ScaleRule::Plan, rule_of);
         let over = dt.view_id.map_or_else(Overhang::default, |v| annotation_overhang(d, &doc, v, rule));
-        let (view_center, mut view_height) = scaled_zoom(d, block, rule, plot_scale, w, h, over);
+        let ext = dt.view_id.map_or_else(|| d.extents(&Space::Block(block.clone())), |v| content_extents(d, &doc, v));
+        let (view_center, mut view_height) = scaled_zoom(&ext, rule, plot_scale, w, h, over);
         if let Some(p) = plan {
             // The view's own scale, unless the assembly block needs a smaller one to fit.
-            view_height = view_height.max(scaled_zoom(d, &view_block_name(*p), ScaleRule::Plan, plot_scale, w, h, Overhang::default()).1);
+            view_height = view_height.max(scaled_zoom(&content_extents(d, &doc, *p), ScaleRule::Plan, plot_scale, w, h, Overhang::default()).1);
         }
         let frozen_layers = frozen_except(&view_layers, &assembly_layers, block);
         let packed = Packed { center, width: w, height: h, view_center, view_height };

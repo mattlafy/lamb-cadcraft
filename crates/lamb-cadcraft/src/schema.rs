@@ -127,6 +127,9 @@ pub struct LambDocument {
     /// Plan views given wall type tags ([`crate::walltypes::wall_tags`], `walltags`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wall_tag_plans: Vec<Id>,
+    /// Plans made as site plans (`newplan {site: true}`). See [`LambDocument::is_site_plan`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_plans: Vec<Id>,
     /// Edge detail views given generated layer notes ([`crate::detailnotes`], `detailnotes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detail_note_views: Vec<Id>,
@@ -335,6 +338,7 @@ impl LambDocument {
             auto_dim_elevations: Vec::new(),
             auto_dim_sections: Vec::new(),
             wall_tag_plans: Vec::new(),
+            site_plans: Vec::new(),
             detail_note_views: Vec::new(),
             sheet_paper: None,
             sheet_info: None,
@@ -346,6 +350,12 @@ impl LambDocument {
             stock_sizes: Vec::new(),
             hidden_views: Vec::new(),
         }
+    }
+
+    /// Whether `view` is a site plan: a floating plan in `site_plans`, whose local coordinates are the
+    /// project's global X and Y. Once placed it is an ordinary plan.
+    pub(crate) fn is_site_plan(&self, view: Id) -> bool {
+        self.site_plans.contains(&view) && self.views.iter().any(|v| matches!(v, AnyView::Plan(p) if p.id == view && p.placement.is_none()))
     }
 }
 

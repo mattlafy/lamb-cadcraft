@@ -25,6 +25,8 @@
 //! `<n>/<layout>` above its top-left corner ([`crate::sheets::enlarged_windows`], LAMB T655).
 //! A placed section or elevation gets its height and slope marks ([`crate::heightmarks`], LAMB T804).
 //! A placed section names each room it cuts, above that room's floor ([`crate::sectionrooms`], LAMB T802).
+//! A site plan ([`crate::schema::LambDocument::is_site_plan`], LAMB T813) gets the building's outline, in
+//! global X and Y ([`site_outline`]), and the box of each enlarged area, and nothing else.
 //! Every building grid ([`named_grids`], LAMB T703) a placed plan, section or elevation shows gets
 //! its name in a bubble ([`grid_bubble`]) at both ends in a plan and at the top in a vertical view;
 //! a grid drawn in another view also gets its line, a section's clipped to the view block's
@@ -52,13 +54,16 @@ use cadcraft_geom::{Bounds2, Vec3};
 use cadcraft_render::{DisplayList, Options};
 use lamb_core::derivation::datums::{GridMember, compute_datum_lines_for_view, named_grids};
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
-use lamb_core::derivation::projection::{Uz, vertical_uz_to_local};
+use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_uz_to_local};
 use lamb_core::derivation::read::{ProjectRead, ViewKind};
-use lamb_core::derivation::wall_spaces::WallSides;
+use lamb_core::derivation::wall_spaces::{WallSides, boundary_points, offset_points};
+use lamb_core::geometry::Point2;
 use lamb_core::geometry::polyline::resolved_segments;
 use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::model::{AnyView, Id, VerticalIntent};
+use lamb_core::geometry::triangulate::{point_in_loop, polygon_area_signed};
+use lamb_core::model::{AnyView, Id, Placement, VerticalIntent};
 
+use crate::detailtags::graph_and_sides;
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, area_text, room_tags_and_sides};
 use crate::schedule::{ElevationMark, PlanMark, marks};
@@ -315,9 +320,73 @@ pub(crate) fn room_tag_items(at: Vec3, name: &str, number: &str, area: &str, hei
     ]
 }
 
+/// The loops a level's walls show from outside: the outer faces of each group of joined walls and
+/// the faces round each courtyard. Walls standing loose in a room are inside the building, so they
+/// have none, as they add nothing to its gross floor area. A structure joined to a courtyard's walls
+/// is a loop of that courtyard traced the other way round, so it bounds no courtyard of its own.
+fn outside_loops(sides: &WallSides) -> Vec<Vec<Point2>> {
+    let courtyards: Vec<Vec<Point2>> = sides.courtyards.iter().map(|c| c.iter().flat_map(|e| e.points.iter().copied()).collect()).collect();
+    // Every region with its area, and whether it is a room.
+    let rooms = sides.spaces.iter().map(|s| (boundary_points(s), true));
+    let regions: Vec<(Vec<Point2>, f64, bool)> = rooms
+        .chain(courtyards.iter().map(|c| (c.clone(), false)))
+        .map(|(poly, room)| {
+            let area = polygon_area_signed(&poly);
+            (poly, area, room)
+        })
+        .filter(|r| r.1 > 0.0)
+        .collect();
+    let in_a_room = |at: Point2| {
+        let round = regions.iter().filter(|(poly, ..)| point_in_loop(poly, at));
+        round.min_by(|a, b| a.1.total_cmp(&b.1)).is_some_and(|r| r.2)
+    };
+    let outlines = sides.outlines.iter().map(|o| offset_points(o)).filter(|f| f.first().is_some_and(|&at| !in_a_room(at)));
+    // Walls thicker than the gap between them turn the offset loop inside out: no opening to show.
+    let open = sides.courtyards.iter().zip(&courtyards).map(|(c, poly)| (offset_points(c), polygon_area_signed(poly)));
+    outlines.chain(open.filter(|(f, area)| polygon_area_signed(f) * area > 0.0).map(|(f, _)| f)).collect()
+}
+
+/// The building's outline in global X and Y, as a site plan shows it: the [`outside_loops`] of the
+/// level whose floor is nearest 0, the higher on a tie, among those with a placed plan whose walls
+/// close, from the first such plan in document order. Empty with no closed walls. `known` holds the
+/// sides already worked out.
+fn site_outline(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Result<Vec<Item>, String> {
+    let doc = dp.document();
+    let mut levels: Vec<_> = doc.levels.iter().collect();
+    levels.sort_by(|a, b| {
+        let (za, zb) = (a.floor_elevation.value, b.floor_elevation.value);
+        za.abs().total_cmp(&zb.abs()).then(zb.total_cmp(&za)).then(a.order.total_cmp(&b.order))
+    });
+    for level in levels {
+        for v in &doc.views {
+            let AnyView::Plan(plan) = v else { continue };
+            if !matches!(&plan.placement, Some(Placement::Plan { level_id, .. }) if *level_id == level.id) {
+                continue;
+            }
+            let computed;
+            let sides = match known.iter().find(|(id, _)| *id == plan.id) {
+                Some((_, sides)) => sides,
+                None => {
+                    computed = graph_and_sides(dp, plan.id).1;
+                    &computed
+                }
+            };
+            let Some(view) = dp.view(plan.id).filter(|_| !sides.outlines.is_empty()) else { continue };
+            let mut out = Vec::new();
+            for f in outside_loops(sides) {
+                let at = f.iter().map(|&p| plan_local_to_global_xy(&view, p).map(|q| self::v(q.x, q.y))).collect::<Result<Vec<_>, _>>()?;
+                out.extend(at.iter().zip(at.iter().cycle().skip(1)).filter(|(a, b)| !near(**a, **b)).map(|(a, b)| Item::Line(*a, *b)));
+            }
+            return Ok(out);
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// What view `id` wants, in write order: a plan its cut symbols, opening marks and room tags, a vertical view
 /// its level lines (an elevation then its opening marks, a section last the rooms it cuts), and either the box of each enlarged area; a detail in `detail_note_views` its layer
 /// notes ([`crate::detailnotes`]); nothing for an unplaced plan or vertical view or any other detail.
+/// A site plan's is not from here: see [`plan_changes`].
 fn wanted(
     dp: &DrawingProject,
     id: Id,
@@ -656,9 +725,14 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
     let (marks, elevation) = marks(&dp);
     let (rooms, sides) = room_tags_and_sides(d);
     let tags = wall_tags(d);
+    let site = if doc.views.iter().any(|v| doc.is_site_plan(v.id())) { site_outline(&dp, &sides)? } else { Vec::new() };
     let mut out = Vec::new();
     for p in doc.views.iter().map(AnyView::id) {
-        let want = wanted(&dp, p, &sheet_of, &marks, &elevation, (&rooms, &sides), &tags)?;
+        let want = if doc.is_site_plan(p) {
+            site.iter().cloned().chain(enlarged_boxes(d, p, view_scale(d, doc, p))).collect()
+        } else {
+            wanted(&dp, p, &sheet_of, &marks, &elevation, (&rooms, &sides), &tags)?
+        };
         let changed = match d.block(&annotation_block_name(p)) {
             Some(b) => !block_matches(b, &want),
             None => !want.is_empty(),
@@ -1707,6 +1781,174 @@ pub(crate) mod tests {
         let before = block_of(&s, upper).ok_or("no block")?;
         s.execute("line", &json!({ "points": [[100, 100], [200, 100]] }))?;
         assert!(Arc::ptr_eq(&before, &block_of(&s, upper).ok_or("no block")?), "a second command rewrites nothing");
+        Ok(())
+    }
+
+    /// Closed polylines through each of `loops`, on `WALL-EXT` in the edited plan; their handles.
+    fn wall_loops(s: &mut Session, loops: &[&[[f64; 2]]]) -> T<Vec<String>> {
+        crate::schedule::tests::layer(s, "WALL-EXT")?;
+        loops.iter().map(|l| crate::bom::tests::new_handle(s, "pline", json!({ "vertices": l, "closed": true }))).collect()
+    }
+
+    /// The two faces of a rectangle of 200 mm walls.
+    fn walled(s: &mut Session, x0: f64, y0: f64, x1: f64, y1: f64) -> T<Vec<String>> {
+        let ring = |o: f64| [[x0 + o, y0 + o], [x1 - o, y0 + o], [x1 - o, y1 - o], [x0 + o, y1 - o]];
+        wall_loops(s, &[&ring(0.0), &ring(200.0)])
+    }
+
+    fn site_plan(s: &mut Session) -> T<Id> {
+        Ok(Id(s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?["viewId"].as_u64().ok_or("no id")?))
+    }
+
+    /// Each closed loop of `site`'s annotation as (min x, min y, max x, max y, area in m²), to the mm.
+    fn outline_of(s: &Session, site: Id) -> T<Vec<([i64; 4], f64)>> {
+        let mut loops: Vec<Vec<Vec3>> = Vec::new();
+        let mut open = false;
+        for i in block_of(s, site).map_or(Ok(Vec::new()), |_| items(s, site))? {
+            let Item::Line(a, b) = i else { return Err(format!("not a line: {i:?}").into()) };
+            if !open {
+                loops.push(vec![a]);
+            }
+            let l = loops.last_mut().ok_or("no loop")?;
+            assert!(near(a, *l.last().ok_or("empty")?), "the lines run on: {a:?}");
+            open = !near(b, l[0]);
+            if open {
+                l.push(b);
+            }
+        }
+        assert!(!open, "every loop closes");
+        let mm = |x: f64| x.round() as i64;
+        Ok(loops
+            .iter()
+            .map(|l| {
+                let b = l.iter().fold(Bounds2::EMPTY, |b, p| b.union(&Bounds2::new(Vec2::new(p.x, p.y), Vec2::new(p.x, p.y))));
+                let pts: Vec<Point2> = l.iter().map(|p| Point2 { x: p.x, y: p.y }).collect();
+                ([mm(b.min.x), mm(b.min.y), mm(b.max.x), mm(b.max.y)], (polygon_area_signed(&pts).abs() / 1e4).round() / 100.0)
+            })
+            .collect())
+    }
+
+    #[test]
+    fn a_site_plan_has_the_outer_faces_in_global_xy_and_follows_the_walls_in_their_undo_step() -> R {
+        let (mut s, plan) = crate::schedule::tests::project()?;
+        // An L with no symmetry, on a plan turned 90° and moved.
+        let outer = [[0.0, 0.0], [6000.0, 0.0], [6000.0, 3000.0], [2500.0, 3000.0], [2500.0, 7000.0], [0.0, 7000.0]];
+        let inner = [[200.0, 200.0], [5800.0, 200.0], [5800.0, 2800.0], [2300.0, 2800.0], [2300.0, 6800.0], [200.0, 6800.0]];
+        let faces = wall_loops(&mut s, &[&outer, &inner])?;
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d)?;
+        for x in &mut doc.views {
+            if let AnyView::Plan(p) = x
+                && let Some(Placement::Plan { transform, .. }) = &mut p.placement
+            {
+                *transform = lamb_core::geometry::Transform2D { origin_x: 10000.0, origin_y: 20000.0, rotation: std::f64::consts::FRAC_PI_2 };
+            }
+        }
+        crate::schema::write_document(d, &doc)?;
+        let n = undo_len(&s)?;
+        let site = site_plan(&mut s)?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert!(read_document(s.doc()?)?.is_site_plan(site));
+        // (x, y) in the plan is (10000 − y, 20000 + x) in the project.
+        assert_eq!(outline_of(&s, site)?, [([3000, 20000, 10000, 26000], 28.0)]);
+        let corners: Vec<Vec3> = items(&s, site)?.iter().filter_map(|i| if let Item::Line(a, _) = i { Some(*a) } else { None }).collect();
+        for [x, y] in outer {
+            assert!(corners.iter().any(|c| close(*c, 10000.0 - y, 20000.0 + x)), "({x}, {y}) in {corners:?}");
+        }
+        assert!(plan_changes(s.doc()?)?.is_empty());
+
+        // 500 along the plan's x is 500 up the site.
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let n = undo_len(&s)?;
+        let block = |s: &Session| block_of(s, site).ok_or("no block");
+        let before = block(&s)?;
+        s.execute("move", &json!({ "handles": faces, "delta": [500, 0] }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert_eq!(outline_of(&s, site)?, [([3000, 20500, 10000, 26500], 28.0)]);
+        let moved = block(&s)?;
+        s.execute("layer.new", &json!({ "name": "OTHER" }))?;
+        assert!(Arc::ptr_eq(&moved, &block(&s)?), "an unrelated command rewrites nothing");
+        s.undo()?;
+        s.undo()?;
+        assert_eq!(outline_of(&s, site)?, [([3000, 20000, 10000, 26000], 28.0)]);
+        assert_eq!(block(&s)?.entities.len(), before.entities.len());
+
+        // Saved and read back it is the same site plan; undone, the whole of it goes.
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(read_document(&back)?.is_site_plan(site) && plan_changes(&back)?.is_empty());
+        while s.doc()?.block(&view_block_name(site)).is_some() {
+            s.undo()?;
+        }
+        let d = s.doc()?;
+        assert!(read_document(d)?.site_plans.is_empty() && d.block(&annotation_block_name(site)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn every_building_and_marked_courtyard_has_an_outline_and_a_loose_room_inside_has_none() -> R {
+        let (mut s, _) = crate::schedule::tests::project()?;
+        let site = site_plan(&mut s)?;
+        assert!(block_of(&s, site).is_none(), "no walls, no outline");
+        walled(&mut s, 0.0, 0.0, 12000.0, 12000.0)?;
+        let garage = walled(&mut s, 15000.0, 1000.0, 18000.0, 7000.0)?;
+        let house = ([0, 0, 12000, 12000], 144.0);
+        assert_eq!(outline_of(&s, site)?, [house, ([15000, 1000, 18000, 7000], 18.0)]);
+        s.execute("erase", &json!({ "handles": garage }))?;
+        // Walls round a 3.6 m square, with a 1.4 m hut inside it on the end of a stub.
+        wall_loops(&mut s, &[&[[4000.0, 4000.0], [8000.0, 4000.0], [8000.0, 8000.0], [4000.0, 8000.0]]])?;
+        wall_loops(
+            &mut s,
+            &[
+                &[
+                    [5300.0, 5900.0],
+                    [5300.0, 5300.0],
+                    [6700.0, 5300.0],
+                    [6700.0, 6700.0],
+                    [5300.0, 6700.0],
+                    [5300.0, 6100.0],
+                    [4200.0, 6100.0],
+                    [4200.0, 7800.0],
+                    [7800.0, 7800.0],
+                    [7800.0, 4200.0],
+                    [4200.0, 4200.0],
+                    [4200.0, 5900.0],
+                ],
+                &[[5500.0, 5500.0], [6500.0, 5500.0], [6500.0, 6500.0], [5500.0, 6500.0]],
+            ],
+        )?;
+        assert_eq!(outline_of(&s, site)?, [house], "a loose room is inside the house");
+        s.execute("outsidepoint", &json!({ "point": {"x": 4700, "y": 4700} }))?;
+        let mut got = outline_of(&s, site)?;
+        got.sort_by_key(|(b, _)| b[0]);
+        assert_eq!(got, [house, ([4200, 4200, 7800, 7800], 12.96), ([5300, 5300, 6700, 6700], 1.96)]);
+        // Placed, it is an ordinary plan and the outline goes.
+        let level = read_document(s.doc()?)?.levels.first().ok_or("no level")?.id;
+        let t = json!({ "originX": 0.0, "originY": 0.0, "rotation": 0.0 });
+        s.execute("placeview", &json!({ "viewId": site.0, "kind": "plan", "levelId": level.0, "cutElevation": 1200, "transform": t }))?;
+        assert!(!read_document(s.doc()?)?.is_site_plan(site) && outline_of(&s, site)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_level_nearest_zero_with_closed_walls_gives_the_outline() -> R {
+        let (mut s, ground) = crate::schedule::tests::project()?;
+        let site = site_plan(&mut s)?;
+        let draw_at = |s: &mut Session, z: f64, w: f64| -> R {
+            let r = s.execute("newoffsetplan", &json!({ "mode": "height", "floorElevationMm": z }))?;
+            s.execute("editview", &json!({ "viewId": r["viewId"] }))?;
+            walled(s, 0.0, 0.0, w, 5000.0)?;
+            Ok(())
+        };
+        let width = |s: &Session| -> T<Vec<i64>> { Ok(outline_of(s, site)?.iter().map(|(b, _)| b[2]).collect()) };
+        draw_at(&mut s, -3000.0, 4000.0)?;
+        assert_eq!(width(&s)?, [4000], "a basement only");
+        draw_at(&mut s, 3000.0, 6000.0)?;
+        assert_eq!(width(&s)?, [6000], "the higher on a tie");
+        draw_at(&mut s, -2700.0, 7000.0)?;
+        assert_eq!(width(&s)?, [7000]);
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        walled(&mut s, 0.0, 0.0, 8000.0, 5000.0)?;
+        assert_eq!(width(&s)?, [8000]);
         Ok(())
     }
 }

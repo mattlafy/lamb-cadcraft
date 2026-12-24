@@ -1602,7 +1602,7 @@ mod tests {
                 .is_err_and(|e| e.to_string().contains("`cutDirection` must be plan or vertical"))
         );
         s.start("newplan")?;
-        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Height/Floating/Infer] <Height>:"));
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("New plan or [Height/Floating/Site/Infer] <Height>:"));
         Ok(())
     }
 
