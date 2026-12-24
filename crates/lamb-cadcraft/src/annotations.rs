@@ -43,12 +43,15 @@
 //!
 //! The annotation is the same size on paper at any scale (LAMB T644): every length here is its value
 //! at 1:50 and is multiplied by [`k`]`(`[`view_scale`]`)`, and a floor-to-floor dimension carries
-//! that scale as its DIMSCALE override. A viewport scale change resizes the block in the command
-//! that made it.
+//! that scale as its DIMSCALE override, in the drawing's current dimension style
+//! (LAMB T819). A viewport scale change resizes the block in the command that made it.
 
 use std::sync::Arc;
 
-use cadcraft_doc::{Block, Circle, Common, DimKind, DimStyle, Dimension, Drawing, Entity, EntityKind, HAlign, Insert, Line, Space, Text, VAlign};
+use cadcraft_doc::{
+    Block, BlockBoundsCache, Circle, Common, DimKind, DimStyle, Dimension, Drawing, Entity, EntityKind, HAlign, Insert, Line, Space, Text, VAlign,
+    extent_bounds_cached,
+};
 use cadcraft_engine::Session;
 use cadcraft_geom::{Bounds2, Vec3};
 use cadcraft_render::{DisplayList, Options};
@@ -61,8 +64,9 @@ use lamb_core::geometry::Point2;
 use lamb_core::geometry::polyline::resolved_segments;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::triangulate::{point_in_loop, polygon_area_signed};
-use lamb_core::model::{AnyView, Id, Placement, VerticalIntent};
+use lamb_core::model::{AnyView, Id, LineRole, Placement, VerticalIntent, resolve_entity_role};
 
+use crate::bubbles::BUBBLE_BLOCK;
 use crate::detailtags::graph_and_sides;
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, area_text, room_tags_and_sides};
@@ -495,15 +499,52 @@ pub(crate) fn signed_mm(z: f64) -> String {
     format!("{:+.0}", if r == 0.0 { 0.0 } else { r })
 }
 
+/// `true` when `e`, in a view's block, is drawn building: not a tag, a reference line, an outside
+/// point, a repeat, a bubble, written annotation of any kind, or anything whose resolved role is
+/// annotation, datum or reference.
+fn is_building(dp: &DrawingProject, e: &Entity) -> bool {
+    let written = match &e.kind {
+        EntityKind::Insert(i) => i.block.eq_ignore_ascii_case(BUBBLE_BLOCK),
+        EntityKind::Text(_)
+        | EntityKind::MText(_)
+        | EntityKind::Dimension(_)
+        | EntityKind::Leader(_)
+        | EntityKind::MLeader(_)
+        | EntityKind::Table(_)
+        | EntityKind::Tolerance(_) => true,
+        _ => false,
+    };
+    if written {
+        return false;
+    }
+    let Ok(data) = read_entity_data(&e.common) else { return false };
+    data.detail_tag.is_none()
+        && data.detail_ref.is_none()
+        && !data.outside
+        && data.repeat.is_none()
+        && !matches!(resolve_entity_role(dp.layers(), data.role, &e.common.layer), LineRole::Annotation | LineRole::Datum | LineRole::Reference)
+}
+
+/// The extents of what [`is_building`] in view `id`'s block, counted as [`Drawing::extents`] counts.
+fn building_extents(d: &Drawing, dp: &DrawingProject, id: Id) -> Bounds2 {
+    let mut cache = BlockBoundsCache::default();
+    let block = d.block(&view_block_name(id));
+    block
+        .into_iter()
+        .flat_map(|b| b.entities.iter())
+        .filter(|e| d.in_extents(e) && is_building(dp, e))
+        .fold(Bounds2::EMPTY, |b, e| b.union(&extent_bounds_cached(d, e, &mut cache)))
+}
+
 /// Placed vertical view `id`'s level lines at 1:`scale`: per LEVEL (by `order`, then id) a LINE at
-/// its projected floor elevation across the view block's x-extents ±[`LEVEL_OVERRUN_MM`], then its
+/// its projected floor elevation across the view's building ([`building_extents`]) ±[`LEVEL_OVERRUN_MM`], then its
 /// label. Then the floor-to-floor dimensions between consecutive levels, a top span from the top
-/// level to the view block's highest drawn geometry when that is above it, and, when that chain has
+/// level to the building's highest drawn geometry when that is above it, and, when that chain has
 /// two or more spans, an overall dimension from the lowest level to that top (LAMB T715). Geometry
-/// below the lowest level is not dimensioned. An empty view block wants none.
+/// below the lowest level is not dimensioned. A view with no building drawn wants none.
 fn level_lines(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<Item> {
     let Some(view) = dp.view(id) else { return Vec::new() };
-    let ext = d.extents(&Space::Block(view_block_name(id)));
+    let ext = building_extents(d, dp, id);
     if ext.is_empty() {
         return Vec::new();
     }
@@ -582,12 +623,24 @@ pub(crate) fn ensure_grid_linetype<'a>(d: &mut Drawing, mut items: impl Iterator
     }
 }
 
+/// The entity item `i` is written as; a dimension takes style `Standard`.
 pub(crate) fn entity_of(i: &Item) -> EntityKind {
+    entity_in(i, "Standard")
+}
+
+/// The dimension style generated dimensions take: `d`'s current one, which LAMBPROJECT sizes, or
+/// `Standard` when the header names one `d` lacks.
+fn current_dim_style(d: &Drawing) -> String {
+    d.dim_style(&d.header.str("DIMSTYLE", "Standard")).map_or_else(|| "Standard".to_owned(), |st| st.name.clone())
+}
+
+/// [`entity_of`], a dimension taking style `dim_style`.
+fn entity_in(i: &Item, dim_style: &str) -> EntityKind {
     match i {
         Item::Line(a, b) | Item::CenterLine(a, b) => EntityKind::Line(Line { a: *a, b: *b }),
         Item::Text(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Center)),
         Item::Label(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Left)),
-        Item::Dim(a, b, rotation, line_at, scale) => EntityKind::Dimension(rotated_dim(*a, *b, *rotation, *line_at, *scale)),
+        Item::Dim(a, b, rotation, line_at, scale) => EntityKind::Dimension(rotated_dim(*a, *b, *rotation, *line_at, *scale, dim_style)),
         Item::Circle(center, radius) => EntityKind::Circle(Circle { center: *center, radius: *radius }),
     }
 }
@@ -606,9 +659,9 @@ fn overall_line_pt(b: Vec3, scale: f64) -> Vec3 {
 }
 
 /// A linear dimension from `a` to `b` at `rotation` and 1:`scale`, as DIMLINEAR draws one: `defpt`
-/// the point `line_at` on the dimension line, measured text, style `Standard` with DIMSCALE overridden
+/// the point `line_at` on the dimension line, measured text, style `style` with DIMSCALE overridden
 /// to `scale`, never associative.
-fn rotated_dim(a: Vec3, b: Vec3, rotation: f64, line_at: Vec3, scale: f64) -> Dimension {
+fn rotated_dim(a: Vec3, b: Vec3, rotation: f64, line_at: Vec3, scale: f64, style: &str) -> Dimension {
     let mut overrides = serde_json::Map::new();
     overrides.insert("scale".to_owned(), serde_json::json!(scale));
     Dimension {
@@ -620,7 +673,7 @@ fn rotated_dim(a: Vec3, b: Vec3, rotation: f64, line_at: Vec3, scale: f64) -> Di
         p15: Vec3::ZERO,
         p16: Vec3::ZERO,
         text: String::new(),
-        style: "Standard".into(),
+        style: style.into(),
         measurement: 0.0,
         text_rotation: 0.0,
         user_text_pos: false,
@@ -654,9 +707,9 @@ fn is_grid_linetype(e: &Entity) -> bool {
 
 /// `true` when `block` holds exactly `want`, in order: each on layer `0`, LINE ends, TEXT
 /// alignment points and DIMENSION points within [`TOLERANCE`]`.coincidence_mm`, the same text
-/// strings and heights, and every dimension at the wanted rotation and line with measured text and
-/// the wanted DIMSCALE.
-fn block_matches(block: &Block, want: &[Item]) -> bool {
+/// strings and heights, and every dimension at the wanted rotation and line with measured text,
+/// style `dim_style` and the wanted DIMSCALE.
+fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
     block.entities.len() == want.len()
         && block.entities.iter().zip(want).all(|(e, w)| {
             e.common.layer == LAYER
@@ -676,6 +729,7 @@ fn block_matches(block: &Block, want: &[Item]) -> bool {
                             && near(dm.p13, *a)
                             && near(dm.p14, *b)
                             && dm.text.is_empty()
+                            && dm.style.eq_ignore_ascii_case(dim_style)
                             && same_size(DimStyle::default().with_overrides(&dm.overrides).scale, *scale)
                     }
                     (EntityKind::Circle(c), Item::Circle(at, r)) => near(c.center, *at) && same_size(c.radius, *r),
@@ -714,8 +768,9 @@ fn replace_block(d: &mut Drawing, plan: Id, items: &[Item]) -> Result<(), String
     d.blocks.insert(name.clone(), Arc::new(Block::new(&name)));
     let space = Space::Block(name);
     ensure_grid_linetype(d, items.iter());
+    let dim_style = current_dim_style(d);
     for i in items {
-        d.add(&space, common_of(i), entity_of(i)).map_err(|e| e.to_string())?;
+        d.add(&space, common_of(i), entity_in(i, &dim_style)).map_err(|e| e.to_string())?;
     }
     ensure_insert(d, plan);
     Ok(())
@@ -732,6 +787,7 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
     let (rooms, sides) = room_tags_and_sides(d);
     let tags = wall_tags(d);
     let site = if doc.views.iter().any(|v| doc.is_site_plan(v.id())) { site_outline(&dp, &sides)? } else { Vec::new() };
+    let dim_style = current_dim_style(d);
     let mut out = Vec::new();
     for p in doc.views.iter().map(AnyView::id) {
         let want = if doc.is_site_plan(p) {
@@ -740,7 +796,7 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
             wanted(&dp, p, &sheet_of, &marks, &elevation, (&rooms, &sides), &tags)?
         };
         let changed = match d.block(&annotation_block_name(p)) {
-            Some(b) => !block_matches(b, &want),
+            Some(b) => !block_matches(b, &want, &dim_style),
             None => !want.is_empty(),
         };
         if changed {
@@ -1187,7 +1243,7 @@ pub(crate) mod tests {
         Ok(b.entities.iter().filter_map(|e| if let EntityKind::Dimension(d) = &e.kind { Some(d.clone()) } else { None }).collect())
     }
 
-    /// The value CADCraft displays for `dm`, under the drawing's own `Standard` style.
+    /// The value CADCraft displays for `dm`, under its own style.
     fn measured(s: &Session, dm: &Dimension) -> T<f64> {
         let st = s.doc()?.dim_style(&dm.style).cloned().unwrap_or_default();
         Ok(cadcraft_render::dimension_geometry(dm, &st, 1.0).measurement)
@@ -1206,7 +1262,7 @@ pub(crate) mod tests {
         let (dm, x1) = (&dims[0], x1_of(&s, sec)?);
         assert!(close(dm.p13, x1, local_y(&s, sec, 0.0)?) && close(dm.p14, x1, local_y(&s, sec, 3000.0)?), "{dm:?}");
         assert!((dm.defpt.x - (x1 + LEVEL_DIM_OFFSET_MM)).abs() < 1e-6);
-        assert!(is_vertical(&dm.kind) && dm.text.is_empty() && dm.style == "Standard" && dm.assoc.is_empty() && dm.block.is_none());
+        assert!(is_vertical(&dm.kind) && dm.text.is_empty() && dm.style == "ISO-25" && dm.assoc.is_empty() && dm.block.is_none());
         assert!((measured(&s, dm)? - 3000.0).abs() < 1e-6, "{}", measured(&s, dm)?);
         // The section's own block still holds only what was drawn.
         assert_eq!(s.doc()?.block(&view_block_name(sec)).ok_or("no block")?.entities.len(), 1);
@@ -1353,6 +1409,98 @@ pub(crate) mod tests {
         Ok(crate::sheets::viewport_scale(vp))
     }
 
+    /// The height the number of every horizontal generated dimension of `view` is drawn at, in mm.
+    fn number_heights(s: &Session, view: Id) -> T<Vec<f64>> {
+        let d = s.doc()?;
+        let flat = |dm: &Dimension| matches!(dm.kind, DimKind::Linear { rotation } if rotation.abs() < 1e-9);
+        Ok(dims_of(s, view)?
+            .iter()
+            .filter(|dm| flat(dm))
+            .map(|dm| {
+                let b = Bounds2::from_points(cadcraft_render::dimension_in(d, dm).text.into_iter().flatten());
+                b.max.y - b.min.y
+            })
+            .collect())
+    }
+
+    #[test]
+    fn a_generated_dimensions_number_stands_3_mm_on_paper_at_1_50_and_1_100() -> R {
+        let (mut s, plan, _sec) = fixture()?;
+        wall_loops(
+            &mut s,
+            &[&[[0.0, 0.0], [4000.0, 0.0], [4000.0, 3000.0], [0.0, 3000.0]], &[[200.0, 200.0], [3800.0, 200.0], [3800.0, 2800.0], [200.0, 2800.0]]],
+        )?;
+        s.execute("autodim", &json!({ "view": plan.0 }))?;
+        let stands = |s: &Session, want: f64| -> R {
+            let hs = number_heights(s, plan)?;
+            assert!(hs.len() >= 2 && hs.iter().all(|h| (h - want).abs() < 0.15 * want), "{want}: {hs:?}");
+            Ok(())
+        };
+        stands(&s, 150.0)?;
+        pushed_to_1_100(&mut s, plan, "P1")?;
+        stands(&s, 300.0)
+    }
+
+    #[test]
+    fn dimensions_in_another_style_are_restyled_by_the_next_command() -> R {
+        let (mut s, _plan, sec, _l1, _l2) = levelled()?;
+        // As an earlier version saved them.
+        let name = annotation_block_name(sec);
+        let d = s.doc_mut()?;
+        let mut old = Block::clone(d.blocks.get(&name).ok_or("no block")?);
+        let kinds: Vec<EntityKind> = old.entities.iter().map(|e| e.kind.clone()).collect();
+        old = Block::new(&name);
+        d.blocks.insert(name.clone(), Arc::new(old));
+        for mut kind in kinds {
+            if let EntityKind::Dimension(dm) = &mut kind {
+                dm.style = "Standard".into();
+            }
+            d.add(&Space::Block(name.clone()), Common { layer: LAYER.into(), ..Common::default() }, kind)?;
+        }
+        let styles = |s: &Session| -> T<Vec<String>> { Ok(dims_of(s, sec)?.into_iter().map(|dm| dm.style).collect()) };
+        assert_eq!(styles(&s)?, ["Standard"]);
+        s.execute("line", &json!({ "points": [[100, 500], [200, 500]] }))?;
+        assert_eq!(styles(&s)?, ["ISO-25"]);
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "the observer would change nothing after a round trip");
+        // Changing the current style restyles them.
+        s.doc_mut()?.header.set_str("DIMSTYLE", "Standard");
+        s.execute("line", &json!({ "points": [[100, 600], [200, 600]] }))?;
+        assert_eq!(styles(&s)?, ["Standard"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_detail_tags_bubble_and_a_note_above_the_ridge_do_not_raise_the_building() -> R {
+        let (mut s, _plan, sec) = fixture()?;
+        s.execute("level", &json!({ "mode": "create", "name": "Level 2", "floorElevationMm": 3000 }))?;
+        let detail = s.execute("newdetail", &json!({ "name": "R1", "cutDirection": "vertical" }))?["viewId"].as_u64().ok_or("no id")?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        s.execute("layer.new", &json!({ "name": "WALL-EXT", "current": true }))?;
+        let (foot, ridge) = (local_y(&s, sec, 0.0)?, local_y(&s, sec, 7520.0)?);
+        for x in [0.0, 200.0] {
+            s.execute("pline", &json!({ "vertices": [[x, foot], [x, ridge]] }))?;
+        }
+        let block = s.doc()?.block(&view_block_name(sec)).ok_or("no block")?;
+        let faces: Vec<String> = block.entities.iter().map(|e| format!("{:X}", e.handle.0)).collect();
+        s.execute("setrole", &json!({ "handles": faces, "role": "cut" }))?;
+        let want = [(0.0, 3000.0, 1.0, 3000.0), (3000.0, 7520.0, 1.0, 4520.0), (0.0, 7520.0, 2.0, 7520.0)];
+        assert_spans(&s, sec, &want)?;
+        let levels =
+            |s: &Session| -> T<Vec<Item>> { Ok(items(s, sec)?.into_iter().filter(|i| matches!(i, Item::Label(..) | Item::Dim(..))).collect()) };
+        let before = levels(&s)?;
+        s.execute("layer.new", &json!({ "name": "TAGS", "current": true }))?;
+        s.execute(
+            "detailtag",
+            &json!({ "detailViewId": detail, "corner": false, "tip": {"x": 100, "y": foot + 7000.0}, "bubble": {"x": 1500, "y": ridge + 100.0} }),
+        )?;
+        s.execute("text", &json!({ "at": [0, ridge + 900.0], "text": "RIDGE" }))?;
+        let top = s.doc()?.extents(&Space::Block(view_block_name(sec))).max.y;
+        assert!(top > ridge + 900.0, "the tag and the note are drawn above the ridge: {top}");
+        assert_eq!(levels(&s)?, before);
+        Ok(())
+    }
+
     /// Every text height in the view's annotation block.
     fn heights(s: &Session, view: Id) -> T<Vec<f64>> {
         Ok(items(s, view)?.into_iter().filter_map(|i| if let Item::Text(_, _, h) | Item::Label(_, _, h) = i { Some(h) } else { None }).collect())
@@ -1393,7 +1541,7 @@ pub(crate) mod tests {
         assert_eq!(dims.len(), 1);
         assert!((dims[0].p14.x - x1).abs() < 1e-6 && (dims[0].defpt.x - (x1 + 2.0 * LEVEL_DIM_OFFSET_MM)).abs() < 1e-6, "{:?}", dims[0]);
         let st = s.doc()?.dim_style(&dims[0].style).cloned().unwrap_or_default().with_overrides(&dims[0].overrides);
-        assert_eq!((dims[0].style.as_str(), st.scale), ("Standard", 100.0));
+        assert_eq!((dims[0].style.as_str(), st.scale), ("ISO-25", 100.0));
         let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
         assert!(plan_changes(&back)?.is_empty(), "the observer would change nothing after a round trip");
         Ok(())

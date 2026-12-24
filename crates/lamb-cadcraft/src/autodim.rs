@@ -830,13 +830,13 @@ mod tests {
     }
 
     #[test]
-    fn dimensions_read_upright_with_the_standard_style_and_measured_text() -> R {
+    fn dimensions_read_upright_with_the_drawings_current_style_and_measured_text() -> R {
         let (mut s, plan) = room()?;
         s.execute("autodim", &json!({ "view": plan.0 }))?;
         for d in dims(&s, plan)? {
             let DimKind::Linear { rotation } = d.kind else { return Err("not a linear dimension".into()) };
             assert!(rotation.abs() < 1e-9 || (rotation - FRAC_PI_2).abs() < 1e-9, "{rotation}");
-            assert!(d.text.is_empty() && d.style == "Standard" && d.assoc.is_empty() && d.block.is_none());
+            assert!(d.text.is_empty() && d.style == "ISO-25" && d.assoc.is_empty() && d.block.is_none());
         }
         Ok(())
     }
