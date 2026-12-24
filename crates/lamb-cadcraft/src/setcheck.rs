@@ -14,7 +14,7 @@
 //!    is not there. Only the text counts, a continued table as its parts joined. SHEETSET leaves a
 //!    table with nothing left to list as it was, so that is no finding;
 //! 5. `roomSpace`: a room in no closed space; `roomNumber`: rooms sharing a number; `openingSize`: an
-//!    opening on a sheeted plan with no height or sill;
+//!    opening on a sheeted plan with no height or sill, and why ([`schedule::unread`], LAMB T831);
 //! 6. `proposedLines`: a sheeted view's unaccepted AI lines;
 //! 7. `titleStrip`: the empty ones among project name, address, drawn by and date.
 //!
@@ -275,20 +275,41 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// What follows `has no height or sill` for an opening of `plan`.
+    fn why(&self, plan: Id, reason: schedule::Unread) -> String {
+        let (elevation, cut_through, role_cut) = match reason {
+            schedule::Unread::Inside => return ": no section cuts it".to_owned(),
+            schedule::Unread::NotDrawn => return ": no section cuts it and no elevation draws it".to_owned(),
+            schedule::Unread::NotLinked { elevation, cut_through, role_cut } => (self.name(elevation), cut_through, role_cut),
+        };
+        let cut = format!("Cut {} through it with CUTLINE", self.name(plan));
+        let role = "ive its lines on the plan the role Cut (SETROLE or LAYERROLE)";
+        let what = match (cut_through, role_cut) {
+            (false, false) => format!("{cut}, and g{role}"),
+            (false, true) => cut,
+            (true, false) => format!("G{role}"),
+            (true, true) => "Link its side there with LINK".to_owned(),
+        };
+        format!(": it is drawn on {elevation} but not linked. {what}")
+    }
+
     fn openings(&mut self, p: &DrawingProject<'_>, rows: &[schedule::OpeningRow]) {
-        // The rows and the marks are the same openings in the same order.
+        // The rows, the openings and the reasons are in the same order.
+        let found = schedule::openings(p);
+        let reasons = schedule::unread(p, &found, rows);
         let mut unread: Vec<(usize, String, Id, String)> = rows
             .iter()
-            .zip(schedule::openings(p))
+            .zip(found.iter().zip(reasons))
             .filter(|(r, _)| r.height.is_none() || r.sill.is_none())
-            .filter_map(|(r, o)| {
+            .filter_map(|(r, (o, reason))| {
                 let sheet = self.sheet_of(o.mark.plan)?;
                 let missing = match (r.height, r.sill) {
                     (Some(_), None) => "sill",
                     (None, Some(_)) => "height",
                     _ => "height or sill",
                 };
-                let text = format!("{sheet}: {} {} in {} has no {missing}", r.kind.to_lowercase(), r.mark, self.name(o.mark.plan));
+                let why = reason.map(|w| self.why(o.mark.plan, w)).unwrap_or_default();
+                let text = format!("{sheet}: {} {} in {} has no {missing}{why}", r.kind.to_lowercase(), r.mark, self.name(o.mark.plan));
                 Some((self.tab(Some(&sheet)), sheet, o.mark.plan, text))
             })
             .collect();
@@ -382,7 +403,7 @@ pub(crate) fn setcheck(s: &mut Session, _p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule::tests::{elevation, layer, section_through, window_south};
+    use crate::schedule::tests::{elevation, layer, opening, opening_cells, outlines, section_through, window_south};
     use crate::schema::write_document;
     use cadcraft_doc::{Layout, Space};
     use std::sync::Arc;
@@ -606,10 +627,98 @@ mod tests {
     fn a_window_nothing_measures_is_listed_until_a_section_does() -> R {
         let (mut s, plan) = window_south()?;
         s.execute("sheetset", &json!({}))?;
-        assert_eq!(of(&mut s, "openingSize")?, one(Some("A101"), Some(plan), "A101: window W01 in Ground Floor has no height or sill"));
+        assert_eq!(
+            of(&mut s, "openingSize")?,
+            one(Some("A101"), Some(plan), "A101: window W01 in Ground Floor has no height or sill: no section cuts it and no elevation draws it")
+        );
         section_through(&mut s, plan, &[(900.0, 2100.0)], 3000.0)?;
         assert!(of(&mut s, "openingSize")?.is_empty());
         assert_eq!(of(&mut s, "outOfDate")?.first().map(|f| f.2.as_str()), Some("A602 Opening Schedule is out of date: run SHEETSET"));
+        Ok(())
+    }
+
+    /// `window_south` with its frame drawn as an outline on the plan, WINDOW lines of `role`, drawn 900
+    /// to 2100 on the South elevation, the plan cut at `cut` when given, and laid out.
+    fn window_on_both(role: &str, cut: Option<f64>) -> T<(Session, Id)> {
+        let (mut s, plan) = window_south()?;
+        s.execute("layerrole", &json!({ "layer": "WINDOW", "role": role }))?;
+        s.execute("pline", &json!({ "vertices": [[2000, 0], [3000, 0], [3000, 200], [2000, 200]], "closed": true }))?;
+        if let Some(z) = cut {
+            s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": z }))?;
+        }
+        let south = elevation(&mut s, plan, "South", (-500.0, -1000.0), (5500.0, -1000.0))?;
+        outlines(&mut s, plan, south, "WINDOW", &[(2000.0, 3000.0, 900.0, 2100.0)])?;
+        s.execute("sheetset", &json!({}))?;
+        Ok((s, plan))
+    }
+
+    fn unread_text(plan: Id, why: &str) -> Vec<(Option<String>, Option<u64>, String)> {
+        one(Some("A101"), Some(plan), &format!("A101: window W01 in Ground Floor has no height or sill: {why}"))
+    }
+
+    #[test]
+    fn a_window_drawn_but_not_linked_says_what_links_it() -> R {
+        let (mut s, plan) = window_on_both("seen", None)?;
+        let both = "it is drawn on South but not linked. Cut Ground Floor through it with CUTLINE, and give its lines on the plan the role Cut (SETROLE or LAYERROLE)";
+        assert_eq!(opening_cells(&s)?, [("—".to_owned(), "—".to_owned())]);
+        assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, both));
+
+        s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": 1200 }))?;
+        let role = "it is drawn on South but not linked. Give its lines on the plan the role Cut (SETROLE or LAYERROLE)";
+        assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, role));
+
+        s.execute("layerrole", &json!({ "layer": "WINDOW", "role": "cut" }))?;
+        let read = [("1200".to_owned(), "900".to_owned())];
+        assert_eq!(opening_cells(&s)?, read);
+        assert!(of(&mut s, "openingSize")?.is_empty());
+        s.undo()?;
+        assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, role), "one undo of the role");
+
+        // The other way round: the role first, then the cut.
+        let (mut s, plan) = window_on_both("cut", None)?;
+        let cut = "it is drawn on South but not linked. Cut Ground Floor through it with CUTLINE";
+        assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, cut));
+        s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": 1200 }))?;
+        assert_eq!(opening_cells(&s)?, read);
+        s.undo()?;
+        assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, cut), "one undo of the cut");
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_unlinked_by_hand_is_told_to_link() -> R {
+        let (mut s, plan) = window_on_both("cut", Some(1200.0))?;
+        assert!(of(&mut s, "openingSize")?.is_empty());
+        for id in read_document(s.doc()?)?.links.iter().map(|l| l.id.0).collect::<Vec<_>>() {
+            s.execute("unlink", &json!({ "linkId": id }))?;
+        }
+        assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, "it is drawn on South but not linked. Link its side there with LINK"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_inside_door_needs_a_section() -> R {
+        let (mut s, plan, _) = house()?;
+        layer(&mut s, "WALL-INT")?;
+        for (x0, x1) in [(200.0, 1000.0), (1900.0, 4800.0)] {
+            for y in [2000.0, 2100.0] {
+                s.execute("line", &json!({ "points": [[x0, y], [x1, y]] }))?;
+            }
+        }
+        opening(&mut s, "DOOR", (1000.0, 2050.0), (1900.0, 2050.0))?;
+        assert_eq!(
+            of(&mut s, "openingSize")?,
+            one(Some("A101"), Some(plan), "A101: door D01 in Ground Floor has no height or sill: no section cuts it")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_opening_a_section_cuts_undrawn_gets_no_false_reason() -> R {
+        let (mut s, plan) = window_south()?;
+        section_through(&mut s, plan, &[], 3000.0)?;
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(of(&mut s, "openingSize")?, one(Some("A101"), Some(plan), "A101: window W01 in Ground Floor has no height or sill"));
         Ok(())
     }
 
