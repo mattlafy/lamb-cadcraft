@@ -45,6 +45,8 @@
 //!   set's numbered general notes, printed on `A001` beside the drawing list — see [`crate::titleblock`].
 //! - `bomtable {layout?, at?}` (`bom`): the framing BOM — repeat copies and placed corner and jamb
 //!   details counted per level — as a table on layout `BOM` — see [`crate::bom`].
+//! - `stocksize {layer, length? | width?, height? | clear?}` (`stk`): the size a layer the framing BOM
+//!   counts is bought in, from which the BOM says how many to order — see [`crate::stocksize`].
 //! - `openingschedule {layout?, at?}` (`osch`): the door and window schedule, marks computed in row
 //!   order, as a table on layout `A602` — see [`crate::schedule`].
 //! - `room {viewId?, at, name, number?}` (`rm`): names the space of a placed plan containing `at`; its
@@ -1005,6 +1007,12 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_NOTES)
             .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::bom::bomtable_machine),
+        CommandSpec::new("stocksize", "Stock Size", crate::stocksize::stocksize)
+            .alias(&["stk"])
+            .params("{layer, length? | width?, height? | clear?: bool} → {layer, size: {lengthMm} | {widthMm, heightMm} | null, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_INSERT_SCHEDULES)
+            .interactive(crate::stocksize::stocksize_machine),
         CommandSpec::new("openingschedule", "Opening Schedule", crate::schedule::openingschedule)
             .alias(&["osch"])
             .params("{layout?, at?}")
@@ -1369,6 +1377,7 @@ mod tests {
                 "Schedules & Notes",
                 &[
                     "bomtable",
+                    "stocksize",
                     "openingschedule",
                     "room",
                     "roomschedule",

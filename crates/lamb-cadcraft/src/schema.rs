@@ -150,6 +150,10 @@ pub struct LambDocument {
     /// The height and slope marks of the sections and elevations ([`crate::heightmarks`], `heightmark`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub height_marks: Vec<HeightMarkRecord>,
+    /// The size each layer's material is bought in, at most one per layer ([`crate::stocksize`],
+    /// `stocksize`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stock_sizes: Vec<StockSizeRecord>,
     /// Views HIDEVIEW set aside ([`crate::hideview`]): out of `views`, so every reader treats them
     /// as deleted; UNHIDEVIEW puts one back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -177,6 +181,23 @@ pub struct GridNameRecord {
     pub entity_id: Id,
     pub segment_index: usize,
     pub name: String,
+}
+
+/// The size the material of layer `layer` is bought in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StockSizeRecord {
+    pub layer: String,
+    #[serde(flatten)]
+    pub size: StockSize,
+}
+
+/// A stock size, mm.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum StockSize {
+    Stick { length_mm: f64 },
+    Sheet { width_mm: f64, height_mm: f64 },
 }
 
 /// What a height mark shows of its line ([`crate::heightmarks`]).
@@ -280,6 +301,7 @@ impl LambDocument {
             layer_hatch_views: Vec::new(),
             grid_names: Vec::new(),
             height_marks: Vec::new(),
+            stock_sizes: Vec::new(),
             hidden_views: Vec::new(),
         }
     }
