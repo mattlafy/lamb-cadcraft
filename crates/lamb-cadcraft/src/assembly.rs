@@ -3143,6 +3143,49 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// LAMB T826: a floor between two storeys stops the lower left wall's tag, and the upper storey's
+    /// outside walls are laid too, every band measured from the outer face.
+    #[test]
+    fn a_two_storey_section_lays_every_outside_wall_from_its_outer_face() -> R {
+        let (mut s, sec) = section_fixture(150.0, None, |s| {
+            let rects = [("FLOOR", 0, 2700, 5000, 3000), ("WALL-EXT", 0, 0, 300, 2700), ("WALL-EXT", 4700, 0, 5000, 2700)];
+            for (layer, u0, z0, u1, z1) in rects.into_iter().chain([("WALL-EXT", 0, 3000, 300, 5700), ("WALL-EXT", 4700, 3000, 5000, 5700)]) {
+                let cmd = if s.doc()?.layers.iter().any(|l| l.name == layer) { "layer.current" } else { "layer.new" };
+                s.execute(cmd, &json!({ "name": layer, "current": true }))?;
+                s.execute("pline", &json!({ "vertices": [[u0, z0], [u1, z0], [u1, z1], [u0, z1]], "closed": true }))?;
+            }
+            Ok(())
+        })?;
+        s.execute("assemblyplan", &json!({ "viewId": sec.0 }))?;
+        let d = s.doc()?;
+        let (graph, _) = graph_and_sides(&DrawingProject::new(d)?, sec);
+        let mut outer = Vec::new();
+        for r in assembly_lines(d, sec)? {
+            let RunCurve::Line { from, to } = graph.runs[r.run].centreline else { return Err("arc run".into()) };
+            if (from.x - to.x).abs() > 1e-6 {
+                continue;
+            }
+            assert_eq!((r.skipped.as_deref(), r.bands), (None, 2), "wall at u {} z {}", from.x, from.y);
+            // `SD`'s first line is 50 mm in from the exterior face, its second on the interior one.
+            let mut us: Vec<f64> = r.lines[..2].iter().map(|l| r6(l.from.x)).collect();
+            us.sort_by(f64::total_cmp);
+            outer.push((us, from.y.min(to.y) > 2700.0));
+        }
+        outer.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)));
+        let (left, right) = (vec![50.0, 300.0], vec![4700.0, 4950.0]);
+        assert_eq!(outer, [(left.clone(), false), (left, true), (right.clone(), false), (right, true)]);
+        // The laid block holds the upper storey's bands.
+        let block = d.block(&assembly_block_name(sec)).ok_or("no block")?;
+        for u in [50.0, 4950.0] {
+            let laid = block
+                .entities
+                .iter()
+                .any(|e| matches!(&e.kind, EntityKind::Line(l) if r6(l.a.x) == u && r6(l.b.x) == u && l.a.y.max(l.b.y) > 5000.0));
+            assert!(laid, "no upper band at u {u}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_section_detail_lays_its_bands_and_repeats_along_the_section_s_cut_wall() -> R {
         let (mut s, sec) = section_wall(300.0)?;
