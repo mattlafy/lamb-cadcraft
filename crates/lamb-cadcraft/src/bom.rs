@@ -388,6 +388,28 @@ pub(crate) fn schedule_table(title: &str, header: &[&str], col_widths: &[f64], r
     }
 }
 
+/// `t` with each row as tall as its tallest cell's text needs, laid out as the renderer draws it:
+/// the wrapped text and the cell margin above and below it, up to a whole mm, and never less than
+/// the row's height in `t`.
+pub(crate) fn fit_rows(d: &Drawing, mut t: Table) -> Table {
+    let style = cadcraft_render::table_style_of(d, &t);
+    // The renderer scales the style's margins by the table's text height.
+    let k = Some(t.text_height / style.text_height).filter(|k| k.is_finite() && *k > 0.0).unwrap_or(1.0);
+    for text in &cadcraft_render::table_geometry(d, &t).texts {
+        let margin = style.cell_style(t.cell_style_name(text.row, text.col)).margin_v * k;
+        let need = cadcraft_render::layout_table_text(d, text).bounds.height() + 2.0 * margin;
+        if let Some(h) = t.row_heights.get_mut(text.row).filter(|_| need.is_finite()) {
+            *h = h.max((need - TOLERANCE.coincidence_mm).ceil());
+        }
+    }
+    t
+}
+
+/// Whether two tables have rows of the same heights.
+pub(crate) fn same_heights(a: &Table, b: &Table) -> bool {
+    a.row_heights.len() == b.row_heights.len() && a.row_heights.iter().zip(&b.row_heights).all(|(x, y)| (x - y).abs() <= TOLERANCE.coincidence_mm)
+}
+
 /// One total per (level, item) of `rows`, in row order: counted from the item's plan rows on that
 /// level (summed), else from its one vertical-view row with the greatest count (first on a tie),
 /// since two sections through one floor cut the same members. `each_mm` is the longest over all
@@ -513,7 +535,7 @@ pub(crate) fn layout_sheet(d: &Drawing, layout: &str) -> Result<Sheet> {
     }
 }
 
-/// Writes the table `make` builds to `layout`, created if absent, in place of any table titled
+/// Writes the table `make` builds, its rows fitted to their text, to `layout`, created if absent, in place of any table titled
 /// `title` there: at `at`, or else the top-left corner of the sheet's usable area.
 fn write_table(d: &mut Drawing, layout: &str, title: &str, at: Option<Point2>, make: &dyn Fn(Point2) -> Table) -> Result<cadcraft_doc::Handle> {
     ensure_sheet_layout(d, layout)?;
@@ -525,7 +547,8 @@ fn write_table(d: &mut Drawing, layout: &str, title: &str, at: Option<Point2>, m
             Point2 { x: area.min.x, y: area.max.y }
         }
     };
-    d.add(&Space::Paper(layout.to_owned()), Common::default(), EntityKind::Table(make(at))).map_err(other)
+    let table = fit_rows(d, make(at));
+    d.add(&Space::Paper(layout.to_owned()), Common::default(), EntityKind::Table(table)).map_err(other)
 }
 
 /// What [`refresh_table`] did.
@@ -536,7 +559,7 @@ pub(crate) enum Refreshed {
 }
 
 /// Brings the table titled `title` on `layout` up to what `make` builds, where it stands: a table
-/// with the same cell text is left alone (`None`), a different one replaced at its own corner, a
+/// with the same cell text and row heights ([`fit_rows`]) is left alone (`None`), a different one replaced at its own corner, a
 /// missing one written at `default_at`, or else the sheet's usable top-left.
 pub(crate) fn refresh_table(
     d: &mut Drawing,
@@ -545,12 +568,12 @@ pub(crate) fn refresh_table(
     default_at: Option<Point2>,
     make: &dyn Fn(Point2) -> Table,
 ) -> Result<Option<Refreshed>> {
-    let texts = |t: &Table| -> Vec<Vec<String>> { t.cells.iter().map(|r| r.iter().map(|c| c.text.clone()).collect()).collect() };
     let at = match titled_table(d, layout, title) {
         None => None,
         Some(t) => {
             let at = Point2 { x: t.insert.x, y: t.insert.y };
-            if texts(t) == texts(&make(at)) {
+            let want = fit_rows(d, make(at));
+            if longtable::same_text(t, &want) && same_heights(t, &want) {
                 return Ok(None);
             }
             Some(at)

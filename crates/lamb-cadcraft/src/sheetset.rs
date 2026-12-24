@@ -32,8 +32,10 @@
 //! The set's general notes ([`crate::titleblock`], `generalnote`) go on `A001` too, as a `General
 //! Notes` table right of the Drawing List. Below the Drawing List `A001` carries a `Legend` of the generated
 //! symbols the set uses ([`crate::legend`], LAMB T696), made, updated or removed the same way. Each table is compared with what it would become and replaced, at its own corner, only when its
-//! text differs. The BOM, the opening schedule and the room schedule continue in further parts and on
-//! sheets `A611`, … when longer than their sheet ([`crate::longtable`], LAMB T799), each such sheet
+//! text or its row heights differ, a row being as tall as its text ([`crate::bom::fit_rows`], LAMB
+//! T811). The BOM, the opening and room schedules and the wall types continue in further parts and on
+//! sheets `A611`, …, and the general notes on `A002`, …, when longer than their sheet
+//! ([`crate::longtable`], LAMB T799), each such sheet
 //! listed and bookmarked by its first part's title and named in the message as removed once it is no
 //! longer needed. Any other table taller than the sheet is written whole and the message says it runs off.
 //! All of it is one undo step; nothing to change changes nothing.
@@ -108,7 +110,7 @@ use crate::bom::{self, Refreshed};
 use crate::commands::{bad, edited_view, id_value, name_input, other, point_param};
 use crate::detailsheets::{lay_detail_sheets, next_sheet_name};
 use crate::floorareas::{self, FLOOR_AREAS_TITLE, refresh_floor_areas};
-use crate::longtable;
+use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::rooms::refresh_room_schedule;
 use crate::schedule::refresh_opening_schedule;
@@ -117,9 +119,9 @@ use crate::sheets::{
     DEFAULT_SHEET_PAPER, VPORT_LAYER, create_enlarged_sheet, create_packed_sheet, create_sheet, enlarged_area, enlarged_scale, ensure_vport_layer,
     pack_verticals, refit_viewport, sheet_paper_size, view_drawn, view_placed, view_sheet_ref, viewport_scale, window_fits,
 };
-use crate::titleblock::{NOTES_TITLE, is_lamb_sheet, is_sheet_name, refresh_notes, sheet_issues, sheet_title, typed_title};
+use crate::titleblock::{is_lamb_sheet, is_sheet_name, refresh_notes, sheet_issues, sheet_title, typed_title};
 use crate::vptitles::scale_label;
-use crate::walltypes::{self, WALL_TYPES_TITLE, refresh_wall_types};
+use crate::walltypes::refresh_wall_types;
 
 const PLAN_PREFIX: &str = "A1";
 const ELEVATION_PREFIX: &str = "A2";
@@ -132,10 +134,9 @@ const FRAMING_GROUP: &str = "framing";
 const SITE_GROUP: &str = "site";
 /// The first site plan's sheet, ahead of the plans'.
 const SITE_SHEET: &str = "A100";
-pub(crate) const BOM_PREFIX: &str = "A6";
 pub(crate) const LIST_SHEET: &str = "A001";
 pub(crate) const LIST_TITLE: &str = "Drawing List";
-const LIST_COL_WIDTHS: [f64; 3] = [30.0, 150.0, 15.0];
+pub(crate) const LIST_COL_WIDTHS: [f64; 3] = [30.0, 150.0, 15.0];
 
 /// The drawn site plans, the placed plans, elevations and sections, then the placed views with an assembly block (plans
 /// in level order, then verticals in document order), as (group, prefix, [(view, name)]) in set
@@ -221,13 +222,12 @@ pub(crate) fn set_sheets(d: &Drawing) -> Vec<String> {
     ls.into_iter().map(|l| l.name.clone()).collect()
 }
 
-/// Brings `A001`'s list up to the set sheets, once there is another to list. Orders the tabs first,
+/// Brings the list on `A001`, which stands, up to the set sheets, once there is another to list. Orders the tabs first,
 /// since the list follows them; `known` is as for [`order_tabs`].
 fn refresh_list(d: &mut Drawing, known: &[String]) -> Result<Option<Refreshed>> {
     if set_sheets(d).iter().all(|n| n == LIST_SHEET) {
         return Ok(None);
     }
-    bom::ensure_sheet_layout(d, LIST_SHEET)?;
     order_tabs(d, known);
     let Some(want) = list_table(d, Point2 { x: 0.0, y: 0.0 })? else { return Ok(None) };
     bom::refresh_table(d, LIST_SHEET, LIST_TITLE, None, &|at| Table { insert: Vec3::new(at.x, at.y, 0.0), ..want.clone() })
@@ -285,12 +285,11 @@ fn table_report(layout: &str, group: &str, title: &str, change: Refreshed) -> (S
     (part, json!({ "layout": layout, "group": group, "viewIds": [] }))
 }
 
-/// Brings the BOM, the opening schedule and the room schedule up to date, a report for each sheet
-/// they were written on. Returns how many sheets they left, which `parts` names.
-fn refresh_long_tables(d: &mut Drawing, parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> Result<usize> {
+/// Reports what a continued table did, a part of the message for each sheet and an entry in `sheets`
+/// for each it was written on. Returns how many sheets it left.
+fn report_long(group: &str, changes: Vec<SheetChange>, parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> usize {
     let mut left = 0;
-    let tables = [("bom", bom::refresh_bom(d)?), ("schedule", refresh_opening_schedule(d)?), ("schedule", refresh_room_schedule(d)?)];
-    for (group, change) in tables.into_iter().flat_map(|(group, changes)| changes.into_iter().map(move |c| (group, c))) {
+    for change in changes {
         if let Some(what) = change.what {
             let (part, sheet) = table_report(&change.layout, group, &change.title, what);
             parts.push(part);
@@ -300,23 +299,42 @@ fn refresh_long_tables(d: &mut Drawing, parts: &mut Vec<String>, sheets: &mut Ve
             left += 1;
         }
     }
+    left
+}
+
+/// Brings the BOM, the opening schedule, the room schedule and the wall types up to date. Returns
+/// how many sheets they left.
+fn refresh_long_tables(d: &mut Drawing, parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> Result<usize> {
+    let mut left = 0;
+    left += report_long("bom", bom::refresh_bom(d)?, parts, sheets);
+    left += report_long("schedule", refresh_opening_schedule(d)?, parts, sheets);
+    left += report_long("schedule", refresh_room_schedule(d)?, parts, sheets);
+    left += report_long("schedule", refresh_wall_types(d)?, parts, sheets);
     Ok(left)
 }
 
 /// Brings `A001` up to date — its Drawing List, General Notes and Legend, in that order — and puts
-/// what changed at the front of what is reported.
-fn refresh_cover(d: &mut Drawing, known: &[String], parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> Result<()> {
-    let changes = [
-        ("list", LIST_TITLE, refresh_list(d, known)?),
-        ("notes", NOTES_TITLE, refresh_notes(d)?),
-        ("legend", crate::legend::LEGEND_TITLE, crate::legend::refresh_legend(d)?),
-    ];
-    for (k, (group, title, change)) in changes.into_iter().filter_map(|(g, t, c)| Some((g, t, c?))).enumerate() {
-        let (part, sheet) = table_report(LIST_SHEET, group, title, change);
-        parts.insert(k, part);
-        sheets.insert(k, sheet);
+/// what changed at the front of what is reported. Returns how many sheets the notes left.
+fn refresh_cover(d: &mut Drawing, known: &[String], parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> Result<usize> {
+    if set_sheets(d).iter().any(|n| n != LIST_SHEET) {
+        bom::ensure_sheet_layout(d, LIST_SHEET)?;
     }
-    Ok(())
+    // The notes' further sheets have rows in the list, so the notes are written first.
+    let notes = refresh_notes(d)?;
+    let (mut front, mut front_sheets) = (Vec::new(), Vec::new());
+    let whole = |group: &str, title: &str, change: Option<Refreshed>, front: &mut Vec<String>, front_sheets: &mut Vec<Value>| {
+        if let Some(change) = change {
+            let (part, sheet) = table_report(LIST_SHEET, group, title, change);
+            front.push(part);
+            front_sheets.push(sheet);
+        }
+    };
+    whole("list", LIST_TITLE, refresh_list(d, known)?, &mut front, &mut front_sheets);
+    let left = report_long("notes", notes, &mut front, &mut front_sheets);
+    whole("legend", crate::legend::LEGEND_TITLE, crate::legend::refresh_legend(d)?, &mut front, &mut front_sheets);
+    parts.splice(0..0, front);
+    sheets.splice(0..0, front_sheets);
+    Ok(left)
 }
 
 /// Brings sheets made before they plotted as drawings along: LAMB viewports on layer `0` move to
@@ -531,24 +549,15 @@ pub(crate) fn sheetset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (refit, refit_labels, unplaced) = refit_viewports(&mut d)?;
     // The BOM's row in the list needs the BOM, so the BOM goes first; set order in what is reported.
-    let left = refresh_long_tables(&mut d, &mut parts, &mut sheets)?;
-    let short = [
-        (walltypes::DEFAULT_LAYOUT, WALL_TYPES_TITLE, refresh_wall_types(&mut d)?),
-        (floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE, refresh_floor_areas(&mut d)?),
-    ];
-    for (layout, title, change) in short.into_iter().filter_map(|(l, t, c)| Some((l, t, c?))) {
-        let (part, sheet) = table_report(layout, "schedule", title, change);
+    let mut left = refresh_long_tables(&mut d, &mut parts, &mut sheets)?;
+    if let Some(change) = refresh_floor_areas(&mut d)? {
+        let (part, sheet) = table_report(floorareas::DEFAULT_LAYOUT, "schedule", FLOOR_AREAS_TITLE, change);
         parts.push(part);
         sheets.push(sheet);
     }
-    refresh_cover(&mut d, &known, &mut parts, &mut sheets)?;
+    left += refresh_cover(&mut d, &known, &mut parts, &mut sheets)?;
     let mut off_sheet: Vec<String> = Vec::new();
-    for (layout, title) in [
-        (LIST_SHEET, LIST_TITLE),
-        (LIST_SHEET, NOTES_TITLE),
-        (walltypes::DEFAULT_LAYOUT, WALL_TYPES_TITLE),
-        (floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE),
-    ] {
+    for (layout, title) in [(LIST_SHEET, LIST_TITLE), (floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE)] {
         if bom::table_runs_off(&d, layout, title)? {
             off_sheet.push(format!("{layout} {title}"));
         }

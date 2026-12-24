@@ -1,15 +1,18 @@
-//! A schedule longer than its sheet (LAMB T799): the Framing BOM, the Opening Schedule and the Room
-//! Schedule continue beside themselves and then on further sheets, so every row prints.
+//! A table longer than its sheet (LAMB T799, T811): the Framing BOM, the Opening Schedule, the Room
+//! Schedule, the Wall Types and the General Notes continue beside themselves and then on further
+//! sheets, so every row prints.
 //!
-//! [`refresh`] writes a table to its home sheet (`A601`, `A602`, `A603`). One that fits there is one
+//! [`refresh`] writes a table to its home sheet (`A601` to `A604`, `A001`). One that fits there is one
 //! table, as its builder makes it. A longer one is cut at whole rows into parts: part 1 keeps the
 //! title and the home sheet, part `n` is titled `<title> (n)` and repeats the header row. Parts run
 //! left to right, [`GAP`] apart with their tops level with part 1's, while they fit the sheet's
 //! [`usable_area`]; the next one then opens a continuation sheet at its usable top-left, the lowest
-//! free `A6nn` from `A611`. No part holds only its title and header, and a row its builder glues to
+//! free number of the home sheet's family (its first two characters): `A6nn` from `A611`, `A0nn` from
+//! `A002`. On `A001`, where the Drawing List and the Legend stand, only part 1 is drawn. Rows are as
+//! tall as their text ([`crate::bom::fit_rows`]). No part holds only its title and header, and a row its builder glues to
 //! the one above (a BOM level's `total`, the rooms' `Total`) is never first in a part.
 //!
-//! Parts are recognised by title alone, on the home sheet and the `A6nn` sheets, so nothing is
+//! Parts are recognised by title alone, on the home sheet and its family's, so nothing is
 //! stored. Part 1 stays where the user moved it and the others are measured from it; when no row
 //! fits under it there it holds one row (with any glued to it) and the rest opens a new sheet. A
 //! continuation sheet belongs to one schedule and is reused by it in part order, never renumbered.
@@ -22,10 +25,10 @@ use cadcraft_geom::{Bounds2, Vec3};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
 
-use crate::bom::{Refreshed, ensure_sheet_layout, layout_sheet};
+use crate::bom::{Refreshed, ensure_sheet_layout, fit_rows, layout_sheet, same_heights};
 use crate::commands::other;
 use crate::sheets::usable_area;
-use crate::sheetset::{BOM_PREFIX, renumber_tabs, tab_names};
+use crate::sheetset::{LIST_SHEET, renumber_tabs, tab_names};
 use crate::titleblock::FRAME_LAYER;
 use crate::vptitles::TITLE_LAYER;
 
@@ -33,6 +36,8 @@ use crate::vptitles::TITLE_LAYER;
 const GAP: f64 = 10.0;
 /// The first continuation sheet's number.
 const FIRST_SHEET: u32 = 11;
+/// The first continuation sheet's number after `A001`.
+const FIRST_AFTER_LIST: u32 = 2;
 /// The title and header rows every part has.
 const HEAD_ROWS: usize = 2;
 
@@ -78,9 +83,19 @@ fn part_number(e: &Entity, title: &str) -> Option<usize> {
     (n > 1 && *text == part_title(title, n)).then_some(n)
 }
 
-/// `A6nn`'s number.
-fn sheet_number(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix(BOM_PREFIX)?;
+/// What the names of `home` and its continuation sheets start with.
+fn family(home: &str) -> &str {
+    home.get(..2).unwrap_or(home)
+}
+
+/// The number of `home`'s first continuation sheet.
+fn first_sheet(home: &str) -> u32 {
+    if home == LIST_SHEET { FIRST_AFTER_LIST } else { FIRST_SHEET }
+}
+
+/// The number of a sheet of `family`: `A6nn`'s in `A6`.
+fn sheet_number(name: &str, family: &str) -> Option<u32> {
+    let digits = name.strip_prefix(family)?;
     (digits.len() == 2 && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
 }
 
@@ -98,10 +113,14 @@ fn held_on(d: &Drawing, home: &str, name: &str, title: &str) -> Vec<Held> {
     held
 }
 
-/// Every part of `title`, on `home` and the `A6nn` sheets, in part order.
+/// Every part of `title`, on `home` and its family's sheets, in part order.
 fn held(d: &Drawing, home: &str, title: &str) -> Vec<Held> {
-    let mut all: Vec<Held> =
-        d.layouts.iter().filter(|l| l.name == home || sheet_number(&l.name).is_some()).flat_map(|l| held_on(d, home, &l.name, title)).collect();
+    let mut all: Vec<Held> = d
+        .layouts
+        .iter()
+        .filter(|l| l.name == home || sheet_number(&l.name, family(home)).is_some())
+        .flat_map(|l| held_on(d, home, &l.name, title))
+        .collect();
     all.sort_by_key(|h| h.n);
     all
 }
@@ -123,7 +142,7 @@ fn fits_under(t: &Table, top: f64, area: &Bounds2) -> bool {
 pub(crate) fn corner_if_whole(d: &Drawing, layout: &str, make: &dyn Fn(Point2) -> Table) -> Result<Option<Point2>> {
     let area = area_of(d, layout)?;
     let at = top_left(&area);
-    Ok(fits_under(&make(at), at.y, &area).then_some(at))
+    Ok(fits_under(&fit_rows(d, make(at)), at.y, &area).then_some(at))
 }
 
 /// The cutting of one whole table.
@@ -195,13 +214,15 @@ impl Cutter<'_> {
 }
 
 /// The next continuation sheet: the next of `reuse`, else a new one, noted in `made`.
-fn next_sheet(d: &mut Drawing, reuse: &mut impl Iterator<Item = String>, title: &str, made: &mut Vec<String>) -> Result<String> {
+fn next_sheet(d: &mut Drawing, home: &str, reuse: &mut impl Iterator<Item = String>, title: &str, made: &mut Vec<String>) -> Result<String> {
     if let Some(name) = reuse.next() {
         return Ok(name);
     }
-    let name = (FIRST_SHEET..100).map(|k| format!("{BOM_PREFIX}{k:02}")).find(|n| d.layout(n).is_none()).ok_or_else(|| {
-        other(format!("{title} needs more sheets than {BOM_PREFIX}{FIRST_SHEET} to {BOM_PREFIX}99: use a larger sheet (SHEETSIZE)"))
-    })?;
+    let (family, first) = (family(home), first_sheet(home));
+    let name = (first..100)
+        .map(|k| format!("{family}{k:02}"))
+        .find(|n| d.layout(n).is_none())
+        .ok_or_else(|| other(format!("{title} needs more sheets than {family}{first:02} to {family}99: use a larger sheet (SHEETSIZE)")))?;
     ensure_sheet_layout(d, &name)?;
     made.push(name.clone());
     Ok(name)
@@ -229,8 +250,10 @@ fn lay_parts(d: &mut Drawing, home: &str, title: &str, whole: &Table, glued: Glu
         let room = at.y - area.min.y;
         let mut end = cutter.end(start, room);
         let too_wide = !sheet_start && at.x + width > area.max.x + TOLERANCE.coincidence_mm;
-        if !sheet_start && (too_wide || end == start) {
-            layout = next_sheet(d, &mut reuse, title, made)?;
+        // Nothing goes beside the first part on A001: the Drawing List and Legend stand there.
+        let alone = layout == home && home == LIST_SHEET;
+        if !sheet_start && (too_wide || alone || end == start) {
+            layout = next_sheet(d, home, &mut reuse, title, made)?;
             area = area_of(d, &layout)?;
             at = top_left(&area);
             sheet_start = true;
@@ -268,14 +291,14 @@ pub(crate) fn joined_text(d: &Drawing, home: &str, title: &str) -> Option<Vec<Ve
     out
 }
 
-fn same_text(a: &Table, b: &Table) -> bool {
+pub(crate) fn same_text(a: &Table, b: &Table) -> bool {
     a.cells.len() == b.cells.len() && a.cells.iter().zip(&b.cells).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.text == q.text))
 }
 
 /// Brings the part `handle` up to `want`; whether it had to change.
 fn update_part(d: &mut Drawing, handle: Handle, want: &Table) -> Result<bool> {
     let Some(EntityKind::Table(now)) = d.entity(handle).map(|e| &e.kind) else { return Ok(false) };
-    let same = same_text(now, want);
+    let same = same_text(now, want) && same_heights(now, want);
     if same && (now.insert.x - want.insert.x).hypot(now.insert.y - want.insert.y) <= TOLERANCE.coincidence_mm {
         return Ok(false);
     }
@@ -313,13 +336,15 @@ fn only_generated(d: &Drawing, layout: &str) -> bool {
     })
 }
 
-/// Puts each sheet of `made` straight after the last `A6nn` sheet numbered below it, else before the
-/// first `A6nn` sheet. The home sheet moves only from behind a continuation sheet.
-fn seat_tabs(d: &mut Drawing, made: &[String]) {
+/// Puts each sheet of `made` straight after the last sheet of `home`'s family numbered below it, else
+/// before the family's first. The home sheet moves only from behind a continuation sheet.
+fn seat_tabs(d: &mut Drawing, home: &str, made: &[String]) {
+    let first = first_sheet(home);
+    let sheet_number = |n: &str| sheet_number(n, family(home));
     for name in made {
         let mut order = tab_names(d);
-        let continued = order.iter().any(|n| n != name && sheet_number(n).is_some_and(|k| k >= FIRST_SHEET));
-        if !continued && sheet_number(name).is_some_and(|k| k < FIRST_SHEET) {
+        let continued = order.iter().any(|n| n != name && sheet_number(n).is_some_and(|k| k >= first));
+        if !continued && sheet_number(name).is_some_and(|k| k < first) {
             continue;
         }
         order.retain(|n| n != name);
@@ -348,7 +373,7 @@ pub(crate) fn refresh(
     let before = held(d, home, title);
     let stands = crate::bom::titled_table(d, home, title).map(|t| Point2 { x: t.insert.x, y: t.insert.y });
     let area = area_of(d, home)?;
-    let whole = make(at.or(stands).unwrap_or_else(|| top_left(&area)));
+    let whole = fit_rows(d, make(at.or(stands).unwrap_or_else(|| top_left(&area))));
     let parts = if fits_under(&whole, whole.insert.y, &area) {
         vec![Part { layout: home.to_owned(), table: whole }]
     } else {
@@ -382,13 +407,34 @@ pub(crate) fn refresh(
         if parts.iter().any(|p| p.layout == h.layout) || out.iter().any(|c| c.layout == h.layout) {
             continue;
         }
-        if h.layout != home && only_generated(d, &h.layout) {
-            d.layouts.retain(|l| l.name != h.layout);
-        }
-        out.push(SheetChange { layout: h.layout.clone(), title: part_title(title, h.n), what: None });
+        out.push(left(d, home, title, h));
     }
-    seat_tabs(d, &made);
+    seat_tabs(d, home, &made);
     Ok(out)
+}
+
+/// Notes that the schedule left `h`'s sheet, which goes too when it is a continuation sheet with
+/// nothing else on it.
+fn left(d: &mut Drawing, home: &str, title: &str, h: &Held) -> SheetChange {
+    if h.layout != home && only_generated(d, &h.layout) {
+        d.layouts.retain(|l| l.name != h.layout);
+    }
+    SheetChange { layout: h.layout.clone(), title: part_title(title, h.n), what: None }
+}
+
+/// Removes every part of `title`. Returns the sheets it left.
+pub(crate) fn remove(d: &mut Drawing, home: &str, title: &str) -> Vec<SheetChange> {
+    let mut before = held(d, home, title);
+    for h in &before {
+        d.remove_entity(h.handle);
+    }
+    let mut seen: Vec<String> = Vec::new();
+    before.retain(|h| {
+        let new = !seen.contains(&h.layout);
+        seen.push(h.layout.clone());
+        new
+    });
+    before.iter().map(|h| left(d, home, title, h)).collect()
 }
 
 /// Makes `d` the session's drawing, in one undo step; a session on a sheet `d` no longer has goes
@@ -766,6 +812,186 @@ mod tests {
         assert!(changes.iter().any(|c| c.layout == "A611" && c.what.is_none()), "{changes:?}");
         assert_eq!(check(&d, "A602", "Opening Schedule", &few)?.len(), 1);
         assert!(d.layout("A611").is_none());
+        Ok(())
+    }
+
+    /// Whether every cell's text lies in its own row, both as the renderer lays them out.
+    fn text_fits(d: &Drawing, t: &Table) -> bool {
+        cadcraft_render::table_geometry(d, t).texts.iter().all(|x| {
+            let top = t.insert.y - t.row_heights.iter().take(x.row).sum::<f64>();
+            let bottom = top - t.row_heights[x.row];
+            let b = cadcraft_render::layout_table_text(d, x).bounds;
+            b.max.y <= top + 1e-6 && b.min.y >= bottom - 1e-6
+        })
+    }
+
+    /// A text of `n` characters or just over, in words.
+    fn long_text(n: usize) -> String {
+        "Fix all timber as shown. ".repeat(n / 25 + 1).trim_end().to_owned()
+    }
+
+    fn set_notes(s: &mut Session, notes: Vec<String>) -> R {
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d)?;
+        doc.sheet_info.get_or_insert_with(Default::default).notes = notes;
+        write_document(d, &doc)?;
+        Ok(())
+    }
+
+    fn wall_type(k: usize, build_up: &str, used_in: Vec<String>) -> crate::walltypes::WallTypeRow {
+        crate::walltypes::WallTypeRow {
+            mark: format!("W{k}"),
+            detail: Id(k as u64),
+            name: format!("D{k}"),
+            build_up: build_up.to_owned(),
+            thickness_mm: 200.0,
+            repeats: String::new(),
+            used_in,
+        }
+    }
+
+    #[test]
+    fn a_row_is_as_tall_as_its_text_and_a_one_line_row_stays_7() -> R {
+        let mut s = project("ARCH D")?;
+        windows(&mut s, 3)?;
+        let mut d = s.doc()?.clone();
+        let mut openings = crate::schedule::opening_rows(&d);
+        openings[1].remarks = Some(long_text(200));
+        let layers = "13 GYP · 140 STUD · 12 PLY · 40 CAVITY · 20 CLADDING · 13 GYP · 140 STUD · 12 PLY";
+        let views = (1..9).map(|k| format!("Section {k}")).collect();
+        let types = [wall_type(1, layers, Vec::new()), wall_type(2, "13 GYP", views), wall_type(3, "13 GYP", Vec::new())];
+        let notes = ["Short.".to_owned(), long_text(400)];
+        let zero = Point2 { x: 0.0, y: 0.0 };
+        let tables = [
+            ("A001", "General Notes", crate::titleblock::notes_table(&notes, zero).ok_or("no notes")?, vec![1]),
+            ("A602", "Opening Schedule", crate::schedule::opening_table(&openings, zero), vec![1]),
+            ("A604", "Wall Types", crate::walltypes::wall_type_table(&types, zero), vec![0, 1]),
+        ];
+        for (home, title, raw, tall) in tables {
+            assert!(!text_fits(&d, &raw), "{title}: 7 mm rows do not hold it");
+            let make = |at: Point2| Table { insert: Vec3::new(at.x, at.y, 0.0), ..raw.clone() };
+            refresh(&mut d, home, title, None, &make, |_| false)?;
+            let t = crate::bom::titled_table(&d, home, title).ok_or("no table")?;
+            assert!(text_fits(&d, t), "{title}: {:?}", t.row_heights);
+            for (i, h) in t.row_heights.iter().enumerate() {
+                let is_tall = i.checked_sub(HEAD_ROWS).is_some_and(|k| tall.contains(&k));
+                assert!(if is_tall { *h > 7.0 && h.fract() == 0.0 } else { *h == 7.0 }, "{title} row {i}: {h}");
+            }
+            assert_eq!(refresh(&mut d, home, title, None, &make, |_| false)?, []);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rows_too_low_for_their_text_are_put_right_where_the_table_stands() -> R {
+        let mut s = project("ARCH D")?;
+        set_notes(&mut s, vec![long_text(400), "Short.".into()])?;
+        s.execute("sheetset", &json!({}))?;
+        let h = held(s.doc()?, "A001", "General Notes")[0].handle;
+        let of = |s: &Session| -> T<Table> { Ok(crate::bom::titled_table(s.doc()?, "A001", "General Notes").ok_or("no notes")?.clone()) };
+        let good = of(&s)?;
+        s.doc_mut()?.modify_entity(h, |e| {
+            if let EntityKind::Table(t) = &mut e.kind {
+                t.row_heights = vec![7.0; t.cells.len()];
+                t.insert.x += 5.0;
+                t.insert.y -= 30.0;
+            }
+        })?;
+        assert!(!text_fits(s.doc()?, &of(&s)?));
+        s.execute("sheetset", &json!({}))?;
+        let got = of(&s)?;
+        assert_eq!(got.row_heights, good.row_heights);
+        assert_eq!((got.insert.x, got.insert.y), (good.insert.x + 5.0, good.insert.y - 30.0), "at its own corner");
+        let undo = s.state()?.undo.len();
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo, "a second run changes nothing");
+        Ok(())
+    }
+
+    #[test]
+    fn long_general_notes_run_on_to_a002_listed_and_plotted_and_go_with_the_notes() -> R {
+        set_io(IoHooks {
+            read: |b, n| cadcraft_io::read(b, n).map_err(|e| e.to_string()),
+            write: |d, n| cadcraft_io::write(d, n).map_err(|e| e.to_string()),
+            plot: Some(|d, space, opts| cadcraft_io::plotter::plot(d, space, opts).map_err(|e| e.to_string())),
+        });
+        const NOTES: &str = "General Notes";
+        let mut s = project("ARCH D")?;
+        let notes: Vec<String> = (0..80).map(|k| format!("{k}: {}", long_text(400))).collect();
+        set_notes(&mut s, notes.clone())?;
+        let undo = s.state()?.undo.len();
+        let dir = crate::testdir::TempDir::new("longnotes")?;
+        let path = dir.join("set.pdf");
+        let r = s.execute("sheetset", &json!({ "pdf": path.to_string_lossy() }))?;
+        assert_eq!(s.state()?.undo.len(), undo + 1, "one undo step");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A002 General Notes (2)") && !m.contains("runs off")), "{r}");
+
+        let whole = crate::titleblock::notes_table(&notes, Point2 { x: 0.0, y: 0.0 }).ok_or("no notes")?;
+        let got = check(s.doc()?, "A001", NOTES, &whole)?;
+        assert_eq!(sheets_of(&got)[..2], ["A001", "A002"]);
+        assert_eq!(got.iter().filter(|(l, _)| l == "A001").count(), 1, "nothing beside the first part");
+        assert!(got.len() > 2 && got[2].0 == "A002", "parts go side by side on A002");
+        assert!(got.iter().all(|(_, t)| s.doc().is_ok_and(|d| text_fits(d, t))));
+        let list = crate::bom::titled_table(s.doc()?, "A001", "Drawing List").ok_or("no list")?;
+        assert!(got[0].1.insert.x > list.insert.x + list.col_widths.iter().sum::<f64>(), "right of the list");
+        let rows = texts(list);
+        assert_eq!(rows[HEAD_ROWS + 1][..2], ["A002".to_owned(), "General Notes (2)".to_owned()], "{rows:?}");
+        let marks = crate::sheetset::tests::bookmarks(&std::fs::read(&path)?)?;
+        assert_eq!(marks[..2], ["A001 Drawing List".to_owned(), "A002 General Notes (2)".to_owned()], "{marks:?}");
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo + 1, "a second run changes nothing");
+
+        // SETCHECK reads the parts as one table.
+        let stale = |s: &mut Session| -> T<bool> {
+            let r = s.execute("setcheck", &json!({}))?;
+            assert!(r["findings"].as_array().is_some_and(|f| f.iter().all(|f| f["kind"] != "outOfDate" || f["sheet"] == "A001")), "{r}");
+            Ok(r["message"].as_str().is_some_and(|m| m.contains("A001 General Notes is out of date: run SHEETSET")))
+        };
+        assert!(!stale(&mut s)?);
+        let h = held(s.doc()?, "A001", NOTES)[1].handle;
+        s.doc_mut()?.modify_entity(h, |e| {
+            if let EntityKind::Table(t) = &mut e.kind {
+                t.cells[HEAD_ROWS][1].text = "Changed".into();
+            }
+        })?;
+        assert!(stale(&mut s)?, "a note changed on A002");
+        s.execute("sheetset", &json!({}))?;
+        assert!(!stale(&mut s)?);
+
+        // Fewer notes: A002 goes.
+        set_notes(&mut s, notes[..2].to_vec())?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A002 General Notes (2) removed")), "{r}");
+        assert!(s.doc()?.layout("A002").is_none());
+
+        // The last note takes every part with it, the open sheet too.
+        set_notes(&mut s, notes.clone())?;
+        s.execute("sheetset", &json!({}))?;
+        set_notes(&mut s, notes[..1].to_vec())?;
+        s.state_mut()?.space = Space::Paper("A002".into());
+        s.execute("generalnote", &json!({ "remove": 1 }))?;
+        assert!(held(s.doc()?, "A001", NOTES).is_empty() && s.doc()?.layout("A002").is_none() && s.doc()?.layout("A001").is_some());
+        assert_eq!(s.state()?.space, Space::Model);
+        Ok(())
+    }
+
+    #[test]
+    fn long_wall_types_continue_beside_a_long_bom_each_on_its_own_sheets() -> R {
+        let s = project("A3")?;
+        let mut d = s.doc()?.clone();
+        let types: Vec<_> = (1..=60).map(|k| wall_type(k, "13 GYP · 140 STUD", vec!["Ground".into()])).collect();
+        let make = |at| crate::walltypes::wall_type_table(&types, at);
+        let write_types = |d: &mut Drawing| refresh(d, "A604", "Wall Types", None, &make, |_| false);
+        write(&mut d, 100)?;
+        write_types(&mut d)?;
+        write(&mut d, 200)?;
+        let zero = Point2 { x: 0.0, y: 0.0 };
+        let bom = sheets_of(&check(&d, HOME, TITLE, &bom_table(&rows(200), zero))?);
+        let walls = sheets_of(&check(&d, "A604", "Wall Types", &make(zero))?);
+        assert!(bom.len() > 2 && walls.len() > 1 && walls[0] == "A604" && walls[1].starts_with("A61"), "{bom:?} {walls:?}");
+        assert!(bom.iter().all(|l| !walls.contains(l)), "{bom:?} {walls:?}");
+        assert_eq!(write(&mut d, 200)?, []);
+        assert_eq!(write_types(&mut d)?, []);
         Ok(())
     }
 

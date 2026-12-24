@@ -63,12 +63,14 @@
 //! `n` (the rest renumber: a note's number is its position) and `{text, at: n}` replaces it; empty text
 //! or a number out of range is refused. One undo step each, returning `{notes, message}`; on a set with
 //! a sheet `A001` the `General Notes` table there ([`refresh_notes`], right of the Drawing List) changes
-//! in the same step. Typed, `General note:`; an empty answer cancels.
+//! in the same step, with the sheets `A002`, … it continues on when long ([`crate::longtable`]). Typed, `General note:`; an empty answer cancels.
 
 use std::sync::Arc;
 
 use cadcraft_doc::color::Color;
-use cadcraft_doc::{Attrib, AttribModes, Block, Common, Drawing, Entity, EntityKind, HAlign, Handle, Insert, Layout, Line, Space, Text, VAlign};
+use cadcraft_doc::{
+    Attrib, AttribModes, Block, Common, Drawing, Entity, EntityKind, HAlign, Handle, Insert, Layout, Line, Space, Table, Text, VAlign,
+};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::Vec3;
 use cadcraft_render::Sheet;
@@ -77,11 +79,12 @@ use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, Id};
 use serde_json::{Value, json};
 
-use crate::bom::{self, Refreshed};
+use crate::bom;
 use crate::commands::{bad, name_input, other};
+use crate::longtable::{self, SheetChange};
 use crate::schema::{EXT_KEY, Issue, LambDocument, SheetInfo, SheetTitle, read_document, read_entity_data, view_block_name, write_document};
 use crate::sheets::{SHEET_MARGIN_MM, frame_strip_width, numbered_viewports, usable_area, viewport_scale};
-use crate::sheetset::{LIST_SHEET, LIST_TITLE};
+use crate::sheetset::{LIST_COL_WIDTHS, LIST_SHEET, LIST_TITLE};
 use crate::vptitles::scale_label;
 
 const CMD: &str = "titleblock";
@@ -314,7 +317,8 @@ fn insert_of(w: &Wanted) -> Insert {
     }
 }
 
-fn frame_of(e: &Entity) -> Option<&Insert> {
+/// The insert of a sheet's generated border and title strip, when `e` is one.
+pub(crate) fn frame_of(e: &Entity) -> Option<&Insert> {
     match &e.kind {
         EntityKind::Insert(i) if i.block.to_ascii_uppercase().starts_with(FRAME_PREFIX) => Some(i),
         _ => None,
@@ -1051,20 +1055,26 @@ pub(crate) fn generalnote(s: &mut Session, p: &Value) -> Result<Value> {
     let mut d = s.doc()?.clone();
     write_document(&mut d, &doc).map_err(other)?;
     refresh_notes(&mut d)?;
-    *s.doc_mut()? = d;
+    longtable::commit(s, d)?;
     Ok(json!({ "notes": notes_json(&info.notes), "message": message }))
 }
 
-/// Brings `A001`'s General Notes table up to the set's notes: right of the Drawing List when new, at
-/// its own corner otherwise; with no notes an existing table is removed. Without `A001` nothing is
-/// drawn.
-pub(crate) fn refresh_notes(d: &mut Drawing) -> Result<Option<Refreshed>> {
+/// The General Notes table with its top-left corner at `at` (paper mm); `None` with no notes.
+pub(crate) fn notes_table(notes: &[String], at: Point2) -> Option<Table> {
+    let rows: Vec<Vec<String>> = notes.iter().enumerate().map(|(k, n)| vec![(k + 1).to_string(), n.clone()]).collect();
+    (!rows.is_empty()).then(|| bom::schedule_table(NOTES_TITLE, &NOTES_HEADER, &NOTES_COL_WIDTHS, &rows, at))
+}
+
+/// Brings `A001`'s General Notes table, and its parts on `A002`, …, up to the set's notes: right of
+/// the Drawing List, or of where that will stand, when new, at its own corner otherwise; with no
+/// notes every part is removed. Without `A001` nothing is drawn.
+pub(crate) fn refresh_notes(d: &mut Drawing) -> Result<Vec<SheetChange>> {
     if d.layout(LIST_SHEET).is_none() || !d.ext.contains_key(EXT_KEY) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let notes = read_document(d).map_err(other)?.sheet_info.unwrap_or_default().notes;
     if notes.is_empty() {
-        return Ok(bom::remove_table(d, LIST_SHEET, NOTES_TITLE).then_some(Refreshed::Updated));
+        return Ok(longtable::remove(d, LIST_SHEET, NOTES_TITLE));
     }
     let beside = bom::titled_table(d, LIST_SHEET, LIST_TITLE)
         .map(|t| Point2 { x: t.insert.x + t.col_widths.iter().sum::<f64>() + NOTES_GAP_MM, y: t.insert.y });
@@ -1073,13 +1083,11 @@ pub(crate) fn refresh_notes(d: &mut Drawing) -> Result<Option<Refreshed>> {
         None => {
             let sheet = cadcraft_render::sheet(d, LIST_SHEET).ok_or_else(|| other("A001 has no page"))?;
             let area = usable_area(&sheet);
-            Point2 { x: area.min.x, y: area.max.y }
+            Point2 { x: area.min.x + LIST_COL_WIDTHS.iter().sum::<f64>() + NOTES_GAP_MM, y: area.max.y }
         }
     };
-    let rows: Vec<Vec<String>> = notes.iter().enumerate().map(|(k, n)| vec![(k + 1).to_string(), n.clone()]).collect();
-    bom::refresh_table(d, LIST_SHEET, NOTES_TITLE, Some(default_at), &|at| {
-        bom::schedule_table(NOTES_TITLE, &NOTES_HEADER, &NOTES_COL_WIDTHS, &rows, at)
-    })
+    let at = bom::titled_table(d, LIST_SHEET, NOTES_TITLE).is_none().then_some(default_at);
+    longtable::refresh(d, LIST_SHEET, NOTES_TITLE, at, &|at| notes_table(&notes, at).unwrap_or_default(), |_| false)
 }
 
 /// GENERALNOTE at the command line: the note's text; an empty answer cancels.

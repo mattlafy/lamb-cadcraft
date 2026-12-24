@@ -12,7 +12,7 @@
 //! `walltypes {layout?, at?}` (`wtype`): the `Wall Types` table (`Mark | Detail | Build-up |
 //! Thickness | Repeats | Used in`) on layout `layout` (default `A604`, its sheet in the set
 //! ([`crate::sheetset`]), created without viewports when absent) at paper point `at`, placed and
-//! replaced as [`crate::schedule`]'s opening schedule is. Build-up is each layer's whole-mm thickness
+//! replaced as [`crate::schedule`]'s opening schedule is, continuing on `A611`, … when long. Build-up is each layer's whole-mm thickness
 //! then its name, `·`-separated from the reference face (`13 GYP · 140 STUD`; a zero-thickness layer
 //! shows its name alone); Thickness the largest band offset; Repeats `STUD @ 406` per repeat (its
 //! first member's layer and pitch length); Used in the views' names in document order. One undo
@@ -39,11 +39,12 @@ use lamb_core::geometry::point::{normalize2, sub2};
 
 use crate::annotations::k;
 use crate::assembly::{detail_layers, run_midpoint};
-use crate::bom::{self, Refreshed};
+use crate::bom;
 use crate::commands::{bad, edited_view, id_value, name_input, other};
 use crate::detailref::detail_reference;
 use crate::detailsheets::named;
 use crate::detailtags::{graph_and_sides, resolve_view_details, starts_with_ci};
+use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::repeats::detail_repeats;
 use crate::schedule::write_schedule;
@@ -250,13 +251,14 @@ pub fn wall_type_table(rows: &[WallTypeRow], at: Point2) -> Table {
     bom::schedule_table(WALL_TYPES_TITLE, &HEADER, &COL_WIDTHS, &cells, at)
 }
 
-/// Refreshes the Wall Types table on its set sheet from [`wall_type_rows`]; none touches nothing.
-pub(crate) fn refresh_wall_types(d: &mut Drawing) -> Result<Option<Refreshed>> {
+/// Refreshes the Wall Types table on its set sheet, and those it continues on, from
+/// [`wall_type_rows`]; none touches nothing.
+pub(crate) fn refresh_wall_types(d: &mut Drawing) -> Result<Vec<SheetChange>> {
     let rows = wall_type_rows(d);
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    bom::refresh_table(d, DEFAULT_LAYOUT, WALL_TYPES_TITLE, None, &|at| wall_type_table(&rows, at))
+    longtable::refresh(d, DEFAULT_LAYOUT, WALL_TYPES_TITLE, None, &|at| wall_type_table(&rows, at), |_| false)
 }
 
 /// WALLTYPES `{layout?, at?}`. See the module doc.
@@ -265,7 +267,7 @@ pub(crate) fn walltypes(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.is_empty() {
         return Err(other("No wall types: tag a wall with an edge detail first (DETAILTAG)"));
     }
-    let (layout, handle) = write_schedule(s, "walltypes", p, DEFAULT_LAYOUT, WALL_TYPES_TITLE, &|at| wall_type_table(&rows, at), None)?;
+    let (layout, handle) = write_schedule(s, "walltypes", p, DEFAULT_LAYOUT, WALL_TYPES_TITLE, &|at| wall_type_table(&rows, at), Some(|_| false))?;
     let message = format!("{WALL_TYPES_TITLE} on \"{layout}\": {} type{}.", rows.len(), if rows.len() == 1 { "" } else { "s" });
     let rows: Vec<Value> = rows
         .iter()
