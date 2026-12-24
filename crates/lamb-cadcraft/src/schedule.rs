@@ -4,7 +4,9 @@
 //! Computed on demand, never stored: one row per opening bridge of the wall graph of every placed
 //! plan, by level order, then document order, then x and y of the bridge's midpoint. Marks are
 //! `D01`, `D02`, … and `W01`, `W02`, … over the whole project in row order, so **they renumber when
-//! an opening is added or moves past another**. A type is the layer of the first entity spanning
+//! an opening is added or moves past another**, unless OPENINGNOTE typed one: a typed mark shows as
+//! typed, computed marks skip it ([`crate::openingnote`], LAMB T800), and should two openings carry
+//! the same one, the first in row order shows it. A kind is the layer of the first entity spanning
 //! the bridge: a name starting `DOOR` (ASCII case-insensitive) is a door, otherwise a window, the
 //! only other layer the wall graph takes an opening from.
 //!
@@ -38,10 +40,12 @@
 //! A table on that layout with that title is replaced; one undo step. On `A602` a table too long for
 //! the sheet continues in further parts and sheets ([`crate::longtable`], LAMB T799), and `layout`
 //! and `handle` are part 1's; on any other layout it is one table. No openings is refused,
-//! nothing changed. Returns `{layout, handle, rows: [{mark, type, level, width, height, sill,
-//! jambDetail}], message}`.
+//! nothing changed. When an opening has a typed type or remarks the table is `Mark | Kind | Type |
+//! Level | Width | Height | Sill | Jamb detail | Remarks`. Returns `{layout, handle, rows: [{mark,
+//! type, typeMark, level, width, height, sill, jambDetail, remarks}], message}`: `type` is the kind,
+//! `typeMark` and `remarks` what was typed, or null.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cadcraft_doc::{Drawing, EntityKind, Handle, Table};
@@ -66,6 +70,7 @@ use crate::bom;
 use crate::commands::{bad, name_input, other, point_param};
 use crate::detailtags::{graph_and_sides, resolve_view_openings, tags_in, wall_params};
 use crate::longtable::{self, Glued, SheetChange};
+use crate::openingnote::matched;
 use crate::project::DrawingProject;
 use crate::schema::view_block_name;
 use crate::views::internal_layer;
@@ -79,6 +84,9 @@ pub const UNREAD_MARK_Z_MM: f64 = 1200.0;
 pub const HIDE_U_MM: f64 = 300.0;
 const HEADER: [&str; 7] = ["Mark", "Type", "Level", "Width", "Height", "Sill", "Jamb detail"];
 const COL_WIDTHS: [f64; 7] = [15.0, 20.0, 30.0, 20.0, 20.0, 20.0, 45.0];
+/// The same once an opening has a typed type or remarks.
+const NOTED_HEADER: [&str; 9] = ["Mark", "Kind", "Type", "Level", "Width", "Height", "Sill", "Jamb detail", "Remarks"];
+const NOTED_COL_WIDTHS: [f64; 9] = [15.0, 20.0, 30.0, 30.0, 20.0, 20.0, 20.0, 45.0, 70.0];
 
 /// One opening of a placed plan. Lengths are millimetres, as computed.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +99,9 @@ pub struct OpeningRow {
     pub height: Option<f64>,
     pub sill: Option<f64>,
     pub jamb_detail: Option<String>,
+    /// The typed type and remarks ([`crate::openingnote`]).
+    pub type_mark: Option<String>,
+    pub remarks: Option<String>,
 }
 
 /// Where a plan shows an opening's mark, in the plan's local coordinates.
@@ -121,14 +132,18 @@ pub struct ElevationMark {
 
 /// One opening before its section and detail are read.
 #[derive(Clone, Debug)]
-struct Opening {
+pub(crate) struct Opening {
     bridge: usize,
     level: Option<usize>,
-    from: Point2,
-    to: Point2,
-    wall_width: f64,
-    mark: PlanMark,
-    door: bool,
+    pub(crate) from: Point2,
+    pub(crate) to: Point2,
+    pub(crate) wall_width: f64,
+    pub(crate) mark: PlanMark,
+    pub(crate) door: bool,
+    /// The bridge's opening entities.
+    pub(crate) ids: Arc<[Id]>,
+    /// The index of its [`crate::schema::OpeningRecord`]; never set on a kept opening.
+    pub(crate) record: Option<usize>,
 }
 
 /// The left of `run`'s direction of travel at `end`.
@@ -160,7 +175,8 @@ fn openings_of_plan(p: &DrawingProject<'_>, plan: Id) -> Vec<Opening> {
         let name = layer.and_then(|id| p.layers().iter().find(|l| l.id == id).map(|l| l.name.clone())).unwrap_or_default();
         let door = name.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("DOOR"));
         let mark = PlanMark { plan, mark: String::new(), at: lerp2(b.from, b.to, 0.5), out };
-        found.push(Opening { bridge, level: None, from: b.from, to: b.to, wall_width: run.width, mark, door });
+        let ids = b.opening_entity_ids.as_slice().into();
+        found.push(Opening { bridge, level: None, from: b.from, to: b.to, wall_width: run.width, mark, door, ids, record: None });
     }
     found
 }
@@ -179,14 +195,35 @@ struct KeptOpenings {
 static KEPT: Mutex<Option<KeptOpenings>> = Mutex::new(None);
 
 /// The state of `view`'s block: every edit of it gives it a number no block has had.
-fn block_token(d: &Drawing, view: Id) -> Option<u64> {
+pub(crate) fn block_token(d: &Drawing, view: Id) -> Option<u64> {
     d.block(&view_block_name(view)).map(|b| b.entities.content_token())
+}
+
+fn internal_layers(p: &DrawingProject<'_>) -> Vec<String> {
+    p.layers().iter().filter(|l| internal_layer(p.drawing(), &l.name)).map(|l| l.name.clone()).collect()
+}
+
+/// [`openings_of_plan`] of one plan, kept or added to what is kept, which stays.
+pub(crate) fn openings_in(p: &DrawingProject<'_>, plan: Id) -> Arc<Vec<Opening>> {
+    let internal = internal_layers(p);
+    let holds = |k: &KeptOpenings| k.layers == p.layers() && k.internal == internal;
+    let key = block_token(p.drawing(), plan).map(|token| (plan, token));
+    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).as_ref().filter(|k| holds(k)).and_then(|k| k.plans.get(key.as_ref()?).cloned());
+    if let Some(found) = kept {
+        return found;
+    }
+    let found = Arc::new(openings_of_plan(p, plan));
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let (Some(key), Some(k)) = (key, kept.as_mut().filter(|k| holds(k))) {
+        k.plans.insert(key, found.clone());
+    }
+    found
 }
 
 /// [`openings_of_plan`] of each of `plans`: kept from the last call where nothing it reads has changed.
 fn openings_by_plan(p: &DrawingProject<'_>, plans: &[Id]) -> Vec<Arc<Vec<Opening>>> {
     let d = p.drawing();
-    let internal: Vec<String> = p.layers().iter().filter(|l| internal_layer(d, &l.name)).map(|l| l.name.clone()).collect();
+    let internal = internal_layers(p);
     let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|k| k.layers == p.layers() && k.internal == internal);
     let kept = kept.map(|k| k.plans).unwrap_or_default();
     let keys: Vec<Option<(Id, u64)>> = plans.iter().map(|id| block_token(d, *id).map(|token| (*id, token))).collect();
@@ -203,7 +240,7 @@ fn openings_by_plan(p: &DrawingProject<'_>, plans: &[Id]) -> Vec<Arc<Vec<Opening
 
 /// Every opening of every placed plan in row order, marked; their `level` indexes the document's.
 /// A plan with nothing on an opening layer costs no wall graph.
-fn openings(p: &DrawingProject<'_>) -> Vec<Opening> {
+pub(crate) fn openings(p: &DrawingProject<'_>) -> Vec<Opening> {
     let doc = p.document();
     let opening_layers = WallRunParams::defaults(p.layers()).opening_layer_ids;
     // (index among the views, id, level) of each placed plan with something on an opening layer.
@@ -222,10 +259,11 @@ fn openings(p: &DrawingProject<'_>) -> Vec<Opening> {
         .collect();
     let ids: Vec<Id> = plans.iter().map(|(_, id, _)| *id).collect();
     let mut found: Vec<(f64, usize, Opening)> = Vec::new();
-    for ((vi, _, level_id), openings) in plans.into_iter().zip(openings_by_plan(p, &ids)) {
+    for ((vi, plan, level_id), openings) in plans.into_iter().zip(openings_by_plan(p, &ids)) {
         let level = doc.levels.iter().position(|l| l.id == level_id);
         let order = level.and_then(|i| doc.levels.get(i)).map_or(f64::INFINITY, |l| l.order);
-        found.extend(openings.iter().map(|o| (order, vi, Opening { level, ..o.clone() })));
+        let noted = matched(&doc.opening_records, plan, &openings);
+        found.extend(openings.iter().enumerate().map(|(i, o)| (order, vi, Opening { level, record: noted.get(&i).copied(), ..o.clone() })));
     }
     found.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
@@ -235,10 +273,19 @@ fn openings(p: &DrawingProject<'_>) -> Vec<Opening> {
     });
     let (mut doors, mut windows) = (0, 0);
     let mut out: Vec<Opening> = found.into_iter().map(|(_, _, o)| o).collect();
+    let mut typed: HashSet<String> = HashSet::new();
     for o in &mut out {
+        let mark = o.record.and_then(|r| doc.opening_records.get(r)).map(|r| &r.mark).filter(|m| !m.is_empty());
+        if let Some(mark) = mark.filter(|m| typed.insert(m.to_uppercase())) {
+            o.mark.mark = mark.clone();
+        }
+    }
+    for o in out.iter_mut().filter(|o| o.mark.mark.is_empty()) {
         let (letter, n) = if o.door { ('D', &mut doors) } else { ('W', &mut windows) };
-        *n += 1;
-        o.mark.mark = format!("{letter}{n:02}");
+        while o.mark.mark.is_empty() || typed.contains(&o.mark.mark) {
+            *n += 1;
+            o.mark.mark = format!("{letter}{n:02}");
+        }
     }
     out
 }
@@ -478,6 +525,8 @@ fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
             cut.or_else(seen).map(|(sill, head)| (head - sill, sill - floor))
         });
         let jamb_detail = plan.details.get(o.bridge).copied().flatten().and_then(name_of);
+        let record = o.record.and_then(|r| doc.opening_records.get(r));
+        let typed = |t: &String| (!t.is_empty()).then(|| t.clone());
         rows.push(OpeningRow {
             mark: o.mark.mark.clone(),
             kind: if o.door { "Door" } else { "Window" }.to_owned(),
@@ -486,6 +535,8 @@ fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
             height: read.map(|c| c.0),
             sill: read.map(|c| c.1),
             jamb_detail,
+            type_mark: record.and_then(|r| typed(&r.type_mark)),
+            remarks: record.and_then(|r| typed(&r.remarks)),
         });
     }
     rows
@@ -573,8 +624,21 @@ fn cells(r: &OpeningRow) -> Vec<String> {
     ]
 }
 
+/// A row's table cells, in [`NOTED_HEADER`] order.
+fn noted_cells(r: &OpeningRow) -> Vec<String> {
+    let typed = |t: &Option<String>| t.clone().unwrap_or_else(|| NONE.to_owned());
+    let mut out = cells(r);
+    out.insert(2, typed(&r.type_mark));
+    out.push(typed(&r.remarks));
+    out
+}
+
 /// The opening schedule with its top-left corner at `at` (paper mm).
 pub fn opening_table(rows: &[OpeningRow], at: Point2) -> Table {
+    if rows.iter().any(|r| r.type_mark.is_some() || r.remarks.is_some()) {
+        let rows: Vec<Vec<String>> = rows.iter().map(noted_cells).collect();
+        return bom::schedule_table(OPENING_TITLE, &NOTED_HEADER, &NOTED_COL_WIDTHS, &rows, at);
+    }
     let rows: Vec<Vec<String>> = rows.iter().map(cells).collect();
     bom::schedule_table(OPENING_TITLE, &HEADER, &COL_WIDTHS, &rows, at)
 }
@@ -656,7 +720,10 @@ pub(crate) fn openingschedule(s: &mut Session, p: &Value) -> Result<Value> {
     let message = format!("{OPENING_TITLE} on \"{layout}\": {} openings.", rows.len());
     let rows: Vec<Value> = rows
         .iter()
-        .map(|r| json!({ "mark": r.mark, "type": r.kind, "level": r.level, "width": r.width, "height": r.height, "sill": r.sill, "jambDetail": r.jamb_detail }))
+        .map(|r| {
+            json!({ "mark": r.mark, "type": r.kind, "typeMark": r.type_mark, "level": r.level, "width": r.width, "height": r.height,
+                "sill": r.sill, "jambDetail": r.jamb_detail, "remarks": r.remarks })
+        })
         .collect();
     Ok(json!({ "layout": layout, "handle": format!("{:X}", handle.0), "rows": rows, "message": message }))
 }

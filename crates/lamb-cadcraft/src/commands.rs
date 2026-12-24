@@ -47,6 +47,8 @@
 //!   details counted per level — as a table on layout `BOM` — see [`crate::bom`].
 //! - `openingschedule {layout?, at?}` (`osch`): the door and window schedule, marks computed in row
 //!   order, as a table on layout `A602` — see [`crate::schedule`].
+//! - `openingnote {viewId?, at, type?, remarks?, mark?}` (`onote`): the type, remarks and fixed mark of
+//!   the door or window at `at` in a placed plan — see [`crate::openingnote`].
 //! - `room {viewId?, at, name, number?}` (`rm`): names the space of a placed plan containing `at`; its
 //!   tag shows name, number and the area inside the inner faces — see [`crate::rooms`].
 //! - `roomschedule {layout?, at?}` (`rsch`): the room schedule, by level then number with a total,
@@ -1011,6 +1013,12 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_NOTES)
             .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::schedule::openingschedule_machine),
+        CommandSpec::new("openingnote", "Opening Note", crate::openingnote::openingnote)
+            .alias(&["onote"])
+            .params("{viewId?, at, type?, remarks?, mark?} → {mark, type, remarks, typedMark, message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DRAW_TEXT)
+            .interactive(crate::openingnote::openingnote_machine),
         CommandSpec::new("room", "Room", crate::rooms::room)
             .alias(&["rm"])
             .params("{viewId?, at, name, number?} → {id, name, number, area_m2, message}")
@@ -1370,6 +1378,7 @@ mod tests {
                 &[
                     "bomtable",
                     "openingschedule",
+                    "openingnote",
                     "room",
                     "roomschedule",
                     "walltypes",

@@ -140,6 +140,9 @@ pub struct LambDocument {
     /// The named rooms of the plans ([`crate::rooms`], `room`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rooms: Vec<RoomRecord>,
+    /// What the drafter typed on the plans' doors and windows ([`crate::openingnote`], `openingnote`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_records: Vec<OpeningRecord>,
     /// Views whose layers' hatches fill the closed shapes on them ([`crate::layerhatch`],
     /// `layerhatches`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -207,6 +210,23 @@ pub struct RoomRecord {
     pub at: lamb_core::geometry::Point2,
     pub name: String,
     pub number: String,
+}
+
+/// What the drafter typed on the opening of plan `plan` whose midpoint is at or near `at`
+/// (plan-local); an empty text is not set, and one of the three always is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningRecord {
+    pub id: Id,
+    pub plan: Id,
+    pub at: lamb_core::geometry::Point2,
+    #[serde(default, rename = "type", skip_serializing_if = "String::is_empty")]
+    pub type_mark: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remarks: String,
+    /// Shown in place of the computed mark.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mark: String,
 }
 
 /// Two segments the user unlinked, each `(entity, segment index)`.
@@ -277,6 +297,7 @@ impl LambDocument {
             sheet_paper: None,
             sheet_info: None,
             rooms: Vec::new(),
+            opening_records: Vec::new(),
             layer_hatch_views: Vec::new(),
             grid_names: Vec::new(),
             height_marks: Vec::new(),
