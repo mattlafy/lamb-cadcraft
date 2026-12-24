@@ -293,7 +293,8 @@ pub(crate) fn attach_bridge(graph: &WallGraph, tip: Point2) -> Option<usize> {
 
 /// The view's wall graph and sides, with `WALL-EXT*` layers exterior, the view's outside pick
 /// points ([`crate::outside::outside_points`]) marking their regions outside, and then each edge
-/// tag's side carried along its wall chain ([`crate::outside::apply_tag_sides`], LAMB T615).
+/// tag's side carried along its wall chain ([`crate::outside::apply_tag_sides`], LAMB T615);
+/// last, a section's undecided outside walls by their place ([`crate::outside::apply_outermost_sides`], LAMB T826).
 pub(crate) fn graph_and_sides(p: &DrawingProject<'_>, view: Id) -> (WallGraph, WallSides) {
     let graph = wall_graph(p, view, &wall_params(p, view));
     let mut sides = wall_sides(
@@ -302,6 +303,7 @@ pub(crate) fn graph_and_sides(p: &DrawingProject<'_>, view: Id) -> (WallGraph, W
         &SideParams { outside_points: crate::outside::outside_points(p.drawing(), view), exterior_layer_ids: exterior_layer_ids(p) },
     );
     crate::outside::apply_tag_sides(p.drawing(), view, &graph, &mut sides);
+    crate::outside::apply_outermost_sides(p, view, &graph, &mut sides);
     (graph, sides)
 }
 

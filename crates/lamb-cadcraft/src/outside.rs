@@ -22,6 +22,8 @@
 //! carries it run to run through every two-arm junction and opening bridge (stopping at T/X
 //! junctions and free ends), each run taking the nearest tag by hops (ties: the earlier tag). The
 //! result is written into `RunSides::open_outside_left`, which `outside_on_left` reads first.
+//! In a placed section, [`apply_outermost_sides`] (LAMB T826) then gives an exterior wall still
+//! undecided the side it is outermost on at its height, so the storeys no tag's side reaches are framed.
 //! OUTSIDEPOINT stays typed-only for courtyards and saved projects; it is off the Details menu.
 
 use cadcraft_color::{Color, Rgb};
@@ -29,9 +31,11 @@ use cadcraft_doc::{Drawing, EntityKind, Handle, Point, Space};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::{Bounds2, Vec2};
 use cadcraft_render::{DisplayList, Kind, Options};
+use lamb_core::derivation::projection::vertical_local_to_uz;
+use lamb_core::derivation::read::{ProjectRead, ViewKind};
 use lamb_core::derivation::wall_junctions::{RunEnd, WallGraph};
 use lamb_core::derivation::wall_spaces::{RunSides, SideKind, SideParams, WallSides, outside_on_left, wall_sides};
-use lamb_core::derivation::walls::RunCurve;
+use lamb_core::derivation::walls::{RunCurve, WallRun, WallRunParams};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::Id;
@@ -243,6 +247,70 @@ pub(crate) fn tag_sides(d: &Drawing, view: Id, graph: &WallGraph, sides: &WallSi
 pub(crate) fn apply_tag_sides(d: &Drawing, view: Id, graph: &WallGraph, sides: &mut WallSides) {
     for (r, side) in tag_sides(d, view, graph, sides).into_iter().enumerate() {
         if let (Some(left), Some(rs)) = (side, sides.runs.get_mut(r)) {
+            rs.open_outside_left = Some(left);
+        }
+    }
+}
+
+/// An upright `WALL*` run of a section, in the section's (u, z).
+struct Upright {
+    run: usize,
+    u: f64,
+    z: [f64; 2],
+    /// The centreline travels upward, so its left is the lower-u side.
+    up: bool,
+}
+
+/// The upright straight runs of a section `view` with both faces on a `WALL*` layer — a wall's face
+/// also pairs with the eave end of a roof beside it, and that gap is no wall. Empty for a plan, an
+/// elevation or an unplaced section.
+fn uprights(p: &DrawingProject<'_>, view: Id, graph: &WallGraph) -> Vec<Upright> {
+    let Some(v) = p.view(view).filter(|v| v.kind == ViewKind::Vertical && !v.elevation && v.host_view_id().is_some()) else {
+        return Vec::new();
+    };
+    let walls = WallRunParams::defaults(p.layers()).wall_layer_ids;
+    graph
+        .runs
+        .iter()
+        .enumerate()
+        .filter_map(|(run, r)| {
+            let RunCurve::Line { from, to } = r.centreline else { return None };
+            let (a, b) = (vertical_local_to_uz(&v, from), vertical_local_to_uz(&v, to));
+            let (du, dz) = (b.u - a.u, b.z - a.z);
+            let upright = dz.abs() > TOLERANCE.coincidence_mm && du.abs().atan2(dz.abs()) <= TOLERANCE.angle_deg.to_radians();
+            (upright && faces_on(p, r, &walls) == 2).then_some(Upright { run, u: (a.u + b.u) / 2.0, z: [a.z.min(b.z), a.z.max(b.z)], up: dz > 0.0 })
+        })
+        .collect()
+}
+
+/// How many of `run`'s two faces are on one of `layers`.
+fn faces_on(p: &DrawingProject<'_>, run: &WallRun, layers: &[String]) -> usize {
+    run.faces.iter().filter(|f| p.entity(f.from.entity_id).is_some_and(|e| layers.iter().any(|l| l == e.layer_id))).count()
+}
+
+/// In a placed section, the outside of each upright exterior-layer wall still undecided: the side
+/// on which no other upright wall sharing its height lies further out. Undecided stays a wall
+/// outermost both ways (alone at its height) or neither way, and one whose outermost side is an
+/// enclosed space.
+pub(crate) fn apply_outermost_sides(p: &DrawingProject<'_>, view: Id, graph: &WallGraph, sides: &mut WallSides) {
+    let walls = uprights(p, view, graph);
+    let exterior = exterior_layer_ids(p);
+    for w in &walls {
+        let (Some(run), Some(rs)) = (graph.runs.get(w.run), sides.runs.get_mut(w.run)) else { continue };
+        if outside_on_left(rs).is_some() || faces_on(p, run, &exterior) == 0 {
+            continue;
+        }
+        let (mut lower, mut higher) = (false, false);
+        for o in walls.iter().filter(|o| o.z[1].min(w.z[1]) - o.z[0].max(w.z[0]) > TOLERANCE.grouping_mm) {
+            lower |= o.u < w.u - TOLERANCE.coincidence_mm;
+            higher |= o.u > w.u + TOLERANCE.coincidence_mm;
+        }
+        if lower == higher {
+            continue;
+        }
+        // Outside is towards lower u when only higher u has walls; left of an upward run is lower u.
+        let left = higher == w.up;
+        if (if left { rs.left } else { rs.right }) == SideKind::Outside {
             rs.open_outside_left = Some(left);
         }
     }
@@ -716,6 +784,92 @@ mod tests {
         assert!(tags_in(&back, plan)?[0].2.flip);
         assert_eq!(l_faces(&back, plan)?, [Some(false), Some(false)]);
         assert_eq!(sides_of(&back, plan)?, sides_of(s.doc()?, plan)?);
+        Ok(())
+    }
+
+    // ---- The outermost wall at its height (LAMB T826) ----
+
+    fn rect(s: &mut Session, layer: &str, [u0, z0, u1, z1]: [f64; 4]) -> R {
+        let cmd = if s.doc()?.layers.iter().any(|l| l.name == layer) { "layer.current" } else { "layer.new" };
+        s.execute(cmd, &json!({ "name": layer, "current": true }))?;
+        s.execute("pline", &json!({ "vertices": [[u0, z0], [u1, z0], [u1, z1], [u0, z1]], "closed": true }))?;
+        Ok(())
+    }
+
+    /// Two storeys of 300 mm `WALL-EXT` walls (outer faces u 0 and 5000) with a floor between, a gable roof whose eaves reach below the wall tops and an
+    /// upper `WALL-INT` partition at u 2000, only the lower left wall tagged.
+    fn two_storeys() -> T<(Session, Id)> {
+        crate::assembly::tests::section_fixture(150.0, None, |s| {
+            for z in [[0.0, 2700.0], [3000.0, 5700.0]] {
+                rect(s, "WALL-EXT", [0.0, z[0], 300.0, z[1]])?;
+                rect(s, "WALL-EXT", [4700.0, z[0], 5000.0, z[1]])?;
+            }
+            rect(s, "FLOOR", [0.0, 2700.0, 5000.0, 3000.0])?;
+            rect(s, "WALL-INT", [2000.0, 3000.0, 2100.0, 5700.0])?;
+            // The eaves' upright ends pair with the walls' outer faces.
+            s.execute("layer.new", &json!({ "name": "ROOF", "current": true }))?;
+            s.execute("pline", &json!({ "vertices": [[-400, 5500], [2500, 6950], [2500, 7230], [-400, 5780]], "closed": true }))?;
+            s.execute("pline", &json!({ "vertices": [[5400, 5500], [2500, 6950], [2500, 7230], [5400, 5780]], "closed": true }))?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_upper_storey_s_outermost_walls_face_out_and_a_partition_stays_undecided() -> R {
+        let (s, sec) = two_storeys()?;
+        let d = s.doc()?;
+        for z in [1000.0, 4000.0] {
+            assert_eq!(faces(d, sec, (150.0, z), (-1000.0, z))?, Some(true), "left wall at {z}");
+            assert_eq!(faces(d, sec, (4850.0, z), (6000.0, z))?, Some(true), "right wall at {z}");
+        }
+        assert_eq!(faces(d, sec, (2050.0, 4000.0), (0.0, 4000.0))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_flipped_tag_and_an_outside_point_win_over_the_outermost_side() -> R {
+        let (mut s, sec) = two_storeys()?;
+        let sd = tags_in(s.doc()?, sec)?.first().ok_or("no tag")?.0;
+        s.execute("detailflip", &json!({ "handle": sd.hex() }))?;
+        assert_eq!(faces(s.doc()?, sec, (150.0, 1000.0), (-1000.0, 1000.0))?, Some(false));
+        s.execute("outsidepoint", &json!({ "point": {"x": 1000, "y": 4000} }))?;
+        assert_eq!(faces(s.doc()?, sec, (150.0, 4000.0), (-1000.0, 4000.0))?, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wall_alone_or_between_walls_at_its_height_and_a_partition_at_the_edge_stay_undecided() -> R {
+        let (s, sec) = crate::assembly::tests::section_fixture(150.0, None, |s| {
+            rect(s, "WALL-EXT", [0.0, 0.0, 300.0, 2700.0])?;
+            // Alone at its height.
+            rect(s, "WALL-EXT", [0.0, 3000.0, 300.0, 5700.0])?;
+            // A partition outermost on the left, an outside wall between it and another one.
+            rect(s, "WALL-INT", [0.0, 6000.0, 100.0, 8700.0])?;
+            rect(s, "WALL-EXT", [2000.0, 6000.0, 2300.0, 8700.0])?;
+            rect(s, "WALL-EXT", [4700.0, 6000.0, 5000.0, 8700.0])
+        })?;
+        let d = s.doc()?;
+        assert_eq!(faces(d, sec, (150.0, 4000.0), (-1000.0, 4000.0))?, None);
+        assert_eq!(faces(d, sec, (50.0, 7000.0), (-1000.0, 7000.0))?, None);
+        assert_eq!(faces(d, sec, (2150.0, 7000.0), (0.0, 7000.0))?, None);
+        assert_eq!(faces(d, sec, (4850.0, 7000.0), (6000.0, 7000.0))?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_s_and_an_elevation_s_open_walls_stay_undecided() -> R {
+        let (mut s, plan) = l_chain()?;
+        let e = s.execute(
+            "newelevationline",
+            &json!({ "name": "South", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 0}, "cutTo": {"x": 5000, "y": 0} }),
+        )?;
+        let elevation = Id(e["viewId"].as_u64().ok_or("no id")?);
+        for view in [plan, elevation] {
+            s.execute("editview", &json!({ "viewId": view.0 }))?;
+            rect(&mut s, "WALL-EXT", [10000.0, 0.0, 10300.0, 2700.0])?;
+            rect(&mut s, "WALL-EXT", [14700.0, 0.0, 15000.0, 2700.0])?;
+            assert_eq!(faces(s.doc()?, view, (10150.0, 1000.0), (9000.0, 1000.0))?, None);
+        }
         Ok(())
     }
 }
