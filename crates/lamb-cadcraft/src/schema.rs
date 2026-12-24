@@ -46,6 +46,12 @@ pub fn annotation_block_name(id: Id) -> String {
     format!("LAMB_ANNO_{}", id.0)
 }
 
+/// The block holding what view `id`'s framing sheet adds to its assembly block: grids, opening marks,
+/// dimensions, levels ([`crate::annotations`], LAMB T827): `LAMB_FANNO_<id>`, id in decimal. Not a view.
+pub fn framing_annotation_block_name(id: Id) -> String {
+    format!("LAMB_FANNO_{}", id.0)
+}
+
 /// The block holding view `id`'s generated layer-hatch fills ([`crate::layerhatch`], LAMB T701):
 /// `LAMB_LHATCH_<id>`, id in decimal. Not a view: it has no entry in [`LambDocument`]`.views`.
 pub fn layer_hatch_block_name(id: Id) -> String {

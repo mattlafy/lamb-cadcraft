@@ -248,6 +248,13 @@ struct Content {
 }
 
 impl Content {
+    /// What a framing sheet shows of `view`: its assembly block, and round it the marks for the sheet.
+    fn of_assembly(d: &Drawing, doc: &LambDocument, view: Id) -> Self {
+        let ext = d.extents(&Space::Block(assembly_block_name(view)));
+        let annotation = Overhang::past(&ext, &crate::annotations::framing_extents(d, view), assembly_scale(d, doc, view));
+        Content { ext, dims: Vec::new(), annotation, notes: None }
+    }
+
     fn of(d: &Drawing, doc: &LambDocument, view: Id) -> Self {
         let mut out = Content { ext: Bounds2::EMPTY, dims: Vec::new(), annotation: Overhang::default(), notes: None };
         let mut cache = BlockBoundsCache::default();
@@ -328,7 +335,7 @@ pub(crate) fn view_placed(doc: &LambDocument, view: Id) -> bool {
 /// view and a view no longer placed. Otherwise the content is centred at the viewport's scale if
 /// that [`fits`], else at the next larger [`STANDARD_SCALES`] denominator that does, never a
 /// smaller one; nothing fitting takes the largest, and `None` once it is already showing that.
-/// The content is the block or, for a view, its [`Content`] with the overhang at the scale tried.
+/// The content is the view's or its assembly's [`Content`] with the overhang at the scale tried.
 pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Result<Option<(Vec2, f64)>, SheetError> {
     const EPS: f64 = 1e-6;
     let Some(e) = d.entity(vp) else { return Ok(None) };
@@ -337,14 +344,12 @@ pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Res
     if data.enlarged {
         return Ok(None);
     }
-    let (view, ext, content) = match (data.assembly_of, data.view_id) {
-        (Some(plan), _) => (plan, d.extents(&Space::Block(assembly_block_name(plan))), None),
-        (None, Some(v)) => {
-            let content = Content::of(d, doc, v);
-            (v, content.ext, Some(content))
-        }
+    let (view, content) = match (data.assembly_of, data.view_id) {
+        (Some(plan), _) => (plan, Content::of_assembly(d, doc, plan)),
+        (None, Some(v)) => (v, Content::of(d, doc, v)),
         (None, None) => return Ok(None),
     };
+    let ext = content.ext;
     if !view_placed(doc, view) || ext.is_empty() || !(ext.width().is_finite() && ext.height().is_finite()) {
         return Ok(None);
     }
@@ -354,7 +359,7 @@ pub(crate) fn refit_viewport(d: &Drawing, doc: &LambDocument, vp: Handle) -> Res
     }
     let (half_w, half_h) = (port.width * n / 2.0, port.view_height / 2.0);
     let c = port.view_center;
-    let over_at = |n: f64| content.as_ref().map_or_else(Overhang::default, |c| c.overhang(d, n));
+    let over_at = |n: f64| content.overhang(d, n);
     let over = over_at(n);
     if ext.min.x - over.left * n >= c.x - half_w - EPS
         && ext.max.x + over.right * n <= c.x + half_w + EPS
@@ -383,6 +388,27 @@ pub(crate) fn view_scale(d: &Drawing, doc: &LambDocument, view: Id) -> f64 {
             EntityKind::Viewport(vp) => Some(viewport_scale(vp)),
             _ => None,
         })
+        .filter(usable)
+        .or(Some(doc.defaults.plot_scale).filter(usable))
+        .unwrap_or(50.0)
+}
+
+/// [`view_scale`]'s rule for what `view`'s framing sheet adds to its assembly block: the scale of the first
+/// viewport, by layout name then viewport id, showing the assembly, else the project's `plot_scale`, else 50.
+pub(crate) fn assembly_scale(d: &Drawing, doc: &LambDocument, view: Id) -> f64 {
+    let usable = |n: &f64| n.is_finite() && *n > 0.0;
+    d.layouts
+        .iter()
+        .flat_map(|l| l.entities.iter().map(move |e| (l.name.as_str(), e)))
+        .filter_map(|(layout, e)| match &e.kind {
+            EntityKind::Viewport(vp) if vp.id > 1 => {
+                let data = read_entity_data(&e.common).ok()?;
+                (data.assembly_of == Some(view) && !data.enlarged).then_some((layout, vp))
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.0.cmp(b.0).then(a.1.id.cmp(&b.1.id)))
+        .map(|(_, vp)| viewport_scale(vp))
         .filter(usable)
         .or(Some(doc.defaults.plot_scale).filter(usable))
         .unwrap_or(50.0)
@@ -839,17 +865,22 @@ pub fn create_sheet(d: &mut Drawing, name: &str, views: &[Id], assemblies: &[Id]
     let (w, h) = (cell.x * 0.9, cell.y * 0.9);
     let plot_scale = doc.defaults.plot_scale;
     let mut viewports = Vec::with_capacity(n);
-    for (i, ((block, dt, plan), common)) in slots.iter().zip(commons).enumerate() {
+    for (i, ((block, _, plan), common)) in slots.iter().zip(commons).enumerate() {
         let (r, c) = (i / cols, i % cols);
         let center = Vec2::new(area.min.x + cell.x * (c as f64 + 0.5), area.max.y - cell.y * (r as f64 + 0.5));
-        let rule = dt.view_id.and_then(|v| doc.views.iter().find(|x| x.id() == v)).map_or(ScaleRule::Plan, rule_of);
-        let content = dt.view_id.map(|v| Content::of(d, &doc, v));
-        let ext = content.as_ref().map_or_else(|| d.extents(&Space::Block(block.clone())), |c| c.ext);
-        let over = |n: f64| content.as_ref().map_or_else(Overhang::default, |c| c.overhang(d, n));
-        let (view_center, mut view_height) = scaled_zoom(&ext, rule, plot_scale, w, h, &over);
+        let (rule, content) = match (chosen.get(i), plan) {
+            (_, Some(p)) => (ScaleRule::Plan, Content::of_assembly(d, &doc, *p)),
+            (Some(v), None) => (doc.views.iter().find(|x| x.id() == *v).map_or(ScaleRule::Plan, rule_of), Content::of(d, &doc, *v)),
+            (None, None) => continue,
+        };
+        let (mut view_center, mut view_height) = scaled_zoom(&content.ext, rule, plot_scale, w, h, &|n| content.overhang(d, n));
         if let Some(p) = plan {
             // The view's own scale, unless the assembly block needs a smaller one to fit.
-            view_height = view_height.max(scaled_zoom(&Content::of(d, &doc, *p).ext, ScaleRule::Plan, plot_scale, w, h, &|_| Overhang::default()).1);
+            let own = scaled_zoom(&Content::of(d, &doc, *p).ext, ScaleRule::Plan, plot_scale, w, h, &|_| Overhang::default()).1;
+            if own > view_height && !content.ext.is_empty() {
+                view_height = own;
+                view_center = content.ext.center() + content.overhang(d, own / h).shift(own / h);
+            }
         }
         let frozen_layers = frozen_except(&view_layers, &assembly_layers, block);
         let packed = Packed { center, width: w, height: h, view_center, view_height };

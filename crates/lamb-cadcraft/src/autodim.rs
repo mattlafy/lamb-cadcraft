@@ -201,9 +201,21 @@ fn same_length(a: &DimSpan, b: &DimSpan) -> bool {
 /// offsets multiplied by `factor`: exterior strings, clear, locating, then grid dimensions.
 pub(crate) fn plan_dims(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<(Kind, DimSpan)> {
     let doc = p.document();
-    let exterior = doc.auto_dim_plans.contains(&view);
-    let inside = doc.auto_dim_interior_plans.contains(&view);
-    let locating = doc.auto_dim_locate_plans.contains(&view);
+    let on = [
+        (Kind::Exterior, &doc.auto_dim_plans),
+        (Kind::Interior, &doc.auto_dim_interior_plans),
+        (Kind::Locate, &doc.auto_dim_locate_plans),
+        (Kind::Grid, &doc.auto_dim_grid_plans),
+    ];
+    let kinds: Vec<Kind> = on.into_iter().filter(|(_, plans)| plans.contains(&view)).map(|(k, _)| k).collect();
+    dims_of(p, view, factor, &kinds)
+}
+
+/// [`plan_dims`] of `kinds`, whichever the plan has on.
+pub(crate) fn dims_of(p: &DrawingProject<'_>, view: Id, factor: f64, kinds: &[Kind]) -> Vec<(Kind, DimSpan)> {
+    let exterior = kinds.contains(&Kind::Exterior);
+    let inside = kinds.contains(&Kind::Interior);
+    let locating = kinds.contains(&Kind::Locate);
     let mut out: Vec<(Kind, DimSpan)> = Vec::new();
     let (mut walls, mut clear) = (Vec::new(), Vec::new());
     if exterior || inside || locating {
@@ -226,7 +238,7 @@ pub(crate) fn plan_dims(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<(K
             out.extend(locate(&graph, &sides, &clear).into_iter().map(|c| (Kind::Locate, c)));
         }
     }
-    if doc.auto_dim_grid_plans.contains(&view) {
+    if kinds.contains(&Kind::Grid) {
         out.extend(grid(p, view, factor, &walls).into_iter().map(|c| (Kind::Grid, c)));
     }
     // Each kind numbers its own strings from 0: one numbering for the plan.

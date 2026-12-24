@@ -44,6 +44,12 @@
 //! command, writing the drawing back only when one changed, so the change lands in the command's own
 //! undo step.
 //!
+//! A view with an assembly block gets a second block, [`framing_annotation_block_name`]`(view)` (LAMB T827),
+//! whose INSERT is on the assembly's layer: the framing sheet shows it and the view's own sheets do not. A plan's
+//! holds its grid lines and bubbles, opening marks, exterior strings and grid string, whether or not AUTODIM is
+//! on, clear of the assembly's lines; a vertical view's its level lines and grids. It is sized for the
+//! framing viewport ([`assembly_scale`]).
+//!
 //! In a plan the marks give way to each other and to what is drawn (LAMB T833). The view block, room tags,
 //! section symbols, grid bubbles and enlarged areas' boxes stay where they are; then opening marks,
 //! exterior strings, elevation markers, clear and locating dimensions and wall type tags each take the first of their
@@ -66,7 +72,7 @@ use cadcraft_doc::{
 use cadcraft_engine::Session;
 use cadcraft_fonts::{TextFont, text_width};
 use cadcraft_geom::{Bounds2, Vec2, Vec3};
-use cadcraft_render::{DimGeometry, DisplayList, Kind, LineRole as DimLine, Options, dimension_in};
+use cadcraft_render::{DimGeometry, DisplayList, Kind as PrimKind, LineRole as DimLine, Options, dimension_in};
 use lamb_core::derivation::datums::{GridMember, compute_datum_lines_for_view, named_grids};
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
 use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_uz_to_local};
@@ -78,15 +84,15 @@ use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::triangulate::{point_in_loop, polygon_area_signed};
 use lamb_core::model::{AnyView, Id, LineRole, Placement, VerticalIntent, resolve_entity_role};
 
-use crate::autodim::{DimSpan, Place};
+use crate::autodim::{DimSpan, Kind, Place};
 use crate::bubbles::{BUBBLE_BLOCK, BUBBLE_RADIUS_MM};
 use crate::clearance::{Shape, Taken, Turned, first_clear};
 use crate::detailtags::graph_and_sides;
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, area_text, room_tags_and_sides};
 use crate::schedule::{ElevationMark, PlanMark, marks};
-use crate::schema::{annotation_block_name, read_entity_data, view_block_name};
-use crate::sheets::{enlarged_windows, sheet_refs, view_scale};
+use crate::schema::{annotation_block_name, assembly_block_name, framing_annotation_block_name, read_entity_data, view_block_name};
+use crate::sheets::{assembly_scale, enlarged_windows, sheet_refs, view_scale};
 use crate::sheetset::role_lineweight;
 use crate::walltypes::{WallTag, wall_tags};
 
@@ -171,6 +177,30 @@ pub(crate) enum Item {
     /// A building outline's side on a site plan: an [`Item::Line`] of the drawing, not a mark, so
     /// it has no annotation weight.
     Outline(Vec3, Vec3),
+}
+
+/// A generated annotation block: view `.0`'s own, or the one for its framing sheet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Holder {
+    View(Id),
+    Framing(Id),
+}
+
+impl Holder {
+    fn block(self) -> String {
+        match self {
+            Holder::View(id) => annotation_block_name(id),
+            Holder::Framing(id) => framing_annotation_block_name(id),
+        }
+    }
+
+    /// The layer the block's INSERT is on, and the block whose drawn lines it annotates: they share a name.
+    fn shown_with(self) -> String {
+        match self {
+            Holder::View(id) => view_block_name(id),
+            Holder::Framing(id) => assembly_block_name(id),
+        }
+    }
 }
 
 /// What a length constant is multiplied by at 1:`scale`.
@@ -405,8 +435,9 @@ pub(crate) fn grid_lines(d: &Drawing, dp: &DrawingProject, id: Id, f: f64) -> Re
 
 /// Placed view `id`'s grid items at length factor `f`: per [`grid_lines`] line another view draws,
 /// the line and its bubbles; per line of `id`'s own, its bubbles. Bubbles go at both ends in a plan
-/// and at the upper end in a vertical view.
-fn grid_items(d: &Drawing, dp: &DrawingProject, id: Id, vertical: bool, f: f64) -> Result<Vec<Item>, String> {
+/// and at the upper end in a vertical view. With `own_lines` its own lines come too, for a sheet that
+/// does not show the view block.
+fn grid_items(d: &Drawing, dp: &DrawingProject, id: Id, vertical: bool, own_lines: bool, f: f64) -> Result<Vec<Item>, String> {
     let bubbles = |a: Vec3, b: Vec3, name: &str, out: &mut Vec<Item>| {
         let len = (b.x - a.x).hypot(b.y - a.y);
         if len <= TOLERANCE.coincidence_mm {
@@ -423,7 +454,7 @@ fn grid_items(d: &Drawing, dp: &DrawingProject, id: Id, vertical: bool, f: f64) 
     };
     let mut out = Vec::new();
     for g in grid_lines(d, dp, id, f)? {
-        if !g.own {
+        if own_lines || !g.own {
             out.push(Item::CenterLine(g.a, g.b));
         }
         bubbles(g.a, g.b, &g.name, &mut out);
@@ -571,7 +602,7 @@ fn wanted(
                 crate::autodim::section(d, dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale, None)),
             );
         }
-        out.extend(grid_items(d, dp, id, true, k(scale))?);
+        out.extend(grid_items(d, dp, id, true, false, k(scale))?);
         out.extend(enlarged_boxes(d, id, scale));
         out.extend(crate::heightmarks::items(d, dp, id, scale));
         out.extend(tag_items(tags, id, k(scale)));
@@ -579,6 +610,61 @@ fn wanted(
         return Ok(out);
     }
     plan_items(dp, id, sheet_of, marks, rooms, tags)
+}
+
+/// What view `id`'s framing sheet adds to its assembly block: nothing without one or for a view not placed.
+fn framing_items(dp: &DrawingProject, id: Id, marks: &[PlanMark]) -> Result<Vec<Item>, String> {
+    let d = dp.drawing();
+    let Some(view) = dp.view(id).filter(|v| v.placement.is_some()) else { return Ok(Vec::new()) };
+    if d.block(&assembly_block_name(id)).is_none_or(|b| b.entities.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let scale = assembly_scale(d, dp.document(), id);
+    let f = k(scale);
+    match view.kind {
+        ViewKind::Detail => return Ok(Vec::new()),
+        ViewKind::Vertical => {
+            let mut out = grid_items(d, dp, id, true, true, f)?;
+            out.extend(level_lines(d, dp, id, scale));
+            return Ok(out);
+        }
+        _ => {}
+    }
+    let font = text_font(d);
+    let mut out = grid_items(d, dp, id, false, true, f)?;
+    let mut dims = PlanDims::new(d, &crate::autodim::dims_of(dp, id, f, &[Kind::Exterior, Kind::Grid]), scale);
+    let mut taken = Taken::default();
+    taken.add(&drawn_shape(d, &assembly_block_name(id)));
+    taken.add(&shape_of(&font, &out));
+    out.extend(place_marks(&font, marks, id, f, &mut taken));
+    dims.place_strings(&mut taken);
+    out.extend(dims.items(&taken));
+    Ok(out)
+}
+
+/// The opening marks of plan `plan`, each at the first of its places clear of `taken`, which they join.
+fn place_marks(font: &TextFont, marks: &[PlanMark], plan: Id, f: f64, taken: &mut Taken) -> Vec<Item> {
+    let (height, gap) = (CUT_TEXT_MM * f, CLEAR_MM * f);
+    let mut mark_items = Vec::new();
+    for m in marks.iter().filter(|m| m.plan == plan) {
+        let (near, aside) = (MARK_OFFSET_MM * f, m.width / 2.0 + MARK_ASIDE_MM * f);
+        let place = |o: f64, s: f64| {
+            let item = Item::Text(v(m.at.x + m.out.x * o - m.out.y * s, m.at.y + m.out.y * o + m.out.x * s), m.mark.clone(), height);
+            let shape = shape_of(font, std::slice::from_ref(&item));
+            (item, shape)
+        };
+        // A mark beside an upright wall may need more room than the usual distance leaves it.
+        let reach = place(0.0, 0.0).1.boxes.first().map_or(0.0, |b| b.reach(Vec2::new(m.out.x, m.out.y)));
+        let far = near.max(m.wall_width / 2.0 + reach + 1.5 * gap);
+        let square = [near, far, -near, -far].map(|o| (o, 0.0));
+        let shifted = [near, far, -near, -far].into_iter().flat_map(|o| [(o, aside), (o, -aside)]);
+        let places = square.into_iter().chain(shifted).map(|(o, s)| place(o, s));
+        if let Some((item, shape)) = first_clear(taken, gap, places) {
+            taken.add(&shape);
+            mark_items.push(item);
+        }
+    }
+    mark_items
 }
 
 /// Placed plan `plan`'s items, each kind placed clear of what the module doc says comes before it.
@@ -612,38 +698,19 @@ fn plan_items(
         .filter(|r| r.plan == plan)
         .flat_map(|r| room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height))
         .collect();
-    let grids = grid_items(d, dp, plan, false, f)?;
+    let grids = grid_items(d, dp, plan, false, false, f)?;
     let enlarged = enlarged_boxes(d, plan, scale);
     let mut dims = PlanDims::new(d, &crate::autodim::plan_dims(dp, plan, f), scale);
 
     let mut taken = Taken::default();
     if !dims.spans.is_empty() || cuts.iter().any(Vec::is_empty) || marks.iter().any(|m| m.plan == plan) || tags.iter().any(|t| t.plan == plan) {
-        taken.add(&drawn_shape(d, plan));
+        taken.add(&drawn_shape(d, &view_block_name(plan)));
         for items in cuts.iter().chain([&room_tags, &grids, &enlarged]) {
             taken.add(&shape_of(&font, items));
         }
     }
 
-    let mut mark_items = Vec::new();
-    for m in marks.iter().filter(|m| m.plan == plan) {
-        let (near, aside) = (MARK_OFFSET_MM * f, m.width / 2.0 + MARK_ASIDE_MM * f);
-        let place = |o: f64, s: f64| {
-            let item = Item::Text(v(m.at.x + m.out.x * o - m.out.y * s, m.at.y + m.out.y * o + m.out.x * s), m.mark.clone(), height);
-            let shape = shape_of(&font, std::slice::from_ref(&item));
-            (item, shape)
-        };
-        // A mark beside an upright wall may need more room than the usual distance leaves it.
-        let reach = place(0.0, 0.0).1.boxes.first().map_or(0.0, |b| b.reach(Vec2::new(m.out.x, m.out.y)));
-        let far = near.max(m.wall_width / 2.0 + reach + 1.5 * gap);
-        let square = [near, far, -near, -far].map(|o| (o, 0.0));
-        let shifted = [near, far, -near, -far].into_iter().flat_map(|o| [(o, aside), (o, -aside)]);
-        let places = square.into_iter().chain(shifted).map(|(o, s)| place(o, s));
-        if let Some((item, shape)) = first_clear(&taken, gap, places) {
-            taken.add(&shape);
-            mark_items.push(item);
-        }
-    }
-
+    let mark_items = place_marks(&font, marks, plan, f, &mut taken);
     dims.place_strings(&mut taken);
 
     for (c, slot) in cut_lines.iter().zip(&mut cuts).filter(|(c, _)| is_elevation(dp, c.source_view_id)) {
@@ -747,13 +814,13 @@ fn text_box(d: &Drawing, t: &Text) -> Option<Turned> {
     (w > 0.0).then_some(Turned { middle, axis, half: Vec2::new(w / 2.0, h / 2.0) })
 }
 
-/// What is drawn in view `id`'s own block: a box round each text and detail bubble, and every line, curves as
+/// What is drawn in block `name`: a box round each text and detail bubble, and every line, curves as
 /// chords. Hatches, fills, points and images are left out.
-fn drawn_shape(d: &Drawing, id: Id) -> Shape {
+fn drawn_shape(d: &Drawing, name: &str) -> Shape {
     let mut out = Shape::default();
     let mut cache = BlockBoundsCache::default();
     let (mut lines, mut notes): (Vec<&Entity>, Vec<&Entity>) = (Vec::new(), Vec::new());
-    let block = d.block(&view_block_name(id));
+    let block = d.block(name);
     for e in block.into_iter().flat_map(|b| b.entities.iter()).filter(|e| d.in_extents(e)) {
         match &e.kind {
             EntityKind::Text(t) => {
@@ -795,8 +862,8 @@ fn drawn_shape(d: &Drawing, id: Id) -> Shape {
         for p in &list.prims {
             let range = p.start as usize..p.start as usize + p.len as usize;
             match p.kind {
-                Kind::Polyline => out.lines.extend(list.verts.get(range).into_iter().flat_map(pieces)),
-                Kind::Tris => {
+                PrimKind::Polyline => out.lines.extend(list.verts.get(range).into_iter().flat_map(pieces)),
+                PrimKind::Tris => {
                     let round = Bounds2::from_points(list.tris.get(range).into_iter().flatten().copied());
                     out.boxes.extend(Turned::upright(&round));
                 }
@@ -1142,10 +1209,10 @@ fn weight_of(i: &Item) -> Lineweight {
     role_lineweight(role).unwrap_or(Lineweight::ByLayer)
 }
 
-/// Whether the drafter chose a lineweight for `view`'s own layer, the layer its annotation block is
-/// inserted on: its generated entities are then ByLayer.
-fn weight_chosen(d: &Drawing, view: Id) -> bool {
-    d.layer(&view_block_name(view)).is_some_and(|l| l.lineweight != Lineweight::Default)
+/// Whether the drafter chose a lineweight for the layer block `of` is inserted on: its generated
+/// entities are then ByLayer.
+fn weight_chosen(d: &Drawing, of: Holder) -> bool {
+    d.layer(&of.shown_with()).is_some_and(|l| l.lineweight != Lineweight::Default)
 }
 
 /// The common properties item `i` is written with: layer `0`, its lineweight, and a grid line's
@@ -1306,14 +1373,14 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str, chosen: bool) ->
         })
 }
 
-/// The block's canonical model-space INSERT: at the origin, scale 1, on the view's own layer.
+/// The block's canonical model-space INSERT: at the origin, scale 1, on the layer it is shown with.
 /// Added only when model space has no INSERT of the block.
-fn ensure_insert(d: &mut Drawing, plan: Id) {
-    let name = annotation_block_name(plan);
+fn ensure_insert(d: &mut Drawing, of: Holder) {
+    let name = of.block();
     if d.model.iter().any(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == name)) {
         return;
     }
-    let layer = view_block_name(plan);
+    let layer = of.shown_with();
     d.ensure_layer(&layer);
     let insert = Insert {
         clip: None,
@@ -1331,13 +1398,13 @@ fn ensure_insert(d: &mut Drawing, plan: Id) {
     d.model.push(Entity { handle, common: Common { layer, ..Common::default() }, kind: EntityKind::Insert(insert) });
 }
 
-fn replace_block(d: &mut Drawing, plan: Id, items: &[Item]) -> Result<(), String> {
-    let name = annotation_block_name(plan);
+fn replace_block(d: &mut Drawing, of: Holder, items: &[Item]) -> Result<(), String> {
+    let name = of.block();
     d.blocks.insert(name.clone(), Arc::new(Block::new(&name)));
     let space = Space::Block(name);
     ensure_grid_linetype(d, items.iter());
     let dim_style = current_dim_style(d);
-    let chosen = weight_chosen(d, plan);
+    let chosen = weight_chosen(d, of);
     for i in items {
         let mut common = common_of(i);
         if chosen {
@@ -1345,12 +1412,12 @@ fn replace_block(d: &mut Drawing, plan: Id, items: &[Item]) -> Result<(), String
         }
         d.add(&space, common, entity_in(i, &dim_style)).map_err(|e| e.to_string())?;
     }
-    ensure_insert(d, plan);
+    ensure_insert(d, of);
     Ok(())
 }
 
-/// Per view whose block must change: the view and its wanted items.
-fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
+/// Per annotation block that must change: which it is and its wanted items.
+fn plan_changes(d: &Drawing) -> Result<Vec<(Holder, Vec<Item>)>, String> {
     let dp = DrawingProject::new(d).map_err(|e| e.to_string())?;
     let doc = dp.document();
     let blocks: Vec<(Id, String)> = doc.views.iter().map(|v| (v.id(), view_block_name(v.id()))).collect();
@@ -1368,15 +1435,34 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
         } else {
             wanted(&dp, p, &sheet_of, &marks, &elevation, (&rooms, &sides), &tags)?
         };
-        let changed = match d.block(&annotation_block_name(p)) {
-            Some(b) => !block_matches(b, &want, &dim_style, weight_chosen(d, p)),
-            None => !want.is_empty(),
-        };
-        if changed {
-            out.push((p, want));
+        for (of, want) in [(Holder::View(p), want), (Holder::Framing(p), framing_items(&dp, p, &marks)?)] {
+            let changed = match d.block(&of.block()) {
+                Some(b) => !block_matches(b, &want, &dim_style, weight_chosen(d, of)),
+                None => !want.is_empty(),
+            };
+            if changed {
+                out.push((of, want));
+            }
         }
     }
     Ok(out)
+}
+
+/// The extents of what view `id`'s framing sheet adds to its assembly block: the block's, or in a drawing
+/// no command has given one yet, those it will have.
+pub(crate) fn framing_extents(d: &Drawing, id: Id) -> Bounds2 {
+    let of = Holder::Framing(id);
+    if d.block(&of.block()).is_some() {
+        return d.extents(&Space::Block(of.block()));
+    }
+    let made = || {
+        let dp = DrawingProject::new(d).map_err(|e| e.to_string())?;
+        let items = framing_items(&dp, id, &marks(&dp).0)?;
+        let mut with = d.clone();
+        replace_block(&mut with, of, &items)?;
+        Ok::<_, String>(with.extents(&Space::Block(of.block())))
+    };
+    made().unwrap_or(Bounds2::EMPTY)
 }
 
 /// `true` when [`annotation_observer`] would change nothing.
@@ -1385,7 +1471,7 @@ pub(crate) fn settled(d: &Drawing) -> Result<bool, String> {
     plan_changes(d).map(|t| t.is_empty())
 }
 
-/// The after-command observer: every view's [`annotation_block_name`] block made to equal its
+/// The after-command observer: every view's [`annotation_block_name`] and [`framing_annotation_block_name`] blocks made to equal its
 /// wanted annotation — untouched when it already does, rewritten (and given its INSERT) when not,
 /// emptied but kept when the view now wants nothing. The drawing is written back only when some
 /// block changed; an error is echoed and changes nothing. Height marks whose line is gone are
@@ -2420,7 +2506,7 @@ pub(crate) mod tests {
                 i => i.clone(),
             })
             .collect();
-        replace_block(s.doc_mut()?, plan, &old)?;
+        replace_block(s.doc_mut()?, Holder::View(plan), &old)?;
         assert_eq!(items(&s, plan)?, old);
         s.execute("line", &json!({ "points": [[100, 20000], [200, 20000]] }))?;
         assert_eq!(items(&s, plan)?, want);
@@ -2532,7 +2618,7 @@ pub(crate) mod tests {
     /// Whether `list` holds a polyline with a point at (x, y).
     fn has_point(list: &DisplayList, x: f64, y: f64) -> bool {
         let at = Vec2::new(x, y);
-        list.prims.iter().filter(|p| p.kind == Kind::Polyline).any(|p| list.points(p).iter().any(|q| q.dist(at) < 1e-6))
+        list.prims.iter().filter(|p| p.kind == PrimKind::Polyline).any(|p| list.points(p).iter().any(|q| q.dist(at) < 1e-6))
     }
 
     #[test]
@@ -3255,6 +3341,220 @@ pub(crate) mod tests {
         let (spans, dims) = time(&|| crate::autodim::plan_dims(&dp, plan, 1.0).len());
         println!("{n} items in {whole:.1} ms, of which {dims:.1} ms finds the {spans} dimensions");
         assert!(cfg!(debug_assertions) || whole < 100.0, "{whole} ms");
+        Ok(())
+    }
+
+    /// The texts and the dimensions' lengths in view `id`'s framing annotation block, each sorted.
+    fn framing_words(d: &Drawing, id: Id) -> T<(Vec<String>, Vec<i64>)> {
+        let b = d.block(&framing_annotation_block_name(id)).ok_or("no framing annotation")?;
+        let (mut texts, mut lengths) = (Vec::new(), Vec::new());
+        for e in b.entities.iter() {
+            match &e.kind {
+                EntityKind::Text(t) => texts.push(t.value.clone()),
+                EntityKind::Dimension(dm) => {
+                    let DimKind::Linear { rotation } = dm.kind else { return Err("not linear".into()) };
+                    let (sin, cos) = rotation.sin_cos();
+                    lengths.push(((dm.p14.x - dm.p13.x) * cos + (dm.p14.y - dm.p13.y) * sin).abs().round() as i64);
+                }
+                _ => {}
+            }
+        }
+        texts.sort();
+        lengths.sort_unstable();
+        Ok((texts, lengths))
+    }
+
+    /// [`crate::autodim::tests::house`] with a room, a tagged detail of two layers and a section, its assembly block made.
+    fn framed_house() -> T<(Session, Id)> {
+        let (mut s, plan) = crate::autodim::tests::house()?;
+        s.execute("room", &json!({ "viewId": plan.0, "at": {"x": 2700, "y": 3600}, "name": "Living Room" }))?;
+        let cut = json!({ "name": "Section Q", "hostViewId": plan.0, "cutFrom": {"x": -1000, "y": 3000}, "cutTo": {"x": 10600, "y": 3000} });
+        s.execute("newsectionline", &cut)?;
+        let detail = Id(s.execute("newdetail", &json!({ "name": "D1" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        s.execute("layer.current", &json!({ "name": "0" }))?;
+        let before: Vec<_> = s.doc()?.block(&view_block_name(detail)).map(|b| b.entities.iter().map(|e| e.handle).collect()).unwrap_or_default();
+        s.execute("line", &json!({ "points": [[0, 0], [1000, 0]] }))?;
+        let b = s.doc()?.block(&view_block_name(detail)).ok_or("no detail block")?;
+        let face = b.entities.iter().map(|e| e.handle).find(|h| !before.contains(h)).ok_or("no face")?;
+        s.execute("detailref", &json!({ "handle": face.hex(), "kind": "exterior_face" }))?;
+        s.execute("layer.new", &json!({ "name": "GYP", "current": true }))?;
+        for y in [40, 140] {
+            s.execute("line", &json!({ "points": [[0, y], [1000, y]] }))?;
+        }
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.new", &json!({ "name": "TAGS", "current": true }))?;
+        s.execute("detailtag", &json!({ "detailViewId": detail.0, "tip": {"x": 4000, "y": 0}, "bubble": {"x": 4000, "y": 1500} }))?;
+        s.execute("editview", &json!({}))?;
+        s.execute("assemblyplan", &json!({ "viewId": plan.0 }))?;
+        Ok((s, plan))
+    }
+
+    /// `d` without view `id`'s framing annotation: neither the block nor its reference.
+    fn unframed(d: &Drawing, id: Id) -> Drawing {
+        let name = framing_annotation_block_name(id);
+        let mut bare = d.clone();
+        bare.blocks.remove(&name);
+        let reference = bare.model.iter().find(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == name)).map(|e| e.handle);
+        if let Some(h) = reference {
+            bare.model.remove(h);
+        }
+        bare
+    }
+
+    /// The one viewport showing view `id`'s assembly, and its layout.
+    fn framing_viewport(d: &Drawing, id: Id) -> T<(String, cadcraft_doc::Handle, cadcraft_doc::Viewport)> {
+        let all = d.layouts.iter().flat_map(|l| l.entities.iter().map(move |e| (l, e)));
+        for (l, e) in all {
+            if let EntityKind::Viewport(vp) = &e.kind
+                && read_entity_data(&e.common)?.assembly_of == Some(id)
+            {
+                return Ok((l.name.clone(), e.handle, vp.clone()));
+            }
+        }
+        Err("no framing viewport".into())
+    }
+
+    /// Whether the framing viewport's window holds the assembly and its annotation.
+    fn framing_whole(d: &Drawing, id: Id) -> T<bool> {
+        let (_, _, vp) = framing_viewport(d, id)?;
+        let shown = d.extents(&Space::Block(assembly_block_name(id))).union(&d.extents(&Space::Block(framing_annotation_block_name(id))));
+        let half = Vec2::new(vp.width * vp.view_height / vp.height / 2.0, vp.view_height / 2.0);
+        let (lo, hi) = (vp.view_center - half, vp.view_center + half);
+        Ok(shown.min.x >= lo.x - 1e-3 && shown.min.y >= lo.y - 1e-3 && shown.max.x <= hi.x + 1e-3 && shown.max.y <= hi.y + 1e-3)
+    }
+
+    #[test]
+    fn a_framing_sheet_has_the_grids_marks_and_dimensions_and_nothing_else_of_the_plan() -> R {
+        let (mut s, plan) = framed_house()?;
+        s.execute("sheetset", &json!({}))?;
+        let d = s.doc()?;
+        assert!(read_document(d)?.auto_dim_plans.is_empty(), "AUTODIM is off");
+        let (texts, lengths) = framing_words(d, plan)?;
+        let mut want: Vec<String> = marks(&DrawingProject::new(d)?).0.iter().filter(|m| m.plan == plan).map(|m| m.mark.clone()).collect();
+        assert_eq!(want.len(), 9, "every opening has a mark");
+        want.extend(["1", "1", "2", "2", "3", "3", "A", "A", "B", "B"].map(String::from));
+        want.sort();
+        assert_eq!(texts, want, "marks and grid names, no room, wall tag or section name");
+        assert!(lengths.contains(&9600) && lengths.contains(&7200) && lengths.contains(&1800) && lengths.contains(&5400), "{lengths:?}");
+
+        // The grid lines come too: the plan's own block, where they are drawn, is not on the sheet.
+        let block = d.block(&framing_annotation_block_name(plan)).ok_or("no block")?;
+        assert_eq!(block.entities.iter().filter(|e| is_grid_linetype(e)).count(), 5 + 10, "five lines, a stem at each end");
+        assert!(matches!(block.entities.iter().next().map(|e| &e.kind), Some(EntityKind::Line(_))), "the grids first");
+
+        // On the framing sheet only.
+        let bare = unframed(d, plan);
+        let framing = framing_viewport(d, plan)?.0;
+        for l in d.layouts.iter() {
+            let paper = Space::Paper(l.name.clone());
+            let [with, without] = [d, &bare].map(|d| {
+                let list = build_plot(d, &paper, &Options::default());
+                format!("{:?} {:?} {:?}", list.prims, list.verts, list.tris)
+            });
+            assert_eq!(with != without, l.name == framing, "{}", l.name);
+        }
+        assert!(framing_whole(d, plan)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_framing_sheets_numbers_are_the_plan_sheets() -> R {
+        let (mut s, plan) = framed_house()?;
+        s.execute("autodim", &json!({ "view": plan.0 }))?;
+        s.execute("autodim", &json!({ "view": plan.0, "grid": true }))?;
+        let mut own: Vec<i64> = Vec::new();
+        for e in s.doc()?.block(&annotation_block_name(plan)).ok_or("no block")?.entities.iter() {
+            if let EntityKind::Dimension(dm) = &e.kind {
+                let DimKind::Linear { rotation } = dm.kind else { return Err("not linear".into()) };
+                let (sin, cos) = rotation.sin_cos();
+                own.push(((dm.p14.x - dm.p13.x) * cos + (dm.p14.y - dm.p13.y) * sin).abs().round() as i64);
+            }
+        }
+        own.sort_unstable();
+        assert_eq!(framing_words(s.doc()?, plan)?.1, own);
+        Ok(())
+    }
+
+    #[test]
+    fn a_framing_sheet_made_before_its_marks_is_refitted_by_sheetset() -> R {
+        let (mut s, plan) = framed_house()?;
+        s.execute("sheetset", &json!({}))?;
+        // As it was: the assembly alone, filling a window centred on it.
+        let mut old = unframed(s.doc()?, plan);
+        let ext = old.extents(&Space::Block(assembly_block_name(plan)));
+        let (_, h, vp) = framing_viewport(&old, plan)?;
+        let n = crate::sheets::viewport_scale(&vp);
+        old.modify_entity(h, |e| {
+            if let EntityKind::Viewport(vp) = &mut e.kind {
+                vp.view_center = ext.center() + Vec2::new(vp.width * n / 2.0 - ext.width() / 2.0, 0.0);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        *s.doc_mut()? = old;
+        s.execute("sheetset", &json!({}))?;
+        assert!(framing_whole(s.doc()?, plan)?);
+        assert!(same_size(crate::sheets::viewport_scale(&framing_viewport(s.doc()?, plan)?.2), n), "at its scale, since that fits");
+        assert!(settled(s.doc()?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_framing_sheets_marks_follow_the_plan_and_are_seen_by_nothing_else() -> R {
+        let (mut s, plan) = framed_house()?;
+        s.execute("sheetset", &json!({}))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let block = |s: &Session| -> T<Arc<Block>> { Ok(s.doc()?.blocks.get(&framing_annotation_block_name(plan)).cloned().ok_or("no block")?) };
+        let steps = |s: &Session| -> T<usize> { Ok(s.state()?.undo.len()) };
+        let before = block(&s)?;
+        let (lengths, n) = (framing_words(s.doc()?, plan)?.1, steps(&s)?);
+        s.execute("stretch", &json!({ "window": [[1100, -50], [3100, 250]], "delta": [100, 0] }))?;
+        assert_eq!(steps(&s)?, n + 1, "one undo step");
+        assert_ne!(framing_words(s.doc()?, plan)?.1, lengths);
+        s.undo()?;
+        assert_eq!(framing_words(s.doc()?, plan)?.1, lengths);
+        let now = block(&s)?;
+        s.execute("layer.new", &json!({ "name": "OTHER" }))?;
+        assert!(Arc::ptr_eq(&block(&s)?, &now) && now.entities.len() == before.entities.len(), "not rewritten");
+
+        let d = s.doc()?;
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(d).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(plan_changes(&back)?.is_empty(), "nothing to do after a round trip");
+        let bare = unframed(d, plan);
+        let seen = |d: &Drawing| -> T<String> {
+            let project = crate::export::drawing_to_project(d).map_err(|e| e.to_string())?.0;
+            Ok(format!("{:?} {}", crate::bom::bom_rows(d), serde_json::to_string(&project)?))
+        };
+        assert_eq!(seen(d)?, seen(&bare)?);
+        let insert = d.model.iter().find(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == framing_annotation_block_name(plan)));
+        let insert = insert.ok_or("no reference")?;
+        assert_eq!(insert.common.layer, assembly_block_name(plan));
+        assert!(crate::views::model_hidden(d, insert));
+
+        // No assembly, nothing to annotate.
+        s.doc_mut()?.blocks.remove(&assembly_block_name(plan));
+        annotation_observer(&mut s, &Arc::new(Drawing::default()));
+        assert!(block(&s)?.entities.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sections_framing_sheet_has_its_levels_and_grids() -> R {
+        let (mut s, _, _, sec, _) = gridded()?;
+        let d = s.doc_mut()?;
+        let name = assembly_block_name(sec);
+        d.blocks.insert(name.clone(), Arc::new(Block::new(&name)));
+        let stud = EntityKind::Line(Line { a: v(0.0, 0.0), b: v(0.0, 2400.0) });
+        d.add(&Space::Block(name), Common::default(), stud).map_err(|e| e.to_string())?;
+        annotation_observer(&mut s, &Arc::new(Drawing::default()));
+        let d = s.doc()?;
+        let (texts, lengths) = framing_words(d, sec)?;
+        assert!(texts.iter().any(|t| t == "Level 2 +3000"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "1"), "the grid's name: {texts:?}");
+        assert!(lengths.contains(&3000), "{lengths:?}");
+        let mut with = d.clone();
+        crate::sheets::create_sheet(&mut with, "S1", &[], &[sec])?;
+        assert!(framing_whole(&with, sec)?);
         Ok(())
     }
 }
