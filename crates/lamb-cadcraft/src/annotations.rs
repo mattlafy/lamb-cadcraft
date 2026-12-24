@@ -24,6 +24,7 @@
 //! A placed plan, section or elevation with an enlarged sheet gets a box around each enlarged area and
 //! `<n>/<layout>` above its top-left corner ([`crate::sheets::enlarged_windows`], LAMB T655).
 //! A placed section or elevation gets its height and slope marks ([`crate::heightmarks`], LAMB T804).
+//! A placed section names each room it cuts, above that room's floor ([`crate::sectionrooms`], LAMB T802).
 //! Every building grid ([`named_grids`], LAMB T703) a placed plan, section or elevation shows gets
 //! its name in a bubble ([`grid_bubble`]) at both ends in a plan and at the top in a vertical view;
 //! a grid drawn in another view also gets its line, a section's clipped to the view block's
@@ -53,12 +54,13 @@ use lamb_core::derivation::datums::{GridMember, compute_datum_lines_for_view, na
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
 use lamb_core::derivation::projection::{Uz, vertical_uz_to_local};
 use lamb_core::derivation::read::{ProjectRead, ViewKind};
+use lamb_core::derivation::wall_spaces::WallSides;
 use lamb_core::geometry::polyline::resolved_segments;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, Id, VerticalIntent};
 
 use crate::project::DrawingProject;
-use crate::rooms::{RoomTag, area_text, room_tags};
+use crate::rooms::{RoomTag, area_text, room_tags_and_sides};
 use crate::schedule::{ElevationMark, PlanMark, marks};
 use crate::schema::{annotation_block_name, read_entity_data, view_block_name};
 use crate::sheets::{enlarged_windows, sheet_refs, view_scale};
@@ -314,7 +316,7 @@ pub(crate) fn room_tag_items(at: Vec3, name: &str, number: &str, area: &str, hei
 }
 
 /// What view `id` wants, in write order: a plan its cut symbols, opening marks and room tags, a vertical view
-/// its level lines (an elevation then its opening marks), and either the box of each enlarged area; a detail in `detail_note_views` its layer
+/// its level lines (an elevation then its opening marks, a section last the rooms it cuts), and either the box of each enlarged area; a detail in `detail_note_views` its layer
 /// notes ([`crate::detailnotes`]); nothing for an unplaced plan or vertical view or any other detail.
 fn wanted(
     dp: &DrawingProject,
@@ -322,7 +324,7 @@ fn wanted(
     sheet_of: &dyn Fn(Id) -> Option<String>,
     marks: &[PlanMark],
     elevation: &[ElevationMark],
-    rooms: &[RoomTag],
+    (rooms, sides): (&[RoomTag], &[(Id, WallSides)]),
     tags: &[WallTag],
 ) -> Result<Vec<Item>, String> {
     let d = dp.drawing();
@@ -359,6 +361,7 @@ fn wanted(
         out.extend(grid_items(d, dp, id, true, k(scale))?);
         out.extend(enlarged_boxes(d, id, scale));
         out.extend(crate::heightmarks::items(d, dp, id, scale));
+        out.extend(crate::sectionrooms::items(dp, id, scale, rooms, sides));
         return Ok(out);
     }
     let plan = id;
@@ -651,11 +654,11 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
     let refs = sheet_refs(d, &blocks);
     let sheet_of = |id: Id| refs.iter().find(|(v, _, _)| *v == id).map(|(_, n, l)| format!("{n}/{l}"));
     let (marks, elevation) = marks(&dp);
-    let rooms = room_tags(d);
+    let (rooms, sides) = room_tags_and_sides(d);
     let tags = wall_tags(d);
     let mut out = Vec::new();
     for p in doc.views.iter().map(AnyView::id) {
-        let want = wanted(&dp, p, &sheet_of, &marks, &elevation, &rooms, &tags)?;
+        let want = wanted(&dp, p, &sheet_of, &marks, &elevation, (&rooms, &sides), &tags)?;
         let changed = match d.block(&annotation_block_name(p)) {
             Some(b) => !block_matches(b, &want),
             None => !want.is_empty(),

@@ -54,7 +54,7 @@ const TIP_HALF_MM: f64 = 120.0;
 const GAP_MM: f64 = 80.0;
 const SLOPE_LEG_MM: f64 = 900.0;
 /// A character's width over its height, for clearing the text beside a symbol.
-const CHAR_WIDTH: f64 = 0.9;
+pub(crate) const CHAR_WIDTH: f64 = 0.9;
 
 const NO_LINE: &str = "No line there";
 const NO_MARK: &str = "This view shows no height or slope mark to remove";

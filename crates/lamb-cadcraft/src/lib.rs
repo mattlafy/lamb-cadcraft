@@ -92,6 +92,7 @@ pub mod scene;
 pub mod schedule;
 pub mod schema;
 pub mod script_cli;
+mod sectionrooms;
 pub mod session_cli;
 mod sheetlinks;
 pub mod sheets;
