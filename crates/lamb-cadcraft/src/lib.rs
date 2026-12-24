@@ -53,6 +53,7 @@ pub mod export;
 pub mod fillet;
 pub mod fillet_matrix;
 pub mod flatz;
+pub mod floorareas;
 mod gridname;
 mod heightmarks;
 mod hideview;

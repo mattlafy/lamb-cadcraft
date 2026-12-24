@@ -18,6 +18,7 @@
 //!
 //! Not handled: a structure standing inside another's room (a separate component nested in a
 //! space) — its outer face is reported `Outside` and the enclosing space does not know about it.
+//! [`floor_areas_mm2`] alone allows for one, by comparing the [`WallSides::outlines`].
 
 use std::cmp::Ordering;
 
@@ -142,8 +143,12 @@ pub struct BoundaryEdge {
 
 /// The space's centreline loop as one polygon (the space on its left).
 pub fn boundary_points(space: &Space) -> Vec<Point2> {
+    loop_points(&space.boundary)
+}
+
+fn loop_points(edges: &[BoundaryEdge]) -> Vec<Point2> {
     let mut poly = Vec::new();
-    for e in &space.boundary {
+    for e in edges {
         for &q in &e.points {
             push_point(&mut poly, q);
         }
@@ -164,8 +169,15 @@ pub fn space_contains(space: &Space, pt: Point2) -> bool {
 /// (parallel neighbours joined straight), then the polygon's signed area. An arc is offset as its
 /// sampled points. Zero for a boundary of fewer than three segments.
 pub fn inner_area_mm2(space: &Space) -> f64 {
+    offset_area(&space.boundary)
+}
+
+/// The signed area of the loop `edges` with every segment offset to its left as
+/// [`inner_area_mm2`] describes. An outline runs with the outside on its left, so it grows by its
+/// half widths, and is negative.
+fn offset_area(edges: &[BoundaryEdge]) -> f64 {
     let mut segs: Vec<(Point2, Point2, f64)> = Vec::new();
-    for e in &space.boundary {
+    for e in edges {
         for w in e.points.windows(2) {
             if dist2(w[0], w[1]) > TOLERANCE.coincidence_mm {
                 segs.push((w[0], w[1], e.half_width));
@@ -200,12 +212,39 @@ pub fn inner_area_mm2(space: &Space) -> f64 {
     polygon_area_signed(&poly)
 }
 
+/// The areas of a level's walls, mm²: gross, inside the outer faces of its [`WallSides::outlines`],
+/// and inside the walls, the [`inner_area_mm2`] of every space. An outline standing inside another
+/// adds nothing to the gross area, and the floor it takes from the space around it comes off the
+/// inside area. `None` when no walls close.
+pub fn floor_areas_mm2(sides: &WallSides) -> Option<(f64, f64)> {
+    if sides.outlines.is_empty() {
+        return None;
+    }
+    let polys: Vec<Vec<Point2>> = sides.outlines.iter().map(|o| loop_points(o)).collect();
+    let mut gross = 0.0;
+    let mut inside: f64 = sides.spaces.iter().map(inner_area_mm2).sum();
+    for (i, outline) in sides.outlines.iter().enumerate() {
+        let area = offset_area(outline).abs();
+        let Some(&at) = polys.get(i).and_then(|p| p.first()) else { continue };
+        if !polys.iter().enumerate().any(|(k, other)| k != i && point_in_loop(other, at)) {
+            gross += area;
+        } else if sides.spaces.iter().any(|s| space_contains(s, at)) {
+            inside -= area;
+        }
+    }
+    Some((gross, inside))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WallSides {
     /// Parallel to `graph.runs`.
     pub runs: Vec<RunSides>,
     /// In order of each space's smallest run index, then area.
     pub spaces: Vec<Space>,
+    /// The outermost closed loop of each group of joined walls, traced with the outside on its left.
+    /// A wall with the outside on both sides is on none, so two rooms joined by a garden wall have
+    /// an outline each and an open structure has none. Outside pick points change nothing here.
+    pub outlines: Vec<Vec<BoundaryEdge>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -254,6 +293,25 @@ struct HalfEdge {
     /// `Some(run)` for a run's half-edge.
     run: Option<usize>,
     half_width: f64,
+}
+
+/// The closed loops of an outer face's walk once every edge it walks both ways is dropped. Such an
+/// edge is a bridge of the graph, so its two passes nest like brackets.
+fn closed_loops(walk: &[usize]) -> Vec<Vec<usize>> {
+    let mut loops = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for &h in walk {
+        if let Some(i) = open.iter().rposition(|&o| o == h ^ 1) {
+            let between = open.split_off(i + 1);
+            open.pop();
+            loops.push(between);
+        } else {
+            open.push(h);
+        }
+    }
+    loops.push(open);
+    loops.retain(|l| !l.is_empty());
+    loops
 }
 
 /// Each run's left and right side and whether it is exterior, plus the spaces. See the module doc.
@@ -346,8 +404,11 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
         area: f64,
         runs: Vec<usize>,
         component: usize,
-        boundary: Vec<BoundaryEdge>,
+        walk: Vec<usize>,
     }
+    let edges = |walk: &[usize]| -> Vec<BoundaryEdge> {
+        walk.iter().map(|&h| BoundaryEdge { points: half[h].path.clone(), half_width: half[h].half_width, run: half[h].run }).collect()
+    };
     let mut face_of = vec![usize::MAX; half.len()];
     let mut faces: Vec<Face> = Vec::new();
     for start in 0..half.len() {
@@ -357,11 +418,11 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
         let f = faces.len();
         let mut poly = Vec::new();
         let mut face_runs = Vec::new();
-        let mut boundary = Vec::new();
+        let mut walk = Vec::new();
         let mut h = start;
         while face_of[h] == usize::MAX {
             face_of[h] = f;
-            boundary.push(BoundaryEdge { points: half[h].path.clone(), half_width: half[h].half_width, run: half[h].run });
+            walk.push(h);
             for &q in &half[h].path {
                 push_point(&mut poly, q);
             }
@@ -375,7 +436,7 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
         face_runs.dedup();
         let area = polygon_area_signed(&poly);
         let component = find(&mut parent, half[start].tail);
-        faces.push(Face { poly, area, runs: face_runs, component, boundary });
+        faces.push(Face { poly, area, runs: face_runs, component, walk });
     }
 
     // Outer face per component: the smallest signed area (first on a tie).
@@ -383,10 +444,12 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
     let mut components: Vec<usize> = faces.iter().map(|f| f.component).collect();
     components.sort_unstable();
     components.dedup();
+    let mut outlines = Vec::new();
     for c in components {
         let outer = (0..faces.len()).filter(|&f| faces[f].component == c).min_by(|&a, &b| cmp_f64(faces[a].area, faces[b].area).then(a.cmp(&b)));
         if let Some(f) = outer {
             outside[f] = true;
+            outlines.extend(closed_loops(&faces[f].walk).iter().map(|l| edges(l)));
         }
     }
     // Outside pick points: the smallest remaining space containing each.
@@ -410,7 +473,7 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
         kind[f] = SideKind::Space(i);
     }
     let spaces =
-        space_faces.iter().map(|&f| Space { area_mm2: faces[f].area, runs: faces[f].runs.clone(), boundary: faces[f].boundary.clone() }).collect();
+        space_faces.iter().map(|&f| Space { area_mm2: faces[f].area, runs: faces[f].runs.clone(), boundary: edges(&faces[f].walk) }).collect();
 
     let on_exterior_layer = |r: usize| {
         runs[r].faces.iter().any(|face| p.entity(face.from.entity_id).is_some_and(|e| params.exterior_layer_ids.iter().any(|l| l == e.layer_id)))
@@ -431,7 +494,7 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
             RunSides { left, right, exterior, open_outside_left }
         })
         .collect();
-    WallSides { runs: run_sides, spaces }
+    WallSides { runs: run_sides, spaces, outlines }
 }
 
 #[cfg(test)]

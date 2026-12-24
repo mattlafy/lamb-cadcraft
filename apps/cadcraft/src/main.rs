@@ -1275,7 +1275,7 @@ mod tests {
                 ],
             ),
             (&["Insert", "Sheets"], &["detailsheets", "enlargedsheet", "titleblock", "sheetsize"]),
-            (&["Insert", "Schedules"], &["bomtable", "stocksize", "openingschedule", "roomschedule", "walltypes"]),
+            (&["Insert", "Schedules"], &["bomtable", "stocksize", "openingschedule", "roomschedule", "walltypes", "floorareas"]),
             (
                 &["View", "Building Views"],
                 &[

@@ -700,6 +700,56 @@ mod tests {
         Ok(())
     }
 
+    /// Adds `n` windows 1000 wide to the first plan, each in a gap of one long 200 wall.
+    fn windows(s: &mut Session, n: usize) -> R {
+        for name in ["WALL-EXT", "WINDOW"] {
+            s.execute("layer.new", &json!({ "name": name, "current": true }))?;
+        }
+        let d = s.doc_mut()?;
+        let plan = read_document(d)?.views.first().ok_or("no plan")?.id();
+        let space = Space::Block(crate::schema::view_block_name(plan));
+        let mut line = |layer: &str, x: f64, y: f64| {
+            let common = Common { layer: layer.into(), ..Common::default() };
+            let (a, b) = (Vec3::new(x, y, 0.0), Vec3::new(x + 1000.0, y, 0.0));
+            d.add(&space, common, EntityKind::Line(cadcraft_doc::Line { a, b }))
+        };
+        for k in 0..=n {
+            let x = 2000.0 * k as f64;
+            line("WALL-EXT", x, 0.0)?;
+            line("WALL-EXT", x, 200.0)?;
+            if k < n {
+                line("WINDOW", x + 1000.0, 100.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_opening_schedule_runs_on_from_its_sheet_and_comes_back_when_it_shortens() -> R {
+        let mut s = project("A3")?;
+        windows(&mut s, 90)?;
+        let rows = crate::schedule::opening_rows(s.doc()?);
+        assert_eq!(rows.len(), 90);
+        let undo = s.state()?.undo.len();
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo + 1, "one undo step");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A611 Opening Schedule (") && !m.contains("runs off")), "{r}");
+        let whole = crate::schedule::opening_table(&rows, Point2 { x: 0.0, y: 0.0 });
+        let got = check(s.doc()?, "A602", "Opening Schedule", &whole)?;
+        assert_eq!(sheets_of(&got)[..2], ["A602", "A611"]);
+        s.execute("sheetset", &json!({}))?;
+        s.execute("openingschedule", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo + 1, "neither a second run nor the command changes anything");
+
+        let few = crate::schedule::opening_table(&rows[..5], Point2 { x: 0.0, y: 0.0 });
+        let mut d = s.doc()?.clone();
+        let changes = refresh(&mut d, "A602", "Opening Schedule", None, &|at| crate::schedule::opening_table(&rows[..5], at), |_| false)?;
+        assert!(changes.iter().any(|c| c.layout == "A611" && c.what.is_none()), "{changes:?}");
+        assert_eq!(check(&d, "A602", "Opening Schedule", &few)?.len(), 1);
+        assert!(d.layout("A611").is_none());
+        Ok(())
+    }
+
     #[test]
     fn the_command_splits_on_its_own_sheet_only_and_seats_the_new_sheets() -> R {
         let mut s = project("A3")?;
