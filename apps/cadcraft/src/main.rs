@@ -1299,7 +1299,7 @@ mod tests {
             (&["Tools", "Drawing Check"], &["resolve", "wallconflicts", "detailtags"]),
             (&["Draw", "Walls & Framing"], &["assemblyplan", "assemblyview", "wallrun", "studgrid"]),
             (&["Draw", "Details"], &["detailtag", "detailref", "detaillibrary", "detailsave"]),
-            (&["Dimension"], &["autodim"]),
+            (&["Dimension"], &["autodim", "heightmark"]),
             (&["Draw", "Text"], &["generalnote", "detailnotes", "room", "walltags", "revdelta"]),
             (&["Modify", "Linked Lines"], &["link", "unlink", "setrole", "accept"]),
             (&["Modify", "Walls & Details"], &["wallfit", "studmove", "detailflip", "repeat"]),

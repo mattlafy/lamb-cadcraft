@@ -23,6 +23,7 @@
 //! and one per repeat ([`crate::detailnotes`], LAMB T689).
 //! A placed plan, section or elevation with an enlarged sheet gets a box around each enlarged area and
 //! `<n>/<layout>` above its top-left corner ([`crate::sheets::enlarged_windows`], LAMB T655).
+//! A placed section or elevation gets its height and slope marks ([`crate::heightmarks`], LAMB T804).
 //! Every building grid ([`named_grids`], LAMB T703) a placed plan, section or elevation shows gets
 //! its name in a bubble ([`grid_bubble`]) at both ends in a plan and at the top in a vertical view;
 //! a grid drawn in another view also gets its line, a section's clipped to the view block's
@@ -357,6 +358,7 @@ fn wanted(
         }
         out.extend(grid_items(d, dp, id, true, k(scale))?);
         out.extend(enlarged_boxes(d, id, scale));
+        out.extend(crate::heightmarks::items(d, dp, id, scale));
         return Ok(out);
     }
     let plan = id;
@@ -410,7 +412,7 @@ pub(crate) fn is_elevation(dp: &DrawingProject, id: Id) -> bool {
 }
 
 /// `"+0"`, `"+3000"`, `"-2700"`: signed whole millimetres, never `-0`.
-fn signed_mm(z: f64) -> String {
+pub(crate) fn signed_mm(z: f64) -> String {
     let r = z.round();
     format!("{:+.0}", if r == 0.0 { 0.0 } else { r })
 }
@@ -674,8 +676,10 @@ pub(crate) fn settled(d: &Drawing) -> Result<bool, String> {
 /// The after-command observer: every view's [`annotation_block_name`] block made to equal its
 /// wanted annotation — untouched when it already does, rewritten (and given its INSERT) when not,
 /// emptied but kept when the view now wants nothing. The drawing is written back only when some
-/// block changed; an error is echoed and changes nothing.
+/// block changed; an error is echoed and changes nothing. Height marks whose line is gone are
+/// dropped first ([`crate::heightmarks::drop_lost`]).
 pub fn annotation_observer(s: &mut Session, _before: &Arc<Drawing>) {
+    crate::heightmarks::drop_lost(s);
     let todo = match s.doc().map_err(|e| e.to_string()).and_then(plan_changes) {
         Ok(t) if t.is_empty() => return,
         Ok(t) => t,

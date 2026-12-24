@@ -54,6 +54,7 @@ pub mod fillet;
 pub mod fillet_matrix;
 pub mod flatz;
 mod gridname;
+mod heightmarks;
 mod hideview;
 pub mod holes;
 pub mod import;

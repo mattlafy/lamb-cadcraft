@@ -147,6 +147,9 @@ pub struct LambDocument {
     /// Explicit grid names, at most one per grid ([`crate::gridname`], `gridname`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grid_names: Vec<GridNameRecord>,
+    /// The height and slope marks of the sections and elevations ([`crate::heightmarks`], `heightmark`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub height_marks: Vec<HeightMarkRecord>,
     /// Views HIDEVIEW set aside ([`crate::hideview`]): out of `views`, so every reader treats them
     /// as deleted; UNHIDEVIEW puts one back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -174,6 +177,26 @@ pub struct GridNameRecord {
     pub entity_id: Id,
     pub segment_index: usize,
     pub name: String,
+}
+
+/// What a height mark shows of its line ([`crate::heightmarks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeightMarkKind {
+    Height,
+    Slope,
+}
+
+/// A mark on segment `segment_index` of `entity_id` in placed vertical view `view_id`, the fraction
+/// `t` along it. What it reads is measured from the line, never stored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HeightMarkRecord {
+    pub id: Id,
+    pub view_id: Id,
+    pub entity_id: Id,
+    pub segment_index: usize,
+    pub t: f64,
+    pub kind: HeightMarkKind,
 }
 
 /// A named room: the space of plan `plan` containing `at` (plan-local).
@@ -256,6 +279,7 @@ impl LambDocument {
             rooms: Vec::new(),
             layer_hatch_views: Vec::new(),
             grid_names: Vec::new(),
+            height_marks: Vec::new(),
             hidden_views: Vec::new(),
         }
     }
