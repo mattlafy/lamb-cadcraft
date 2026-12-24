@@ -1255,7 +1255,8 @@ pub(crate) fn marker_measure(m: &Marker, r: f64, p: Vec2) -> f64 {
 
 /// Registers [`crate::flatz::flatz_observer`] (every view block entity flattened to Z = 0, LAMB T588,
 /// first so everything after it sees flat geometry), [`crate::corners::corner_observer`], [`link_observer`],
-/// [`crate::tagfollow::tag_follow_observer`] (detail tag tips follow their walls, LAMB T495),
+/// [`crate::tagfollow::tag_follow_observer`] (detail tag tips follow their walls, LAMB T495), [`crate::openingnote::opening_note_observer`] (a door's
+/// or window's typed texts follow it, LAMB T800),
 /// [`crate::sweeps::sweep_observer`], [`crate::asmview::assembly_edit_observer`], [`crate::repeats::repeat_parameter_observer`] (a
 /// repeat's pitch follows its named parameter, LAMB T503), [`crate::assembly::assembly_observer`], [`crate::sheets::sheet_freeze_observer`], [`crate::bubbles::bubble_observer`], [`crate::vptitles::vptitle_observer`], [`crate::titleblock::titleblock_observer`] then
 /// [`crate::annotations::annotation_observer`] then [`crate::layerhatch::layer_hatch_observer`] then [`crate::holes::hole_observer`] on `s` (each
@@ -1264,11 +1265,12 @@ pub(crate) fn marker_measure(m: &Marker, r: f64, p: Vec2) -> f64 {
 /// of it; and [`travel_box_observer`] once per process.
 pub fn install(s: &mut Session) {
     let _ = cadcraft_engine::travel::register_box_observer(travel_box_observer);
-    let fs: [cadcraft_engine::AfterCommand; 15] = [
+    let fs: [cadcraft_engine::AfterCommand; 16] = [
         crate::flatz::flatz_observer,
         crate::corners::corner_observer,
         link_observer,
         crate::tagfollow::tag_follow_observer,
+        crate::openingnote::opening_note_observer,
         crate::sweeps::sweep_observer,
         crate::asmview::assembly_edit_observer,
         crate::repeats::repeat_parameter_observer,

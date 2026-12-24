@@ -620,7 +620,7 @@ fn dragging_a_linked_wall_keeps_up() -> R {
     placing(&mut s, &draw, setting("LAMB_SPEED_PICKS", 5))
 }
 
-/// The same with 300 openings on each of `LAMB_SPEED_FLOORS` (8) floors (LAMB T790).
+/// The same with 300 openings on each of `LAMB_SPEED_FLOORS` (8) floors (LAMB T790), `LAMB_SPEED_NOTES` (0) of them typed on.
 #[test]
 #[ignore = "a measurement: run it in release, alone"]
 fn placing_a_linked_wall_among_openings_keeps_up() -> R {
@@ -628,6 +628,11 @@ fn placing_a_linked_wall_among_openings_keeps_up() -> R {
     let mut s = session();
     let floors = setting("LAMB_SPEED_FLOORS", LARGE.floors);
     Size { openings: true, floors, ..LARGE }.open(&mut s)?;
+    // Doors and windows of the ground floor with something typed on them (LAMB T800).
+    let notes: Vec<_> = plan_marks(s.doc()?).into_iter().take(setting("LAMB_SPEED_NOTES", 0)).collect();
+    for m in &notes {
+        s.execute("openingnote", &json!({ "viewId": m.plan.0, "at": {"x": m.at.x, "y": m.at.y}, "type": "A1" }))?;
+    }
     let d = s.doc()?;
     describe(d)?;
     let (marks, took) = timed(|| plan_marks(d));
@@ -651,11 +656,12 @@ fn placing_a_linked_wall_among_openings_keeps_up() -> R {
 }
 
 /// [`install`]'s observers, in its order.
-const OBSERVERS: [&str; 15] = [
+const OBSERVERS: [&str; 16] = [
     "flatz",
     "corners",
     "links",
     "tagfollow",
+    "openingnote",
     "sweeps",
     "asmview",
     "repeats",
@@ -670,7 +676,7 @@ const OBSERVERS: [&str; 15] = [
 ];
 
 /// The observers [`clocked`] stands in for, and what each has taken since last asked, in ms.
-static CLOCKED: std::sync::Mutex<(Vec<AfterCommand>, [f64; 15])> = std::sync::Mutex::new((Vec::new(), [0.0; 15]));
+static CLOCKED: std::sync::Mutex<(Vec<AfterCommand>, [f64; 16])> = std::sync::Mutex::new((Vec::new(), [0.0; 16]));
 
 /// Runs observer `I` of the session, timed.
 fn clocked<const I: usize>(s: &mut Session, before: &Arc<Drawing>) {
@@ -682,7 +688,7 @@ fn clocked<const I: usize>(s: &mut Session, before: &Arc<Drawing>) {
 /// Grabs the linked wall's grip and places it `picks` times: the frame after the grab, the markers of
 /// the three views in it, the pick, each observer of the pick, and the frame after it.
 fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) -> R {
-    let stand_ins: [AfterCommand; 15] = [
+    let stand_ins: [AfterCommand; 16] = [
         clocked::<0>,
         clocked::<1>,
         clocked::<2>,
@@ -698,11 +704,12 @@ fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) 
         clocked::<12>,
         clocked::<13>,
         clocked::<14>,
+        clocked::<15>,
     ];
     assert_eq!(s.observers.len(), OBSERVERS.len(), "one name for each observer");
     CLOCKED.lock().expect("clocked").0 = std::mem::replace(&mut s.observers, stand_ins.to_vec());
     let (mut frames, mut marks, mut placed, mut next) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut each: [Vec<f64>; 15] = Default::default();
+    let mut each: [Vec<f64>; 16] = Default::default();
     for _ in 0..picks {
         let from = grab(s, Edit::Wall, &LARGE)?;
         let (n, frame) = timed(|| draw(s));
@@ -714,7 +721,7 @@ fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) 
         assert!(n? > 0);
         marks.push(mark);
         drop(p);
-        CLOCKED.lock().expect("clocked").1 = [0.0; 15];
+        CLOCKED.lock().expect("clocked").1 = [0.0; 16];
         let (r, pick) = timed(|| s.input(Input::Point(Vec2::new(from.x + 100.0, from.y))));
         r?;
         assert!(s.running.is_none());
