@@ -431,41 +431,86 @@ fn edge_bands(
     Ok((bands, false))
 }
 
-/// One layer of an edge detail's build-up (LAMB T688): a layer name and the spread of its face
-/// lines across the wall.
+/// One layer of an edge detail's build-up (LAMB T688): the gap between two neighbouring lines across
+/// the wall, or several merged ([`detail_layers`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailLayer {
     pub layer: String,
-    /// The smallest band offset on this layer, mm from the reference face.
+    /// The layer's smaller offset, mm from the reference face.
     pub offset: f64,
-    /// Largest minus smallest band offset on this layer; 0 for a layer with one band.
+    /// Across the wall, mm; 0 only in a detail whose lines all lie at one offset.
     pub thickness: f64,
 }
 
-/// The build-up of the edge detail `detail` (LAMB T688): its bands ([`edge_bands`] over
-/// `detail_lines`) grouped by layer, ordered by each layer's smallest offset (from the reference
-/// face outward). A band is a face line, so a layer's thickness is the spread of its bands' offsets;
-/// a one-band layer is listed with thickness 0. A corner reference is `Err("corner detail")`; no
-/// reference is an error too.
+/// The build-up of the edge detail `detail` (LAMB T688, T823), smallest offset first: the gaps
+/// between its bands ([`edge_bands`] over `detail_lines`), as [`band_layers`] names them, so one
+/// layer may be listed twice. A corner reference is `Err("corner detail")`; no reference is an
+/// error too.
 pub fn detail_layers(d: &Drawing, detail: Id) -> Result<Vec<DetailLayer>, String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
     if r.corner.is_some() {
         return Err("corner detail".to_owned());
     }
     let lines = detail_lines(d, detail, &r.handles())?;
-    let mut out: Vec<DetailLayer> = Vec::new();
-    for b in edge_bands(d, detail, &r, (r.from, r.to), &lines)?.0 {
-        match out.iter_mut().find(|l| l.layer == b.layer) {
-            Some(l) => {
-                let far = (l.offset + l.thickness).max(b.offset);
-                l.offset = l.offset.min(b.offset);
-                l.thickness = far - l.offset;
-            }
-            None => out.push(DetailLayer { layer: b.layer, offset: b.offset, thickness: 0.0 }),
+    Ok(band_layers(edge_bands(d, detail, &r, (r.from, r.to), &lines)?.0))
+}
+
+/// One offset across the wall and the layers with a line there; none for a bare reference.
+struct BandPosition {
+    offset: f64,
+    layers: Vec<String>,
+}
+
+/// The layers `bands` bound, smallest offset first (LAMB T823). Bands within
+/// `TOLERANCE.coincidence_mm` are one position; the reference (offset 0) is one too, unless it is
+/// bare and the lines either side of it share a layer. Each gap between neighbouring positions is
+/// one layer: one with a line at both ends (of several, the one with
+/// fewest lines at the next positions either way), else that of the line closing it, the end farther from
+/// the reference (of several there, one without a line at the next position out, whose own gap that
+/// is). Neighbouring gaps on one layer merge where only that layer has a line between them. Bands
+/// all at one position are listed with thickness 0.
+fn band_layers(mut bands: Vec<Band>) -> Vec<DetailLayer> {
+    bands.sort_by(|a, b| a.offset.total_cmp(&b.offset).then_with(|| a.layer.cmp(&b.layer)));
+    let mut at: Vec<BandPosition> = Vec::new();
+    for b in &bands {
+        match at.last_mut().filter(|p| b.offset - p.offset <= TOLERANCE.coincidence_mm) {
+            Some(p) if p.layers.contains(&b.layer) => {}
+            Some(p) => p.layers.push(b.layer.clone()),
+            None => at.push(BandPosition { offset: b.offset, layers: vec![b.layer.clone()] }),
         }
     }
-    out.sort_by(|a, b| a.offset.total_cmp(&b.offset).then_with(|| a.layer.cmp(&b.layer)));
-    Ok(out)
+    if at.len() < 2 {
+        return bands.into_iter().map(|b| DetailLayer { layer: b.layer, offset: b.offset, thickness: 0.0 }).collect();
+    }
+    // Of several layers at both ends of the gap after `i`, the one with fewest lines at the positions
+    // next to it: gypsum on both faces of a stud is at both of the stud's, and has its own gaps.
+    let owner = |at: &[BandPosition], i: usize| {
+        let (a, b) = (at.get(i)?, at.get(i + 1)?);
+        let beside = [i.checked_sub(1).and_then(|j| at.get(j)), at.get(i + 2)];
+        let elsewhere = |l: &&String| beside.iter().flatten().filter(|p| p.layers.contains(l)).count();
+        a.layers.iter().filter(|l| b.layers.contains(l)).min_by_key(elsewhere).cloned()
+    };
+    if !at.iter().any(|p| p.offset.abs() <= TOLERANCE.coincidence_mm) {
+        let i = at.partition_point(|p| p.offset < 0.0);
+        let across = i.checked_sub(1).and_then(|j| at.get(j)).zip(at.get(i)).is_some_and(|(a, b)| a.layers.iter().any(|l| b.layers.contains(l)));
+        if !across {
+            at.insert(i, BandPosition { offset: 0.0, layers: Vec::new() });
+        }
+    }
+    let mut out: Vec<DetailLayer> = Vec::new();
+    for (i, pair) in at.windows(2).enumerate() {
+        let [a, b] = pair else { continue };
+        // The end that closes the gap, and the position past it.
+        let (closing, next) = if a.offset + b.offset >= 0.0 { (b, at.get(i + 2)) } else { (a, i.checked_sub(1).and_then(|j| at.get(j))) };
+        let ends_here = |l: &&String| !next.is_some_and(|n| n.layers.contains(l));
+        let layer = owner(&at, i).or_else(|| closing.layers.iter().find(ends_here).or(closing.layers.first()).cloned());
+        let Some(layer) = layer else { continue };
+        match out.last_mut().filter(|l| l.layer == layer && a.layers == [layer.as_str()]) {
+            Some(l) => l.thickness = b.offset - l.offset,
+            None => out.push(DetailLayer { layer, offset: a.offset, thickness: b.offset - a.offset }),
+        }
+    }
+    out
 }
 
 /// Every straight segment of the `members` of `detail`'s block (each through [`to_polyline`], open
@@ -5292,6 +5337,57 @@ pub(crate) mod tests {
         Ok(detail_layers(s.doc()?, detail)?.into_iter().map(|l| (l.layer, l.offset, l.thickness)).collect())
     }
 
+    fn layers_of(bands: &[(f64, &str)]) -> Vec<(String, f64, f64)> {
+        let bands = bands.iter().map(|(offset, l)| Band { offset: *offset, layer: (*l).to_owned() }).collect();
+        band_layers(bands).into_iter().map(|l| (l.layer, l.offset, l.thickness)).collect()
+    }
+
+    fn expect(layers: &[(&str, f64, f64)]) -> Vec<(String, f64, f64)> {
+        layers.iter().map(|(l, o, t)| ((*l).to_owned(), *o, *t)).collect()
+    }
+
+    #[test]
+    fn a_layer_drawn_with_its_closing_line_has_its_thickness() {
+        let wall = expect(&[("SIDING", 0.0, 19.0), ("SHEATHING", 19.0, 11.0), ("STUD", 30.0, 140.0), ("GYPSUM", 170.0, 13.0)]);
+        assert_eq!(layers_of(&[(19.0, "SIDING"), (30.0, "SHEATHING"), (170.0, "STUD"), (183.0, "GYPSUM")]), wall);
+        let both = [
+            (0.0, "SIDING"),
+            (19.0, "SIDING"),
+            (19.0, "SHEATHING"),
+            (30.0, "SHEATHING"),
+            (30.0, "STUD"),
+            (170.0, "STUD"),
+            (170.0, "GYPSUM"),
+            (183.0, "GYPSUM"),
+        ];
+        assert_eq!(layers_of(&both), wall);
+
+        let partition = expect(&[("GYPSUM", 0.0, 13.0), ("STUD", 13.0, 89.0), ("GYPSUM", 102.0, 13.0)]);
+        assert_eq!(layers_of(&[(13.0, "GYPSUM"), (102.0, "STUD"), (115.0, "GYPSUM")]), partition);
+        let both = [(0.0, "GYPSUM"), (13.0, "GYPSUM"), (13.0, "STUD"), (102.0, "STUD"), (102.0, "GYPSUM"), (115.0, "GYPSUM")];
+        assert_eq!(layers_of(&both), partition);
+    }
+
+    #[test]
+    fn layers_outside_the_reference_are_closed_outward_and_listed_first() {
+        assert_eq!(
+            layers_of(&[(-30.0, "SIDING"), (-11.0, "SHEATHING"), (140.0, "STUD"), (153.0, "GYPSUM")]),
+            expect(&[("SIDING", -30.0, 19.0), ("SHEATHING", -11.0, 11.0), ("STUD", 0.0, 140.0), ("GYPSUM", 140.0, 13.0)])
+        );
+        // A bare centre line does not split the layer it runs through.
+        assert_eq!(
+            layers_of(&[(-83.0, "GYPSUM"), (-70.0, "STUD"), (70.0, "STUD"), (83.0, "GYPSUM")]),
+            expect(&[("GYPSUM", -83.0, 13.0), ("STUD", -70.0, 140.0), ("GYPSUM", 70.0, 13.0)])
+        );
+    }
+
+    #[test]
+    fn gaps_on_one_layer_merge_unless_another_layer_has_a_line_between_them() {
+        assert_eq!(layers_of(&[(0.0, "STUD"), (70.0, "STUD"), (140.0, "STUD")]), expect(&[("STUD", 0.0, 140.0)]));
+        assert_eq!(layers_of(&[(0.0, "STUD"), (70.0, "STUD"), (70.0, "PLY"), (140.0, "STUD")]), expect(&[("STUD", 0.0, 70.0), ("STUD", 70.0, 70.0)]));
+        assert_eq!(layers_of(&[(20.0, "STUD")]), expect(&[("STUD", 20.0, 0.0)]));
+    }
+
     #[test]
     fn an_exterior_reference_on_its_cladding_s_layer_is_laid_on_every_exterior_face_and_measured() -> R {
         let (s, plan, detail) = clad_room("exterior_face", "CLAD")?;
@@ -5329,7 +5425,7 @@ pub(crate) mod tests {
     fn a_reference_alone_on_its_layer_or_on_a_centre_or_grid_line_stays_a_construction_line() -> R {
         for (kind, on) in [("exterior_face", "REF"), ("interior_face", "REF"), ("structural_centre", "CLAD"), ("grid", "CLAD")] {
             let (s, plan, detail) = clad_room(kind, on)?;
-            assert_eq!(build_up(&s, detail)?, [("CLAD".into(), 20.0, 0.0), ("STUD".into(), 20.0, 140.0)], "{kind} on {on}");
+            assert_eq!(build_up(&s, detail)?, [("CLAD".into(), 0.0, 20.0), ("STUD".into(), 20.0, 140.0)], "{kind} on {on}");
             let runs = assembly_lines(s.doc()?, plan)?;
             // The room has no grid line, so a grid detail lays nothing.
             let bands = if kind == "grid" { 0 } else { 3 };
