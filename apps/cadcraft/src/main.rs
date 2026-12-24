@@ -1274,7 +1274,7 @@ mod tests {
                     "duplicateview",
                 ],
             ),
-            (&["Insert", "Sheets"], &["detailsheets", "enlargedsheet", "titleblock", "sheetsize"]),
+            (&["Insert", "Sheets"], &["detailsheets", "enlargedsheet", "titleblock", "sheettitle", "sheetsize"]),
             (&["Insert", "Schedules"], &["bomtable", "stocksize", "openingschedule", "roomschedule", "walltypes", "floorareas"]),
             (
                 &["View", "Building Views"],

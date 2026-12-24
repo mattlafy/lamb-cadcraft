@@ -285,6 +285,18 @@ pub struct SheetInfo {
     /// [`crate::titleblock`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The titles typed for single sheets (`sheettitle`, [`crate::titleblock`]), at most one a sheet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub titles: Vec<SheetTitle>,
+}
+
+/// A sheet's typed title, shown instead of the one made from what the sheet shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SheetTitle {
+    /// The sheet's layout name.
+    pub sheet: String,
+    pub title: String,
 }
 
 /// One issue of the drawing set: its number (never reused while it stands), date and what it was for.

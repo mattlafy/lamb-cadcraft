@@ -37,6 +37,8 @@
 //!   existing sheets keep their size — see [`crate::sheetset`].
 //! - `titleblock {project?, client?, address?, drawnBy?, date?, north?}` (`tblock`): the text every
 //!   sheet's title block shows and project north, in one undo step — see [`crate::titleblock`].
+//! - `sheettitle {layout?, title}` (`stitle`): a sheet's own title, or with an empty one the generated
+//!   title again — see [`crate::titleblock`].
 //! - `issue {description, date?, revision?, sheets?}` / `issue {remove}` (`iss`): adds an issue of the
 //!   set (numbered one past the highest, dated today unless given) or removes one; a sheet's title
 //!   strip lists the latest six of the set-wide issues and the revisions that touch it — see
@@ -1010,6 +1012,12 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_SHEETS)
             .also(ALSO_INSERT_SHEETS)
             .interactive(crate::titleblock::titleblock_machine),
+        CommandSpec::new("sheettitle", "Sheet Title", crate::titleblock::sheettitle)
+            .alias(&["stitle"])
+            .params("{layout?, title} → {layout, title, message}")
+            .menu(MENU_SHEETS)
+            .also(ALSO_INSERT_SHEETS)
+            .interactive(crate::titleblock::sheettitle_machine),
         CommandSpec::new("issue", "Issue", crate::titleblock::issue)
             .alias(&["iss"])
             .params("{description, date?, revision?, sheets?} | {remove} → {issues, message}")
@@ -1405,7 +1413,7 @@ mod tests {
             ("Details", &["detailtag", "detailtags", "detailref", "repeat", "detailflip", "detailsave", "detaillibrary"]),
             ("Walls & Framing", &["assemblyplan", "assemblyview", "wallrun", "wallfit", "wallconflicts", "studgrid", "studmove", "resolve"]),
             ("Line Roles", &["setrole", "layerrole", "accept"]),
-            ("Sheets", &["detailsheets", "sheetset", "setcheck", "sheetorder", "enlargedsheet", "sheetsize", "titleblock", "issue"]),
+            ("Sheets", &["detailsheets", "sheetset", "setcheck", "sheetorder", "enlargedsheet", "sheetsize", "titleblock", "sheettitle", "issue"]),
             (
                 "Schedules & Notes",
                 &[

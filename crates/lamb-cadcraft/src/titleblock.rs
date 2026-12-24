@@ -1,7 +1,8 @@
 //! Sheet frames (LAMB T634): every LAMB sheet carries a border and a title block, generated and kept
 //! current. A LAMB sheet is a layout with a viewport whose `view_id` or `assembly_of` is set
-//! ([`crate::sheets`]), or one named a capital letter and three digits (`A101`, `A001`). Drawings
-//! with no LAMB document get no frame.
+//! ([`crate::sheets`]), or one with a sheet number for a name ([`is_sheet_name`]: `A101`, `C-100`,
+//! `A1.1`), which is also what puts it in the set ([`crate::sheetset`]). Drawings with no LAMB
+//! document get no frame.
 //!
 //! The frame is one `Insert` at the paper origin, on layer [`FRAME_LAYER`], of a block
 //! `LAMB_SHEETFRAME_<W>X<H>` (whole millimetres; one definition per page size, made on demand; a
@@ -34,6 +35,13 @@
 //! in one undo step and returns all six. `north` is project north, degrees clockwise from the
 //! project's global +Y, and turns the arrows of plan drawing titles ([`crate::vptitles`]). Typed,
 //! `Enter an option [Project/Client/Address/Drawnby/Date/North]:` then the value, looping until Enter.
+//!
+//! `sheettitle {layout?, title}` (`stitle`) sets the title of one LAMB sheet, the current layout by
+//! default; an empty title goes back to the one made from what the sheet shows. Any other layout is
+//! refused. One undo step, none when nothing changes; returns `{layout, title, message}`, `title` the
+//! one the sheet now has. Typed, `Enter sheet title or [Automatic] <current title>:`, after the
+//! sheet's name in the Model tab. A typed title, and the names in a revision's `sheets`, follow
+//! their layout when it is renamed; a deleted sheet's typed title goes with it.
 //!
 //! `issue {description, date?}` (`iss`) adds an issue numbered one past the highest so far, dated
 //! today (UTC, `YYYY-MM-DD`) unless `date` is given; `issue {remove: n}` removes issue `n`, and the
@@ -71,7 +79,7 @@ use serde_json::{Value, json};
 
 use crate::bom::{self, Refreshed};
 use crate::commands::{bad, name_input, other};
-use crate::schema::{EXT_KEY, Issue, LambDocument, SheetInfo, read_document, read_entity_data, view_block_name, write_document};
+use crate::schema::{EXT_KEY, Issue, LambDocument, SheetInfo, SheetTitle, read_document, read_entity_data, view_block_name, write_document};
 use crate::sheets::{SHEET_MARGIN_MM, frame_strip_width, numbered_viewports, usable_area, viewport_scale};
 use crate::sheetset::{LIST_SHEET, LIST_TITLE};
 use crate::vptitles::scale_label;
@@ -79,6 +87,7 @@ use crate::vptitles::scale_label;
 const CMD: &str = "titleblock";
 const ISSUE_CMD: &str = "issue";
 const NOTE_CMD: &str = "generalnote";
+const TITLE_CMD: &str = "sheettitle";
 /// The general notes table's title, header and column widths (mm).
 pub(crate) const NOTES_TITLE: &str = "General Notes";
 const NOTES_HEADER: [&str; 2] = ["No.", "Note"];
@@ -329,10 +338,15 @@ fn matches(e: &Entity, i: &Insert, w: &Wanted) -> bool {
         })
 }
 
-/// A capital letter and three digits.
-fn is_sheet_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.len() == 4 && b.first().is_some_and(u8::is_ascii_uppercase) && b.iter().skip(1).all(u8::is_ascii_digit)
+/// Whether `name` is a sheet number: one or two capital letters, an optional `-`, then at least two
+/// digits, which one `.` or `-` may divide (`A101`, `FP101`, `C-100`, `A1.1`, `A1-01`).
+pub(crate) fn is_sheet_name(name: &str) -> bool {
+    let rest = name.trim_start_matches(|c: char| c.is_ascii_uppercase());
+    let letters = name.len() - rest.len();
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let (first, second) = rest.split_once(['.', '-']).map_or((rest, None), |(a, b)| (a, Some(b)));
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    (1..=2).contains(&letters) && digits(first) && second.is_none_or(digits) && first.len() + second.map_or(0, str::len) >= 2
 }
 
 /// What viewport entity `e` names: (view_id, assembly_of), when it names either.
@@ -342,18 +356,26 @@ fn named(e: &Entity) -> Option<(Option<Id>, Option<Id>)> {
     (data.view_id.is_some() || data.assembly_of.is_some()).then_some((data.view_id, data.assembly_of))
 }
 
-/// Whether `l` is a LAMB sheet: a viewport names a view or an assembly, or it is named a capital
-/// letter and three digits.
+/// Whether `l` is a LAMB sheet: a viewport names a view or an assembly, or its name is a sheet number
+/// ([`is_sheet_name`]).
 pub(crate) fn is_lamb_sheet(l: &Layout) -> bool {
     is_sheet_name(&l.name) || l.entities.iter().any(|e| named(e).is_some())
 }
 
-/// What a sheet is called in its title block: one view viewport gives the view's name; one assembly
+/// The title typed for sheet `layout`, if any.
+pub(crate) fn typed_title<'a>(doc: &'a LambDocument, layout: &str) -> Option<&'a str> {
+    doc.sheet_info.as_ref()?.titles.iter().find(|t| t.sheet == layout).map(|t| t.title.as_str())
+}
+
+/// What a sheet is called in its title block: the title typed for it, else one view viewport gives the view's name; one assembly
 /// viewport `<view name> framing`; one enlarged viewport `<view name>, enlarged`; several viewports all showing details `Details`, otherwise
 /// `Views`; no viewports the title cell of the layout's first table (never the General Notes), else
 /// the layout's name.
 pub(crate) fn sheet_title(d: &Drawing, doc: &LambDocument, layout: &str) -> String {
     let Some(l) = d.layout(layout) else { return layout.to_owned() };
+    if let Some(t) = typed_title(doc, &l.name) {
+        return t.to_owned();
+    }
     let view = |id: Id| doc.views.iter().find(|v| v.id() == id);
     // (the view shown or framed, whether it is an assembly viewport)
     let shown: Vec<(&AnyView, bool)> = l
@@ -545,9 +567,55 @@ fn apply(d: &mut Drawing, plan: &[LayoutPlan]) -> std::result::Result<(), String
     Ok(())
 }
 
-/// The after-command observer: every sheet's frame made to equal what the project and the sheet
-/// say. The drawing is written back only when something changed.
-pub fn titleblock_observer(s: &mut Session, _before: &Arc<Drawing>) {
+/// The document with its sheet names following the layouts since `before`, when that changes it. One
+/// layout gone and one new, with the same tab number and objects, is a rename, which typed titles and
+/// revisions' `sheets` follow; any other sheet that is gone takes its typed title with it.
+fn follow_layouts(d: &Drawing, before: &Drawing) -> Option<LambDocument> {
+    let missing = |from: &Drawing, to: &Drawing| -> Vec<String> {
+        from.layouts.iter().filter(|l| !to.layouts.iter().any(|o| o.name == l.name)).map(|l| l.name.clone()).collect()
+    };
+    let gone = missing(before, d);
+    if gone.is_empty() || !d.ext.contains_key(EXT_KEY) {
+        return None;
+    }
+    let new = missing(d, before);
+    let renamed = match (gone.as_slice(), new.as_slice()) {
+        ([from], [to]) => before.layout(from).zip(d.layout(to)).filter(|(a, b)| {
+            // SHEETSET can drop one sheet and make another in its place: that one shares no object.
+            let same_objects = a.entities.iter().next().is_none() || a.entities.iter().any(|e| b.entities.get(e.handle).is_some());
+            a.tab_order == b.tab_order && same_objects
+        }),
+        _ => None,
+    };
+    let mut doc = read_document(d).ok()?;
+    let info = doc.sheet_info.as_mut()?;
+    let old = info.clone();
+    if let Some((from, to)) = renamed {
+        for t in info.titles.iter_mut().filter(|t| t.sheet == from.name) {
+            t.sheet.clone_from(&to.name);
+        }
+        for i in info.issues.iter_mut().filter(|i| i.sheets.contains(&from.name)) {
+            i.sheets.retain(|n| *n != to.name);
+            for n in i.sheets.iter_mut().filter(|n| **n == from.name) {
+                n.clone_from(&to.name);
+            }
+        }
+    } else {
+        info.titles.retain(|t| !gone.contains(&t.sheet));
+    }
+    (*info != old).then_some(doc)
+}
+
+/// The after-command observer: typed titles and revisions follow renamed sheets, then every sheet's
+/// frame is made to equal what the project and the sheet say. The drawing is written back only when
+/// something changed.
+pub fn titleblock_observer(s: &mut Session, before: &Arc<Drawing>) {
+    if let Some(doc) = s.doc().ok().and_then(|d| follow_layouts(d, before)) {
+        let written = s.doc_mut().map_err(|e| e.to_string()).and_then(|d| write_document(d, &doc).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            s.echo(format!("LAMB sheet titles: {e}"));
+        }
+    }
     let todo = match s.doc().map_err(|e| e.to_string()).and_then(plan) {
         Ok(p) if p.is_empty() => return,
         Ok(p) => p,
@@ -597,6 +665,97 @@ pub(crate) fn titleblock(s: &mut Session, p: &Value) -> Result<Value> {
         write_document(s.doc_mut()?, &doc).map_err(other)?;
     }
     Ok(info_json(&info))
+}
+
+/// `name`'s spelling in the drawing when it is a LAMB sheet, or a refusal naming it.
+fn titled_sheet(d: &Drawing, name: &str) -> Result<String> {
+    match d.layout(name) {
+        Some(l) if is_lamb_sheet(l) => Ok(l.name.clone()),
+        _ => Err(bad(TITLE_CMD, &format!("{name} is not a LAMB sheet"))),
+    }
+}
+
+pub(crate) fn sheettitle(s: &mut Session, p: &Value) -> Result<Value> {
+    let layout = match p.get("layout").filter(|v| !v.is_null()) {
+        Some(v) => v.as_str().ok_or_else(|| bad(TITLE_CMD, "`layout` must be a layout name"))?.trim().to_owned(),
+        None => match s.layout_space() {
+            Space::Paper(name) => name,
+            _ => return Err(bad(TITLE_CMD, "switch to the sheet's layout or give `layout`")),
+        },
+    };
+    let layout = titled_sheet(s.doc()?, &layout)?;
+    let title = p.get("title").and_then(Value::as_str).ok_or_else(|| bad(TITLE_CMD, "`title` must be a string"))?.trim();
+    let mut doc = read_document(s.doc()?).map_err(other)?;
+    let mut info = doc.sheet_info.clone().unwrap_or_default();
+    if title.is_empty() {
+        info.titles.retain(|t| t.sheet != layout);
+    } else if let Some(t) = info.titles.iter_mut().find(|t| t.sheet == layout) {
+        title.clone_into(&mut t.title);
+    } else {
+        info.titles.push(SheetTitle { sheet: layout.clone(), title: title.to_owned() });
+    }
+    if info.titles != doc.sheet_info.as_ref().map(|i| i.titles.clone()).unwrap_or_default() {
+        doc.sheet_info = Some(info);
+        write_document(s.doc_mut()?, &doc).map_err(other)?;
+    }
+    let shown = sheet_title(s.doc()?, &doc, &layout);
+    let how = if title.is_empty() { "automatic title" } else { "title" };
+    let message = format!("{layout} {how}: {shown}.");
+    Ok(json!({ "layout": layout, "title": shown, "message": message }))
+}
+
+/// SHEETTITLE at the command line: the sheet, when no sheet is open, then its title.
+struct TitleMachine {
+    layout: Option<String>,
+}
+
+impl TitleMachine {
+    fn current(&self, s: &Session) -> Option<String> {
+        let d = s.doc().ok()?;
+        Some(sheet_title(d, &read_document(d).ok()?, self.layout.as_deref()?))
+    }
+}
+
+impl Interactive for TitleMachine {
+    fn name(&self) -> &'static str {
+        TITLE_CMD
+    }
+    fn prompt(&self, s: &Session) -> Prompt {
+        if self.layout.is_none() {
+            return Prompt::new("Enter sheet name", Accept::TEXT);
+        }
+        Prompt::new("Enter sheet title", Accept::TEXT).kw(&["Automatic"]).default(self.current(s).unwrap_or_default())
+    }
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        if i == Input::Cancel {
+            return Ok(Step::Cancel);
+        }
+        let Some(typed) = name_input(i, "") else { return Ok(Step::Continue) };
+        if typed.is_empty() {
+            return Ok(Step::Done);
+        }
+        let Some(layout) = self.layout.clone() else {
+            match titled_sheet(s.doc()?, &typed) {
+                Ok(name) => self.layout = Some(name),
+                Err(e) => s.echo(e.to_string()),
+            }
+            return Ok(Step::Continue);
+        };
+        let title = if self.prompt(s).match_keyword(&typed).is_some() { String::new() } else { typed };
+        let r = sheettitle(s, &json!({ "layout": layout, "title": title }))?;
+        if let Some(m) = r["message"].as_str() {
+            s.echo(m.to_owned());
+        }
+        Ok(Step::Done)
+    }
+}
+
+pub(crate) fn sheettitle_machine(s: &Session) -> Result<Box<dyn Interactive>> {
+    let layout = match s.layout_space() {
+        Space::Paper(name) => Some(titled_sheet(s.doc()?, &name)?),
+        _ => None,
+    };
+    Ok(Box::new(TitleMachine { layout }))
 }
 
 /// Today, UTC, `YYYY-MM-DD`.
@@ -1338,7 +1497,7 @@ mod tests {
     fn which_layouts_get_a_frame() -> R {
         let (mut s, ..) = room()?;
         let d = s.doc_mut()?;
-        for (name, tab) in [("Plain", 9), ("A001", 10), ("a101", 11), ("A1011", 12), ("A601", 13)] {
+        for (name, tab) in [("Plain", 9), ("A001", 10), ("a101", 11), ("A4", 12), ("A601", 13)] {
             d.layouts.push(Layout { page: PageSetup::default(), ..Layout::new(name, tab) });
         }
         let vp = Viewport { center: Vec3::new(100.0, 100.0, 0.0), width: 100.0, height: 80.0, view_height: 4000.0, id: 50, ..Viewport::default() };
@@ -1346,7 +1505,7 @@ mod tests {
         let table = crate::bom::bom_table(&[], Point2 { x: 50.0, y: 50.0 });
         d.add(&Space::Paper("A601".into()), Common::default(), EntityKind::Table(table))?;
         s.execute("line", &json!({ "points": [[9000, 9000], [9500, 9000]] }))?;
-        for name in ["Plain", "a101", "A1011"] {
+        for name in ["Plain", "a101", "A4"] {
             assert!(frames(&s, name)?.is_empty(), "{name}");
         }
         assert_eq!(four(&s, "A001")?.1, "A001", "a viewport-less sheet takes its own name");
@@ -1704,6 +1863,131 @@ mod tests {
         }
         assert_eq!(undo_len(&s)?, n);
         assert!(s.doc()?.block(DELTA_BLOCK).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sheet_names_are_letters_then_two_digits_or_more() {
+        for name in ["A101", "S101", "C-100", "A1.1", "A1-01", "FP101", "A701", "A001", "A1011", "A10", "FP-1.01"] {
+            assert!(is_sheet_name(name), "{name}");
+        }
+        for name in [
+            "A1",
+            "A4",
+            "Layout1",
+            "Sheet 101",
+            "a101",
+            "",
+            "A",
+            "101",
+            "ABC101",
+            "A-",
+            "A--100",
+            "A1.",
+            "A.11",
+            "A1.1.1",
+            "A1-1.1",
+            "A1x1",
+            "A101 (2)",
+        ] {
+            assert!(!is_sheet_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_typed_title_shows_in_the_strip_and_an_empty_one_brings_the_generated_one_back() -> R {
+        let mut s = two_plans()?;
+        s.execute("sheetset", &json!({}))?;
+        let n = undo_len(&s)?;
+        let r = s.execute("sheettitle", &json!({ "layout": "a101", "title": "  Main Floor Plan " }))?;
+        assert_eq!(r, json!({ "layout": "A101", "title": "Main Floor Plan", "message": "A101 title: Main Floor Plan." }));
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert_eq!((four(&s, "A101")?.1, four(&s, "A102")?.1), ("Main Floor Plan".to_owned(), "First".to_owned()));
+        s.execute("sheettitle", &json!({ "layout": "A101", "title": "Main Floor Plan" }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "the same title is no undo step");
+
+        s.undo()?;
+        assert_eq!(four(&s, "A101")?.1, "Ground Floor");
+        s.redo()?;
+        let r = s.execute("sheettitle", &json!({ "layout": "A101", "title": "" }))?;
+        assert_eq!(r["title"], "Ground Floor");
+        assert_eq!(four(&s, "A101")?.1, "Ground Floor");
+        s.undo()?;
+        assert_eq!(four(&s, "A101")?.1, "Main Floor Plan", "undo restores the typed one");
+
+        let n = undo_len(&s)?;
+        assert!(s.execute("sheettitle", &json!({ "layout": "Layout1", "title": "X" })).is_err(), "not a LAMB sheet");
+        assert!(s.execute("sheettitle", &json!({ "layout": "A999", "title": "X" })).is_err(), "no such layout");
+        assert!(s.execute("sheettitle", &json!({ "title": "X" })).is_err(), "no layout open");
+        assert!(s.execute("sheettitle", &json!({ "layout": "A101" })).is_err(), "no title");
+        assert_eq!(undo_len(&s)?, n);
+        Ok(())
+    }
+
+    #[test]
+    fn a_renamed_sheet_keeps_its_title_and_revisions_and_a_deleted_one_drops_its_title() -> R {
+        let titles = |s: &Session| -> T<Vec<(String, String)>> {
+            Ok(read_document(s.doc()?)?.sheet_info.unwrap_or_default().titles.into_iter().map(|t| (t.sheet, t.title)).collect())
+        };
+        let mut s = revised()?;
+        s.execute("sheettitle", &json!({ "layout": "A102", "title": "Upper" }))?;
+        s.execute("sheettitle", &json!({ "layout": "A101", "title": "Main" }))?;
+        let n = undo_len(&s)?;
+        s.execute("layout.rename", &json!({ "from": "A102", "to": "A1.2" }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert_eq!((row(&s, "A1.2", "SHEET")?, row(&s, "A1.2", "TITLE")?), ("A1.2".to_owned(), "Upper".to_owned()));
+        assert_eq!(row(&s, "A1.2", "ISSUE2")?, "2  d2  Rev A");
+        assert_eq!(read_document(s.doc()?)?.sheet_info.ok_or("no info")?.issues[1].sheets, ["A1.2"]);
+        s.undo()?;
+        assert_eq!((row(&s, "A102", "TITLE")?, row(&s, "A102", "ISSUE2")?), ("Upper".to_owned(), "2  d2  Rev A".to_owned()));
+        s.redo()?;
+        assert_eq!((row(&s, "A1.2", "TITLE")?, row(&s, "A1.2", "ISSUE2")?), ("Upper".to_owned(), "2  d2  Rev A".to_owned()));
+
+        s.execute("layout.delete", &json!({ "name": "A1.2" }))?;
+        assert_eq!(titles(&s)?, [("A101".to_owned(), "Main".to_owned())]);
+        s.undo()?;
+        assert_eq!(titles(&s)?.len(), 2, "undo restores the sheet and its title");
+
+        // A sheet made in the place of a deleted one is another sheet.
+        let before = s.doc()?.clone();
+        let mut after = before.clone();
+        let tab = after.layout("A1.2").ok_or("no sheet")?.tab_order;
+        after.layouts.retain(|l| l.name != "A1.2");
+        after.layouts.push(Layout { page: PageSetup::default(), ..Layout::new("S101", tab) });
+        let doc = follow_layouts(&after, &before).ok_or("no change")?;
+        assert_eq!(doc.sheet_info.ok_or("no info")?.titles.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_sheettitle_asks_the_sheet_in_the_model_tab_only() -> R {
+        let shown = |s: &Session| s.current_prompt().map(|p| p.display());
+        let mut s = two_plans()?;
+        s.execute("sheetset", &json!({}))?;
+        s.execute("editview", &json!({}))?;
+        s.start("stitle")?;
+        assert_eq!(shown(&s).as_deref(), Some("Enter sheet name:"));
+        s.input(Input::Text("Layout1".into()))?;
+        assert_eq!(shown(&s).as_deref(), Some("Enter sheet name:"), "not a sheet: it asks again");
+        s.input(Input::Text("a101".into()))?;
+        assert_eq!(shown(&s).as_deref(), Some("Enter sheet title or [Automatic] <Ground Floor>:"));
+        s.input(Input::Text("Main Floor Plan".into()))?;
+        assert!(s.current_prompt().is_none(), "ended");
+        assert_eq!(four(&s, "A101")?.1, "Main Floor Plan");
+
+        s.execute("layout", &json!({ "option": "set", "name": "A101" }))?;
+        let n = undo_len(&s)?;
+        s.start("sheettitle")?;
+        assert_eq!(shown(&s).as_deref(), Some("Enter sheet title or [Automatic] <Main Floor Plan>:"));
+        s.input(Input::Enter)?;
+        assert_eq!(undo_len(&s)?, n, "Enter keeps it");
+        s.start("sheettitle")?;
+        s.input(Input::Text("a".into()))?;
+        assert_eq!(undo_len(&s)?, n + 1);
+        assert_eq!(four(&s, "A101")?.1, "Ground Floor");
+
+        s.execute("layout", &json!({ "option": "set", "name": "Layout1" }))?;
+        assert!(s.start("sheettitle").is_err() || s.current_prompt().is_none(), "Layout1 is not a LAMB sheet");
         Ok(())
     }
 

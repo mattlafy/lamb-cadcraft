@@ -11,7 +11,8 @@
 //! verticals in document order, each showing only that block. SHEETSET does not generate
 //! assemblies, so no block means no framing sheet. Floating plans, unplaced vertical views and
 //! untagged details are left alone; a view already on a sheet, or an assembly already in a
-//! viewport, is skipped and counted. The set's layouts (prefix + two digits) then lead the layout tabs,
+//! viewport, is skipped and counted. The set's layouts (every sheet number, `S101` and
+//! `C-100` included: [`crate::titleblock::is_sheet_name`]) then lead the layout tabs,
 //! every other layout after them in its previous order, so PLOT `layouts: "all"` and PUBLISH run in
 //! set order. Sheets that existed before the run keep their relative order, however SHEETORDER left
 //! it; each new one goes straight after the last set sheet whose name sorts below it, so a set never
@@ -115,7 +116,7 @@ use crate::sheets::{
     DEFAULT_SHEET_PAPER, VPORT_LAYER, create_enlarged_sheet, create_packed_sheet, create_sheet, enlarged_area, enlarged_scale, ensure_vport_layer,
     pack_verticals, refit_viewport, sheet_paper_size, view_drawn, view_placed, view_sheet_ref, viewport_scale, window_fits,
 };
-use crate::titleblock::{NOTES_TITLE, is_lamb_sheet, refresh_notes, sheet_issues, sheet_title};
+use crate::titleblock::{NOTES_TITLE, is_lamb_sheet, is_sheet_name, refresh_notes, sheet_issues, sheet_title, typed_title};
 use crate::vptitles::scale_label;
 use crate::walltypes::{self, WALL_TYPES_TITLE, refresh_wall_types};
 
@@ -127,17 +128,10 @@ const DETAIL_PREFIX: &str = "A5";
 const ELEVATION_GROUP: &str = "elevation";
 const SECTION_GROUP: &str = "section";
 const FRAMING_GROUP: &str = "framing";
-const LIST_PREFIX: &str = "A0";
 pub(crate) const BOM_PREFIX: &str = "A6";
-const SET_PREFIXES: [&str; 7] = [LIST_PREFIX, PLAN_PREFIX, ELEVATION_PREFIX, SECTION_PREFIX, FRAMING_PREFIX, DETAIL_PREFIX, BOM_PREFIX];
 pub(crate) const LIST_SHEET: &str = "A001";
 pub(crate) const LIST_TITLE: &str = "Drawing List";
 const LIST_COL_WIDTHS: [f64; 3] = [30.0, 150.0, 15.0];
-
-/// Whether `name` is a set sheet name: a set prefix and two digits.
-fn is_set_name(name: &str) -> bool {
-    SET_PREFIXES.iter().any(|p| name.strip_prefix(p).is_some_and(|rest| rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit())))
-}
 
 /// The placed plans, elevations and sections, then the placed views with an assembly block (plans
 /// in level order, then verticals in document order), as (group, prefix, [(view, name)]) in set
@@ -203,7 +197,7 @@ pub(crate) fn renumber_tabs(d: &mut Drawing, order: &[String]) {
 /// relative order. The set sheets named in `known` keep their relative order; each other one, in
 /// name order, goes straight after the last set sheet whose name sorts below it, or to the front.
 fn order_tabs(d: &mut Drawing, known: &[String]) {
-    let (set, others): (Vec<String>, Vec<String>) = tab_names(d).into_iter().partition(|n| is_set_name(n));
+    let (set, others): (Vec<String>, Vec<String>) = tab_names(d).into_iter().partition(|n| is_sheet_name(n));
     let (mut order, mut new): (Vec<String>, Vec<String>) = set.into_iter().partition(|n| known.contains(n));
     new.sort();
     for name in new {
@@ -216,7 +210,7 @@ fn order_tabs(d: &mut Drawing, known: &[String]) {
 
 /// The set sheets in tab order.
 pub(crate) fn set_sheets(d: &Drawing) -> Vec<String> {
-    let mut ls: Vec<_> = d.layouts.iter().filter(|l| is_set_name(&l.name)).collect();
+    let mut ls: Vec<_> = d.layouts.iter().filter(|l| is_sheet_name(&l.name)).collect();
     ls.sort_by_key(|l| l.tab_order);
     ls.into_iter().map(|l| l.name.clone()).collect()
 }
@@ -259,7 +253,7 @@ pub(crate) fn list_table(d: &Drawing, at: Point2) -> Result<Option<Table>> {
 fn set_titles(d: &Drawing) -> Result<Vec<(String, String)>> {
     let doc = read_document(d).map_err(other)?;
     // The list's own row names the table being written, which a new sheet does not hold yet.
-    let title = |n: &str| if n == LIST_SHEET { LIST_TITLE.to_owned() } else { sheet_title(d, &doc, n) };
+    let title = |n: &str| if n == LIST_SHEET { typed_title(&doc, n).unwrap_or(LIST_TITLE).to_owned() } else { sheet_title(d, &doc, n) };
     Ok(set_sheets(d)
         .into_iter()
         .map(|n| {
@@ -343,7 +337,7 @@ fn update_for_plotting(d: &mut Drawing) -> Result<usize> {
     for h in moved {
         d.modify_entity(h, |e| e.common.layer = VPORT_LAYER.to_owned()).map_err(other)?;
     }
-    for layout in d.layouts.iter_mut().filter(|l| is_set_name(&l.name) && l.page.plot_style_table.is_empty()) {
+    for layout in d.layouts.iter_mut().filter(|l| is_sheet_name(&l.name) && l.page.plot_style_table.is_empty()) {
         layout.page.plot_style_table = MONOCHROME_CTB.to_owned();
         if !updated.contains(&layout.name) {
             updated.push(layout.name.clone());
@@ -429,7 +423,7 @@ pub(crate) fn proposed_by_view(d: &Drawing) -> Result<Vec<(String, Id, usize)>> 
 /// is not placed as `A103 shows <name>, which is not placed`.
 fn refit_viewports(d: &mut Drawing) -> Result<(Vec<Value>, Vec<String>, Vec<String>)> {
     let doc = read_document(d).map_err(other)?;
-    let mut layouts: Vec<_> = d.layouts.iter().filter(|l| is_set_name(&l.name)).collect();
+    let mut layouts: Vec<_> = d.layouts.iter().filter(|l| is_sheet_name(&l.name)).collect();
     layouts.sort_by(|a, b| a.name.cmp(&b.name));
     let mut changes = Vec::new();
     let mut unplaced = Vec::new();
@@ -840,7 +834,7 @@ fn place_enlarged_tab(d: &mut Drawing, name: &str, view: Id, anchor: Option<&str
     let mut order: Vec<String> = tab_names(d).into_iter().filter(|n| n != name).collect();
     let at = match anchor.and_then(|a| order.iter().position(|n| n == a)) {
         Some(k) => (k + 1..order.len()).find(|j| !order.get(*j).is_some_and(|n| enlarges(d, n, view))).unwrap_or(order.len()),
-        None => order.iter().rposition(|n| is_set_name(n)).map_or(0, |k| k + 1),
+        None => order.iter().rposition(|n| is_sheet_name(n)).map_or(0, |k| k + 1),
     };
     order.insert(at, name.to_owned());
     renumber_tabs(d, &order);
@@ -1552,7 +1546,7 @@ pub(crate) mod tests {
         let want = [("A601", "bom"), ("A604", "schedule"), ("A605", "schedule")].map(|(l, g)| (l.to_owned(), g.to_owned(), vec![]));
         assert_eq!(tail, want, "{r}");
 
-        let names: Vec<String> = tabs(&s)?.into_iter().filter(|n| is_set_name(n)).collect();
+        let names: Vec<String> = tabs(&s)?.into_iter().filter(|n| is_sheet_name(n)).collect();
         assert_eq!(names.first().map(String::as_str), Some("A001"));
         assert_eq!(names.last().map(String::as_str), Some("A605"));
         assert_eq!(tabs(&s)?[..names.len()], names[..], "the set leads the tabs");
@@ -2893,10 +2887,77 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn set_names_are_a_prefix_and_two_digits() {
-        assert!(
-            is_set_name("A001") && is_set_name("A101") && is_set_name("A599") && is_set_name("A301") && is_set_name("A401") && is_set_name("A601")
-        );
-        assert!(!is_set_name("A701") && !is_set_name("A1") && !is_set_name("A1001") && !is_set_name("Layout1") && !is_set_name("A1x1"));
+    fn every_numbered_sheet_is_in_the_set() -> R {
+        set_io(IoHooks {
+            read: |b, n| cadcraft_io::read(b, n).map_err(|e| e.to_string()),
+            write: |d, n| cadcraft_io::write(d, n).map_err(|e| e.to_string()),
+            plot: Some(|d, space, opts| cadcraft_io::plotter::plot(d, space, opts).map_err(|e| e.to_string())),
+        });
+        let (mut s, [ground, ..]) = set()?;
+        s.execute("sheetset", &json!({}))?;
+        let made = set_sheets(s.doc()?);
+        s.execute("layout.rename", &json!({ "from": "A101", "to": "A1.1" }))?;
+        s.execute("newsheet", &json!({ "name": "S101", "viewIds": [ground.0] }))?;
+        for name in ["C-100", "A1", "A4"] {
+            s.execute("layout", &json!({ "option": "new", "name": name }))?;
+        }
+        s.doc_mut()?.add(
+            &Space::Paper("C-100".into()),
+            cadcraft_doc::Common::default(),
+            EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(50.0, 50.0, 0.0), b: Vec3::new(200.0, 50.0, 0.0) }),
+        )?;
+        s.execute("issue", &json!({ "description": "For comment", "date": "d1" }))?;
+        s.execute("issue", &json!({ "description": "Rev A", "date": "d2", "sheets": ["S101"] }))?;
+        s.execute("sheettitle", &json!({ "layout": "S101", "title": "Foundation Plan" }))?;
+        s.execute("sheettitle", &json!({ "layout": "A001", "title": "Cover" }))?;
+
+        let dir = crate::testdir::TempDir::new("numbered")?;
+        let path = dir.join("set.pdf");
+        let n = undo_len(&s)?;
+        let r = s.execute("sheetset", &json!({ "pdf": path.to_string_lossy() }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert!(!laid(&r).iter().any(|(_, group, _)| group == "plan"), "no second sheet for the renamed plan: {r}");
+        let names = set_sheets(s.doc()?);
+        let mut want: Vec<String> = made.iter().map(|n| if n == "A101" { "A1.1".to_owned() } else { n.clone() }).collect();
+        want.extend(["S101".to_owned(), "C-100".to_owned()]);
+        assert_eq!(names, want, "in tab order, the ones made by hand where they were");
+        assert_eq!(listed(&s)?, names, "the list");
+        let rows = body(&table(&s, "A001", "Drawing List")?);
+        for want in [
+            row_rev("A001", "Cover", "1"),
+            row_rev("A1.1", "Ground Floor", "1"),
+            row_rev("S101", "Foundation Plan", "2"),
+            row_rev("C-100", "C-100", "1"),
+        ] {
+            assert!(rows.contains(&want), "{want:?} in {rows:?}");
+        }
+        assert_eq!(r["pdf"]["pages"], names.len(), "{r}");
+        let marks = bookmarks(&std::fs::read(&path)?)?;
+        let marked: Vec<&str> = marks.iter().filter_map(|m| m.split(' ').next()).collect();
+        assert_eq!(marked, names, "bookmarks");
+        assert!(marks.contains(&"S101 Foundation Plan".to_owned()) && marks.contains(&"A001 Cover".to_owned()), "{marks:?}");
+        let palette = crate::views::browser_rows(s.doc()?, &s.state()?.space);
+        assert!(palette.iter().any(|r| r.label == "S101" && r.fields == ["Foundation Plan"]), "the palette");
+
+        // The plain sheet plots in black; layouts with other names are left alone.
+        let table_of = |name: &str| s.doc().ok().and_then(|d| d.layout(name).map(|l| l.page.plot_style_table.clone()));
+        assert_eq!(table_of("C-100").as_deref(), Some(MONOCHROME_CTB));
+        for name in ["Layout1", "A1", "A4"] {
+            assert_eq!(table_of(name).as_deref(), Some(""), "{name}");
+        }
+
+        // A sheet the set now covers and that shows nothing is SETCHECK's to say.
+        s.execute("layout", &json!({ "option": "new", "name": "S102" }))?;
+        s.execute("erase", &json!({ "handles": viewports_of(&s, "S102")? }))?;
+        let found = crate::setcheck::findings(s.doc()?)?;
+        assert!(found.iter().any(|f| f.kind == "emptySheet" && f.sheet.as_deref() == Some("S102")), "{found:?}");
+        assert!(!found.iter().any(|f| f.sheet.as_deref().is_some_and(|n| ["Layout1", "A1", "A4"].contains(&n))), "{found:?}");
+        Ok(())
+    }
+
+    /// The handles of layout `name`'s viewports, its paper's own (id 1) not among them.
+    fn viewports_of(s: &Session, name: &str) -> T<Vec<String>> {
+        let l = s.doc()?.layout(name).ok_or("no layout")?;
+        Ok(l.entities.iter().filter(|e| matches!(&e.kind, EntityKind::Viewport(v) if v.id != 1)).map(|e| e.handle.hex()).collect())
     }
 }
