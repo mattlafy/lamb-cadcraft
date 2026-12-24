@@ -5,7 +5,7 @@
 //! gets an [`elevation_marker`] at its cut line's midpoint instead (LAMB T706) — and every
 //! placed section or elevation gets a plotted level line for each LEVEL (LAMB T473): a LINE at the
 //! level's projected floor elevation spanning the view block's extents ±[`LEVEL_OVERRUN_MM`], and
-//! `"<name> <±elev>"` left-aligned past its right end, plus a vertical floor-to-floor dimension per
+//! `"<name> <±elev>"` standing on its right end, plus a vertical floor-to-floor dimension per
 //! pair of consecutive levels by elevation (LAMB T500), a span from the top level to the highest
 //! drawn geometry and an overall dimension from the lowest level to it (LAMB T715). Plan cut elevations stay overlay-only. A
 //! plan in `auto_dim_plans` also gets its exterior dimension strings ([`crate::autodim`], LAMB T641), one
@@ -53,6 +53,7 @@ use cadcraft_doc::{
     extent_bounds_cached,
 };
 use cadcraft_engine::Session;
+use cadcraft_fonts::{TextFont, text_width};
 use cadcraft_geom::{Bounds2, Vec3};
 use cadcraft_render::{DisplayList, Options};
 use lamb_core::derivation::datums::{GridMember, compute_datum_lines_for_view, named_grids};
@@ -83,16 +84,17 @@ pub const CUT_ARROW_MM: f64 = 600.0;
 pub const CUT_HEAD_MM: f64 = 200.0;
 /// The section name's text height.
 pub const CUT_TEXT_MM: f64 = 250.0;
-/// The name sits this far beyond the arrow's tip.
+/// The name stands half this far beyond the arrow's tip.
 const CUT_TEXT_GAP_MM: f64 = 300.0;
 /// A level line runs this far past the view block's extents at each end.
 pub const LEVEL_OVERRUN_MM: f64 = 1000.0;
 /// A level label's text height.
 pub const LEVEL_TEXT_MM: f64 = 250.0;
-/// The level label starts this far past the line's right end.
+/// The longest level label ends at least this far short of the floor-to-floor dimensions' line, which is
+/// this far past the level lines' right end.
 const LEVEL_TEXT_GAP_MM: f64 = 200.0;
-/// A floor-to-floor dimension's line sits this far right of the level lines' right end, clear of
-/// the labels.
+/// A floor-to-floor dimension's line sits at least this far right of the level labels' start, and the
+/// overall dimension's this far right of it.
 pub const LEVEL_DIM_OFFSET_MM: f64 = 1200.0;
 /// An opening's mark sits this far from the opening's midpoint, on the outside.
 pub const MARK_OFFSET_MM: f64 = 400.0;
@@ -102,6 +104,8 @@ pub const GRID_BUBBLE_MM: f64 = 250.0;
 pub const GRID_GAP_MM: f64 = 500.0;
 /// An elevation marker's circle radius.
 pub const ELEV_MARK_MM: f64 = 300.0;
+/// The middle of an elevation marker's texts is this far above and below its centre, × its radius.
+const ELEV_TEXT_UP: f64 = 0.35;
 /// Every generated entity's layer inside the block.
 const LAYER: &str = "0";
 /// The linetype of every grid line the block generates ([`Item::CenterLine`]).
@@ -118,6 +122,8 @@ pub(crate) enum Item {
     CenterLine(Vec3, Vec3),
     /// A cut symbol's name and its height: centred.
     Text(Vec3, String, f64),
+    /// A centred text, its height and its width factor: one narrowed to stay in its circle.
+    Narrow(Vec3, String, f64, f64),
     /// A level label and its height: left-aligned.
     Label(Vec3, String, f64),
     /// A rotated-linear dimension: its two measured points, its rotation in radians, a point on its
@@ -160,10 +166,52 @@ fn enlarged_boxes(d: &Drawing, id: Id, scale: f64) -> Vec<Item> {
     out
 }
 
+/// The font generated annotation is drawn in: `d`'s text style `Standard`'s.
+pub(crate) fn text_font(d: &Drawing) -> TextFont {
+    cadcraft_render::style_font(&d.text_style("Standard").cloned().unwrap_or_default())
+}
+
+/// How far along unit `dir` the middle of an upright box, `half` its half width and height, stands
+/// from a point for every part of it to be `clear` away from that point along x or along y.
+fn stand_off(dir: (f64, f64), half: (f64, f64), clear: f64) -> f64 {
+    let along = |half: f64, c: f64| if c.abs() > 1e-9 { (half + clear) / c.abs() } else { f64::INFINITY };
+    along(half.0, dir.0).min(along(half.1, dir.1))
+}
+
+/// What a section symbol shows of the section's name: `X` for `Section X-X` or `X-X`, whatever the
+/// case, and any other name whole.
+fn section_letter(name: &str) -> &str {
+    let name = name.trim();
+    let pair = match name.split_at_checked(8) {
+        Some((head, rest)) if head.eq_ignore_ascii_case("section ") => rest.trim(),
+        _ => name,
+    };
+    match pair.split_once('-') {
+        Some((a, b)) if !a.trim().is_empty() && a.trim().to_lowercase() == b.trim().to_lowercase() => a.trim(),
+        _ => name,
+    }
+}
+
+/// Whether a symbol's circle holds `name`: one word of up to four characters.
+pub(crate) fn fits_inside(name: &str) -> bool {
+    name.chars().count() <= 4 && !name.contains(char::is_whitespace)
+}
+
+/// The width factor, at most 1, that keeps `s`, `height` high, inside a circle of radius `r` when its
+/// far edge is `far` from the circle's horizontal diameter: 1.7 × `r` wide, or less where the circle
+/// is narrower there.
+pub(crate) fn circle_width_factor(font: &TextFont, s: &str, height: f64, r: f64, far: f64) -> f64 {
+    let room = (1.9 * (r * r - far * far).max(0.0).sqrt()).min(1.7 * r);
+    let width = text_width(font, s, height, 1.0);
+    // Four decimals, so a file round trip gives the same factor.
+    if width > room { (room / width * 1e4).floor() / 1e4 } else { 1.0 }
+}
+
 /// A section cut symbol from `from` to `to` looking along unit `gaze`, with every length its 1:50
-/// value × `f`: the cut line, then at each end a gaze arrow (shaft and two head strokes), then at
-/// each end `name` beyond the arrow's tip and `sheet` (when given) below it.
-pub(crate) fn cut_symbol(from: Vec3, to: Vec3, gaze: (f64, f64), name: &str, sheet: Option<&str>, f: f64) -> Vec<Item> {
+/// value × `f`: the cut line, then at each end a gaze arrow (shaft and two head strokes), then beyond
+/// each arrow's tip along the gaze the [`section_letter`] of `name` and, on the line below it, `sheet`
+/// (when given), the nearer line's edge half [`CUT_TEXT_GAP_MM`] from the tip.
+pub(crate) fn cut_symbol(font: &TextFont, from: Vec3, to: Vec3, gaze: (f64, f64), name: &str, sheet: Option<&str>, f: f64) -> Vec<Item> {
     let (arrow, head, height) = (CUT_ARROW_MM * f, CUT_HEAD_MM * f, CUT_TEXT_MM * f);
     let g = gaze;
     let mut out = vec![Item::Line(from, to)];
@@ -177,38 +225,80 @@ pub(crate) fn cut_symbol(from: Vec3, to: Vec3, gaze: (f64, f64), name: &str, she
             out.push(Item::Line(tip, v(tip.x + bx * head, tip.y + by * head)));
         }
     }
+    let name = section_letter(name);
+    let width = |s: &str| text_width(font, s, height, 1.0);
+    let half = (0.5 * sheet.map_or(0.0, width).max(width(name)), if sheet.is_some() { 1.25 * height } else { 0.5 * height });
+    let clear = 0.5 * CUT_TEXT_GAP_MM * f;
+    // Clear of the tip, and, for a long name on a diagonal gaze, of the cut line too.
+    let from_tip = stand_off(g, half, clear).max(half.0 * g.0.abs() + half.1 * g.1.abs() + clear - arrow);
     for end in [from, to] {
-        let beyond = arrow + CUT_TEXT_GAP_MM * f;
-        let at = v(end.x + g.0 * beyond, end.y + g.1 * beyond);
-        out.push(Item::Text(at, name.to_owned(), height));
-        if let Some(sheet) = sheet {
-            out.push(Item::Text(v(at.x, at.y - 1.5 * height), sheet.to_owned(), height));
+        let at = v(end.x + g.0 * (arrow + from_tip), end.y + g.1 * (arrow + from_tip));
+        match sheet {
+            Some(sheet) => {
+                out.push(Item::Text(v(at.x, at.y + 0.75 * height), name.to_owned(), height));
+                out.push(Item::Text(v(at.x, at.y - 0.75 * height), sheet.to_owned(), height));
+            }
+            None => out.push(Item::Text(at, name.to_owned(), height)),
         }
     }
     out
 }
 
 /// An elevation marker at `centre` looking along unit `gaze`, with every length its 1:50 value ×
-/// `f`: a circle of radius `r` = [`ELEV_MARK_MM`] × `f`, a triangular pointer (apex 1.6 `r` along the
-/// gaze, base the chord through the centre across it), a horizontal divider, `name` centred above
-/// it and `sheet` (when given) below, both 0.4 `r` high.
-pub(crate) fn elevation_marker(centre: Vec3, gaze: (f64, f64), name: &str, sheet: Option<&str>, f: f64) -> Vec<Item> {
+/// `f`: a circle of radius `r` = [`ELEV_MARK_MM`] × `f`, a pointer (apex 1.6 `r` along the gaze, its two
+/// sides tangent to the circle, so none of it is inside), a horizontal divider, `name` centred above
+/// it and `sheet` (when given) below, both 0.4 `r` high and narrowed to stay inside. A name that does
+/// not go inside ([`fits_inside`]) stands on the side away from the pointer, half its height clear of
+/// the circle.
+pub(crate) fn elevation_marker(font: &TextFont, centre: Vec3, gaze: (f64, f64), name: &str, sheet: Option<&str>, f: f64) -> Vec<Item> {
     let r = ELEV_MARK_MM * f;
     let (c, g) = (v(centre.x, centre.y), gaze);
-    let apex = v(c.x + g.0 * 1.6 * r, c.y + g.1 * 1.6 * r);
-    let (b1, b2) = (v(c.x - g.1 * r, c.y + g.0 * r), v(c.x + g.1 * r, c.y - g.0 * r));
-    let mut out = vec![
-        Item::Circle(c, r),
-        Item::Line(b1, apex),
-        Item::Line(apex, b2),
-        Item::Line(b2, b1),
-        Item::Line(v(c.x - r, c.y), v(c.x + r, c.y)),
-        Item::Text(v(c.x, c.y + 0.45 * r), name.to_owned(), 0.4 * r),
-    ];
+    let reach = 1.6;
+    let apex = v(c.x + g.0 * reach * r, c.y + g.1 * reach * r);
+    // Where the two tangents from the apex touch the circle: `along` the gaze and ± `across` it.
+    let (along, across) = (r / reach, r * (1.0 - 1.0 / (reach * reach)).sqrt());
+    let touch = |side: f64| v(c.x + g.0 * along - g.1 * side * across, c.y + g.1 * along + g.0 * side * across);
+    let (height, up) = (0.4 * r, ELEV_TEXT_UP * r);
+    let inside = |dy: f64, s: &str| {
+        let at = v(c.x, c.y + dy);
+        let factor = circle_width_factor(font, s, height, r, up + 0.5 * height);
+        if factor < 1.0 { Item::Narrow(at, s.to_owned(), height, factor) } else { Item::Text(at, s.to_owned(), height) }
+    };
+    let mut out = vec![Item::Circle(c, r), Item::Line(touch(1.0), apex), Item::Line(apex, touch(-1.0)), Item::Line(v(c.x - r, c.y), v(c.x + r, c.y))];
+    if fits_inside(name) {
+        out.push(inside(up, name));
+    } else {
+        let half = (0.5 * text_width(font, name, height, 1.0), 0.5 * height);
+        let t = stand_off(g, half, r + 0.5 * height);
+        out.push(Item::Text(v(c.x - g.0 * t, c.y - g.1 * t), name.to_owned(), height));
+    }
     if let Some(sheet) = sheet {
-        out.push(Item::Text(v(c.x, c.y - 0.45 * r), sheet.to_owned(), 0.4 * r));
+        out.push(inside(-up, sheet));
     }
     out
+}
+
+/// A level's line from `from` to `to` at `y`, and `label`, `height` high, standing on it from `start`
+/// with its baseline half its height above.
+pub(crate) fn level_mark((from, start, to): (f64, f64, f64), y: f64, label: String, height: f64) -> [Item; 2] {
+    [Item::Line(v(from, y), v(to, y)), Item::Label(v(start, y + height), label, height)]
+}
+
+/// What `i` covers: a text its measured width in `font` by its height.
+pub(crate) fn item_bounds(font: &TextFont, i: &Item) -> Bounds2 {
+    let points = |ps: &[Vec3]| Bounds2::from_points(ps.iter().map(|p| p.xy()));
+    let text = |at: &Vec3, s: &str, h: f64, factor: f64, start: f64| {
+        let w = text_width(font, s, h, factor);
+        points(&[v(at.x + start * w, at.y - 0.5 * h), v(at.x + (start + 1.0) * w, at.y + 0.5 * h)])
+    };
+    match i {
+        Item::Line(a, b) | Item::CenterLine(a, b) => points(&[*a, *b]),
+        Item::Text(at, s, h) => text(at, s, *h, 1.0, -0.5),
+        Item::Narrow(at, s, h, factor) => text(at, s, *h, *factor, -0.5),
+        Item::Label(at, s, h) => text(at, s, *h, 1.0, 0.0),
+        Item::Dim(a, b, _, line_at, _) => points(&[*a, *b, *line_at]),
+        Item::Circle(c, r) => points(&[v(c.x - r, c.y - r), v(c.x + r, c.y + r)]),
+    }
 }
 
 /// A grid bubble past a grid line's `end`, along unit `out`, with every length its 1:50 value ×
@@ -449,15 +539,16 @@ fn wanted(
     let plan = id;
     let f = k(scale);
     let height = CUT_TEXT_MM * f;
+    let font = text_font(d);
     let mut out = Vec::new();
     for c in compute_cut_lines_for_view(dp, plan)? {
         let sheet = sheet_of(c.source_view_id);
         if is_elevation(dp, c.source_view_id) {
             let mid = v((c.from.x + c.to.x) / 2.0, (c.from.y + c.to.y) / 2.0);
-            out.extend(elevation_marker(mid, (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f));
+            out.extend(elevation_marker(&font, mid, (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f));
             continue;
         }
-        out.extend(cut_symbol(v(c.from.x, c.from.y), v(c.to.x, c.to.y), (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f));
+        out.extend(cut_symbol(&font, v(c.from.x, c.from.y), v(c.to.x, c.to.y), (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f));
     }
     for m in marks.iter().filter(|m| m.plan == plan) {
         let off = MARK_OFFSET_MM * f;
@@ -537,8 +628,8 @@ fn building_extents(d: &Drawing, dp: &DrawingProject, id: Id) -> Bounds2 {
 }
 
 /// Placed vertical view `id`'s level lines at 1:`scale`: per LEVEL (by `order`, then id) a LINE at
-/// its projected floor elevation across the view's building ([`building_extents`]) ±[`LEVEL_OVERRUN_MM`], then its
-/// label. Then the floor-to-floor dimensions between consecutive levels, a top span from the top
+/// its projected floor elevation across the view's building ([`building_extents`]) ±[`LEVEL_OVERRUN_MM`] and on
+/// under the longest label, then its label ([`level_mark`]). Then the floor-to-floor dimensions between consecutive levels, a top span from the top
 /// level to the building's highest drawn geometry when that is above it, and, when that chain has
 /// two or more spans, an overall dimension from the lowest level to that top (LAMB T715). Geometry
 /// below the lowest level is not dimensioned. A view with no building drawn wants none.
@@ -553,19 +644,19 @@ fn level_lines(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<Item
     let mut levels: Vec<_> = dp.document().levels.iter().collect();
     levels.sort_by(|a, b| a.order.total_cmp(&b.order).then(a.id.0.cmp(&b.id.0)));
     let y_of = |z: f64| vertical_uz_to_local(&view, Uz { u: 0.0, z }).y;
-    let mut out = Vec::new();
-    for l in &levels {
-        let z = l.floor_elevation.value;
-        let y = y_of(z);
-        out.push(Item::Line(v(x0, y), v(x1, y)));
-        out.push(Item::Label(v(x1 + LEVEL_TEXT_GAP_MM * f, y), format!("{} {}", l.name, signed_mm(z)), LEVEL_TEXT_MM * f));
-    }
+    let (font, height, gap) = (text_font(d), LEVEL_TEXT_MM * f, LEVEL_TEXT_GAP_MM * f);
+    let labels: Vec<(f64, String)> =
+        levels.iter().map(|l| (l.floor_elevation.value, format!("{} {}", l.name, signed_mm(l.floor_elevation.value)))).collect();
+    let longest = labels.iter().map(|(_, s)| text_width(&font, s, height, 1.0)).fold(0.0, f64::max);
+    // The lines' right end, where the dimensions' extension lines begin.
+    let end = x1 + longest.max(LEVEL_DIM_OFFSET_MM * f - gap);
+    let mut out: Vec<Item> = labels.into_iter().flat_map(|(z, s)| level_mark((x0, x1, end), y_of(z), s, height)).collect();
     let mut zs: Vec<f64> = levels.iter().map(|l| l.floor_elevation.value).collect();
     zs.sort_by(f64::total_cmp);
     let mut spans = 0;
     for w in zs.windows(2) {
         if w[1] - w[0] > TOLERANCE.coincidence_mm {
-            let (a, b) = (v(x1, y_of(w[0])), v(x1, y_of(w[1])));
+            let (a, b) = (v(end, y_of(w[0])), v(end, y_of(w[1])));
             out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, dim_line_pt(b, scale), scale));
             spans += 1;
         }
@@ -576,11 +667,11 @@ fn level_lines(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<Item
     let up = if y_hi >= y_lo { 1.0 } else { -1.0 };
     let top = if up > 0.0 { ext.max.y } else { ext.min.y };
     if (top - y_hi) * up > TOLERANCE.coincidence_mm {
-        let (a, b) = (v(x1, y_hi), v(x1, top));
+        let (a, b) = (v(end, y_hi), v(end, top));
         out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, dim_line_pt(b, scale), scale));
         spans += 1;
         if spans >= 2 {
-            let (a, b) = (v(x1, y_lo), v(x1, top));
+            let (a, b) = (v(end, y_lo), v(end, top));
             out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, overall_line_pt(b, scale), scale));
         }
     }
@@ -639,6 +730,7 @@ fn entity_in(i: &Item, dim_style: &str) -> EntityKind {
     match i {
         Item::Line(a, b) | Item::CenterLine(a, b) => EntityKind::Line(Line { a: *a, b: *b }),
         Item::Text(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Center)),
+        Item::Narrow(at, s, h, factor) => EntityKind::Text(Text { width_factor: *factor, ..text(*at, s, *h, HAlign::Center) }),
         Item::Label(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Left)),
         Item::Dim(a, b, rotation, line_at, scale) => EntityKind::Dimension(rotated_dim(*a, *b, *rotation, *line_at, *scale, dim_style)),
         Item::Circle(center, radius) => EntityKind::Circle(Circle { center: *center, radius: *radius }),
@@ -647,15 +739,15 @@ fn entity_in(i: &Item, dim_style: &str) -> EntityKind {
 
 /// Where a floor-to-floor dimension's line, vertical from the lower to the upper level line's right
 /// end, passes at 1:`scale`: level with `b`,
-/// [`LEVEL_DIM_OFFSET_MM`] right.
+/// [`LEVEL_TEXT_GAP_MM`] right.
 fn dim_line_pt(b: Vec3, scale: f64) -> Vec3 {
-    v(b.x + LEVEL_DIM_OFFSET_MM * k(scale), b.y)
+    v(b.x + LEVEL_TEXT_GAP_MM * k(scale), b.y)
 }
 
 /// Where the overall-height dimension's line, lowest level to the view's top (LAMB T715), passes at
-/// 1:`scale`: level with `b`, twice [`LEVEL_DIM_OFFSET_MM`] right, outside the floor-to-floor chain.
+/// 1:`scale`: level with `b`, [`LEVEL_DIM_OFFSET_MM`] outside the floor-to-floor chain.
 fn overall_line_pt(b: Vec3, scale: f64) -> Vec3 {
-    v(b.x + 2.0 * LEVEL_DIM_OFFSET_MM * k(scale), b.y)
+    v(b.x + (LEVEL_TEXT_GAP_MM + LEVEL_DIM_OFFSET_MM) * k(scale), b.y)
 }
 
 /// A linear dimension from `a` to `b` at `rotation` and 1:`scale`, as DIMLINEAR draws one: `defpt`
@@ -707,7 +799,7 @@ fn is_grid_linetype(e: &Entity) -> bool {
 
 /// `true` when `block` holds exactly `want`, in order: each on layer `0`, LINE ends, TEXT
 /// alignment points and DIMENSION points within [`TOLERANCE`]`.coincidence_mm`, the same text
-/// strings and heights, and every dimension at the wanted rotation and line with measured text,
+/// strings, heights and width factors, and every dimension at the wanted rotation and line with measured text,
 /// style `dim_style` and the wanted DIMSCALE.
 fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
     block.entities.len() == want.len()
@@ -719,7 +811,18 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
                         is_grid_linetype(e) && same_size(e.common.ltscale, GRID_LTSCALE) && near(l.a, *a) && near(l.b, *b)
                     }
                     (EntityKind::Text(t), Item::Text(at, s, h)) => {
-                        t.halign == HAlign::Center && near(t.align_pt.unwrap_or(t.insert), *at) && t.value == *s && same_size(t.height, *h)
+                        t.halign == HAlign::Center
+                            && near(t.align_pt.unwrap_or(t.insert), *at)
+                            && t.value == *s
+                            && same_size(t.height, *h)
+                            && same_size(t.width_factor, 1.0)
+                    }
+                    (EntityKind::Text(t), Item::Narrow(at, s, h, factor)) => {
+                        t.halign == HAlign::Center
+                            && near(t.align_pt.unwrap_or(t.insert), *at)
+                            && t.value == *s
+                            && same_size(t.height, *h)
+                            && same_size(t.width_factor, *factor)
                     }
                     (EntityKind::Text(t), Item::Label(at, s, h)) => {
                         t.halign == HAlign::Left && near(t.align_pt.unwrap_or(t.insert), *at) && t.value == *s && same_size(t.height, *h)
@@ -897,6 +1000,9 @@ pub(crate) mod tests {
                     EntityKind::Line(l) => Ok(Item::Line(l.a, l.b)),
                     EntityKind::Circle(c) => Ok(Item::Circle(c.center, c.radius)),
                     EntityKind::Text(t) if t.halign == HAlign::Left => Ok(Item::Label(t.align_pt.unwrap_or(t.insert), t.value.clone(), t.height)),
+                    EntityKind::Text(t) if t.width_factor != 1.0 => {
+                        Ok(Item::Narrow(t.align_pt.unwrap_or(t.insert), t.value.clone(), t.height, t.width_factor))
+                    }
                     EntityKind::Text(t) => Ok(Item::Text(t.align_pt.unwrap_or(t.insert), t.value.clone(), t.height)),
                     EntityKind::Dimension(dm) if is_vertical(&dm.kind) => {
                         let scale = DimStyle::default().with_overrides(&dm.overrides).scale;
@@ -918,7 +1024,15 @@ pub(crate) mod tests {
     }
 
     fn texts(s: &Session, plan: Id) -> T<Vec<String>> {
-        Ok(items(s, plan)?.into_iter().filter_map(|i| if let Item::Text(_, t, _) | Item::Label(_, t, _) = i { Some(t) } else { None }).collect())
+        Ok(items(s, plan)?.into_iter().filter_map(|i| text_of(&i)).map(|(t, _)| t).collect())
+    }
+
+    /// A text item's string and height.
+    fn text_of(i: &Item) -> Option<(String, f64)> {
+        match i {
+            Item::Text(_, t, h) | Item::Narrow(_, t, h, _) | Item::Label(_, t, h) => Some((t.clone(), *h)),
+            _ => None,
+        }
     }
 
     fn undo_len(s: &Session) -> T<usize> {
@@ -961,8 +1075,8 @@ pub(crate) mod tests {
         assert!(((h.x - tip.x).hypot(h.y - tip.y) - CUT_HEAD_MM).abs() < 1e-6 && (h.y - tip.y) * gy < 0.0, "head points back: {h:?}");
         let Item::Line(e2, _) = &it[4] else { return Err("no second arrow".into()) };
         assert!(close(*e2, 5000.0, 0.0));
-        let k = gy * (CUT_ARROW_MM + CUT_TEXT_GAP_MM);
-        assert_eq!(it[7..].to_vec(), vec![Item::Text(v(0.0, k), "A-A".into(), CUT_TEXT_MM), Item::Text(v(5000.0, k), "A-A".into(), CUT_TEXT_MM)]);
+        let k = gy * (CUT_ARROW_MM + CUT_TEXT_GAP_MM / 2.0 + CUT_TEXT_MM / 2.0);
+        assert_eq!(it[7..].to_vec(), vec![Item::Text(v(0.0, k), "A".into(), CUT_TEXT_MM), Item::Text(v(5000.0, k), "A".into(), CUT_TEXT_MM)]);
         assert_eq!(inserts(&s, plan)?, [view_block_name(plan)]);
         let ins = s.doc()?.model.iter().find(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == annotation_block_name(plan))).cloned();
         let Some(EntityKind::Insert(i)) = ins.as_deref().map(|e| &e.kind) else { return Err("no insert".into()) };
@@ -984,7 +1098,7 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&b0, &block_of(&s, plan).ok_or("no block")?), "an unrelated command leaves the block alone");
 
         s.execute("viewprops", &json!({ "mode": "rename", "viewId": sec.0, "name": "B-B" }))?;
-        assert_eq!(texts(&s, plan)?, ["B-B", "B-B"]);
+        assert_eq!(texts(&s, plan)?, ["B", "B"]);
 
         s.execute("viewprops", &json!({ "mode": "flip", "viewId": sec.0, "flipped": true }))?;
         let flipped = items(&s, plan)?;
@@ -1003,12 +1117,12 @@ pub(crate) mod tests {
         let n = undo_len(&s)?;
         s.execute("newsheet", &json!({ "name": "A301", "viewIds": [plan.0, sec.0] }))?;
         assert_eq!(undo_len(&s)?, n + 1);
-        assert_eq!(texts(&s, plan)?, ["A-A", "2/A301", "A-A", "2/A301"]);
+        assert_eq!(texts(&s, plan)?, ["A", "2/A301", "A", "2/A301"]);
         let it = items(&s, plan)?;
         let (Item::Text(a, ..), Item::Text(b, ..)) = (&it[7], &it[8]) else { return Err("no texts".into()) };
         assert!(close(*b, a.x, a.y - 1.5 * CUT_TEXT_MM));
         s.undo()?;
-        assert_eq!(texts(&s, plan)?, ["A-A", "A-A"]);
+        assert_eq!(texts(&s, plan)?, ["A", "A"]);
         Ok(())
     }
 
@@ -1036,7 +1150,7 @@ pub(crate) mod tests {
         // The section's symbol is unchanged: its cut line and arrows come first.
         let Item::Line(a, b) = &it[0] else { return Err("first is not the cut line".into()) };
         assert!(close(*a, 0.0, 0.0) && close(*b, 5000.0, 0.0), "{a:?} {b:?}");
-        assert_eq!(it.iter().filter(|i| matches!(i, Item::Text(_, t, _) if t == "A-A")).count(), 2);
+        assert_eq!(it.iter().filter(|i| matches!(i, Item::Text(_, t, _) if t == "A")).count(), 2);
         // No line spans the elevation's cut line.
         let (from, to) = (v(0.0, 6000.0), v(4000.0, 9000.0));
         assert!(!it.iter().any(|i| matches!(i, Item::Line(p, q) if (near(*p, from) && near(*q, to)) || (near(*p, to) && near(*q, from)))));
@@ -1048,10 +1162,15 @@ pub(crate) mod tests {
         let (ax, ay) = (2000.0 - 0.6 * 1.6 * r, 7500.0 + 0.8 * 1.6 * r);
         let apexes = it.iter().filter(|i| matches!(i, Item::Line(p, q) if close(*p, ax, ay) || close(*q, ax, ay))).count();
         assert_eq!(apexes, 2, "two pointer sides meet at the apex: {it:?}");
-        let (bx, by) = (2000.0 + 0.8 * r, 7500.0 + 0.6 * r);
-        assert!(it.iter().any(|i| matches!(i, Item::Line(p, q) if close(*p, bx, by) || close(*q, bx, by))), "the base spans ±r across the gaze");
+        let tangent = |p: &Vec3| {
+            ((p.x - 2000.0).hypot(p.y - 7500.0) - r).abs() < 1e-6 && ((p.x - 2000.0) * (ax - p.x) + (p.y - 7500.0) * (ay - p.y)).abs() < 1e-3
+        };
+        let sides = it.iter().filter(|i| matches!(i, Item::Line(p, q) if (close(*p, ax, ay) && tangent(q)) || (close(*q, ax, ay) && tangent(p))));
+        assert_eq!(sides.count(), 2, "both sides touch the circle and stay outside it");
         assert!(it.iter().any(|i| matches!(i, Item::Line(p, q) if close(*p, 2000.0 - r, 7500.0) && close(*q, 2000.0 + r, 7500.0))), "divider");
-        assert!(it.contains(&Item::Text(v(2000.0, 7500.0 + 0.45 * r), "North".into(), 0.4 * r)));
+        // `North` is too long for the circle: it stands on the side away from the pointer.
+        let name = it.iter().find_map(|i| if let Item::Text(at, t, h) = i { (t == "North").then_some((*at, *h)) } else { None }).ok_or("no name")?;
+        assert!((name.1 - 0.4 * r).abs() < 1e-9 && name.0.x > 2000.0 && name.0.y < 7500.0, "{name:?}");
         assert_eq!(texts(&s, plan)?.iter().filter(|t| *t == "North").count(), 1);
         Ok(())
     }
@@ -1064,7 +1183,13 @@ pub(crate) mod tests {
         let below = |s: &Session| -> T<Vec<String>> {
             Ok(items(s, plan)?
                 .into_iter()
-                .filter_map(|i| if let Item::Text(at, t, _) = i { close(at, 2000.0, 7500.0 - 0.45 * r).then_some(t) } else { None })
+                .filter_map(|i| {
+                    if let Item::Text(at, t, _) | Item::Narrow(at, t, ..) = i {
+                        close(at, 2000.0, 7500.0 - ELEV_TEXT_UP * r).then_some(t)
+                    } else {
+                        None
+                    }
+                })
                 .collect())
         };
         let refs = below(&s)?;
@@ -1075,7 +1200,7 @@ pub(crate) mod tests {
         let n = undo_len(&s)?;
         s.execute("viewprops", &json!({ "mode": "rename", "viewId": el.0, "name": "South" }))?;
         assert_eq!(undo_len(&s)?, n + 1);
-        assert!(items(&s, plan)?.contains(&Item::Text(v(2000.0, 7500.0 + 0.45 * r), "South".into(), 0.4 * r)));
+        assert!(texts(&s, plan)?.iter().any(|t| t == "South"));
         assert!(!texts(&s, plan)?.iter().any(|t| t == "North"));
         s.undo()?;
         assert!(texts(&s, plan)?.iter().any(|t| t == "North"));
@@ -1119,14 +1244,16 @@ pub(crate) mod tests {
         Ok((s, plan, sec, l1, l2))
     }
 
-    /// The level lines' (y, x0, x1, label) per level, in block order.
+    /// The level lines' (y, left end, label start, label) per level, in block order.
     fn levels_of(s: &Session, view: Id) -> T<Vec<(f64, f64, f64, String)>> {
         let it: Vec<Item> = items(s, view)?.into_iter().filter(|i| !matches!(i, Item::Dim(..))).collect();
         it.chunks(2)
             .map(|c| match c {
                 [Item::Line(a, b), Item::Label(at, t, _)] => {
-                    assert!((a.y - b.y).abs() < 1e-9 && (at.y - a.y).abs() < 1e-9 && (at.x - b.x - LEVEL_TEXT_GAP_MM).abs() < 1e-9);
-                    Ok((a.y, a.x, b.x, t.clone()))
+                    assert!((a.y - b.y).abs() < 1e-9 && (at.y - a.y - LEVEL_TEXT_MM).abs() < 1e-9, "{c:?}");
+                    let end = at.x + text_width(&text_font(s.doc()?), t, LEVEL_TEXT_MM, 1.0);
+                    assert!(b.x > end - 1e-6, "the line runs under the whole label: {c:?}");
+                    Ok((a.y, a.x, at.x, t.clone()))
                 }
                 _ => Err(format!("not a level line: {c:?}").into()),
             })
@@ -1155,7 +1282,7 @@ pub(crate) mod tests {
         }
         // The section's own block holds only what was drawn; the plan keeps its cut symbols only.
         assert_eq!(s.doc()?.block(&view_block_name(sec)).ok_or("no block")?.entities.len(), 1);
-        assert_eq!(texts(&s, plan)?, ["A-A", "A-A"]);
+        assert_eq!(texts(&s, plan)?, ["A", "A"]);
         assert_eq!(inserts(&s, sec)?, [view_block_name(sec)]);
         let t = s.doc()?.block(&annotation_block_name(sec)).ok_or("no block")?;
         let Some(EntityKind::Text(tx)) = t.entities.iter().nth(1).map(|e| &e.kind) else { return Err("no label".into()) };
@@ -1249,9 +1376,19 @@ pub(crate) mod tests {
         Ok(cadcraft_render::dimension_geometry(dm, &st, 1.0).measurement)
     }
 
-    /// The right end of the section's level lines.
+    /// The right end of the section's level lines at 1:50 × `f`, past the longest of its labels.
+    fn end_at(s: &Session, view: Id, f: f64) -> T<f64> {
+        let d = s.doc()?;
+        let font = text_font(d);
+        let longest = items(s, view)?
+            .iter()
+            .filter_map(|i| if let Item::Label(_, t, h) = i { Some(text_width(&font, t, *h, 1.0)) } else { None })
+            .fold((LEVEL_DIM_OFFSET_MM - LEVEL_TEXT_GAP_MM) * f, f64::max);
+        Ok(d.extents(&Space::Block(view_block_name(view))).max.x + LEVEL_OVERRUN_MM * f + longest)
+    }
+
     fn x1_of(s: &Session, view: Id) -> T<f64> {
-        Ok(s.doc()?.extents(&Space::Block(view_block_name(view))).max.x + LEVEL_OVERRUN_MM)
+        end_at(s, view, 1.0)
     }
 
     #[test]
@@ -1261,7 +1398,7 @@ pub(crate) mod tests {
         assert_eq!(dims.len(), 1, "{dims:?}");
         let (dm, x1) = (&dims[0], x1_of(&s, sec)?);
         assert!(close(dm.p13, x1, local_y(&s, sec, 0.0)?) && close(dm.p14, x1, local_y(&s, sec, 3000.0)?), "{dm:?}");
-        assert!((dm.defpt.x - (x1 + LEVEL_DIM_OFFSET_MM)).abs() < 1e-6);
+        assert!((dm.defpt.x - (x1 + LEVEL_TEXT_GAP_MM)).abs() < 1e-6);
         assert!(is_vertical(&dm.kind) && dm.text.is_empty() && dm.style == "ISO-25" && dm.assoc.is_empty() && dm.block.is_none());
         assert!((measured(&s, dm)? - 3000.0).abs() < 1e-6, "{}", measured(&s, dm)?);
         // The section's own block still holds only what was drawn.
@@ -1283,7 +1420,7 @@ pub(crate) mod tests {
             assert!(
                 (g.0 - wa).abs() < 1e-6
                     && (g.1 - wb).abs() < 1e-6
-                    && (g.2 - (x1 + w.2 * LEVEL_DIM_OFFSET_MM)).abs() < 1e-6
+                    && (g.2 - (x1 + LEVEL_TEXT_GAP_MM + (w.2 - 1.0) * LEVEL_DIM_OFFSET_MM)).abs() < 1e-6
                     && (g.3 - w.3).abs() < 1e-6,
                 "{got:?} vs {want:?}"
             );
@@ -1503,7 +1640,7 @@ pub(crate) mod tests {
 
     /// Every text height in the view's annotation block.
     fn heights(s: &Session, view: Id) -> T<Vec<f64>> {
-        Ok(items(s, view)?.into_iter().filter_map(|i| if let Item::Text(_, _, h) | Item::Label(_, _, h) = i { Some(h) } else { None }).collect())
+        Ok(items(s, view)?.into_iter().filter_map(|i| text_of(&i)).map(|(_, h)| h).collect())
     }
 
     #[test]
@@ -1536,10 +1673,10 @@ pub(crate) mod tests {
         pushed_to_1_100(&mut s, sec, "S1")?;
         let hs = heights(&s, sec)?;
         assert_eq!(hs, [500.0, 500.0]);
-        let x1 = s.doc()?.extents(&Space::Block(view_block_name(sec))).max.x + 2.0 * LEVEL_OVERRUN_MM;
+        let x1 = end_at(&s, sec, 2.0)?;
         let dims = dims_of(&s, sec)?;
         assert_eq!(dims.len(), 1);
-        assert!((dims[0].p14.x - x1).abs() < 1e-6 && (dims[0].defpt.x - (x1 + 2.0 * LEVEL_DIM_OFFSET_MM)).abs() < 1e-6, "{:?}", dims[0]);
+        assert!((dims[0].p14.x - x1).abs() < 1e-6 && (dims[0].defpt.x - (x1 + 2.0 * LEVEL_TEXT_GAP_MM)).abs() < 1e-6, "{:?}", dims[0]);
         let st = s.doc()?.dim_style(&dims[0].style).cloned().unwrap_or_default().with_overrides(&dims[0].overrides);
         assert_eq!((dims[0].style.as_str(), st.scale), ("ISO-25", 100.0));
         let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
@@ -1593,6 +1730,180 @@ pub(crate) mod tests {
             window.min.x <= shown.min.x && window.min.y <= shown.min.y && window.max.x >= shown.max.x && window.max.y >= shown.max.y,
             "{window:?} holds {shown:?}"
         );
+        Ok(())
+    }
+
+    /// Every text's box, straight line and circle that `kinds` draw in `d`: a dimension's as it is drawn,
+    /// an INSERT's from its attributes and its block.
+    pub(crate) type Drawn = (Vec<(String, Bounds2)>, Vec<(Vec2, Vec2)>, Vec<(Vec2, f64)>);
+    pub(crate) fn drawn(d: &Drawing, kinds: &[EntityKind]) -> Drawn {
+        let font = text_font(d);
+        let mut out = Drawn::default();
+        let text = |t: &Text| {
+            let (at, w, h) = (t.align_pt.unwrap_or(t.insert).xy(), text_width(&font, &t.value, t.height, t.width_factor), t.height);
+            let x = if t.halign == HAlign::Center { at.x - w / 2.0 } else { at.x };
+            // A bottom-justified text's baseline is a third of its height above its point.
+            let y = if t.valign == VAlign::Bottom { at.y + h / 3.0 } else { at.y - h / 2.0 };
+            (t.value.clone(), Bounds2::new(Vec2::new(x, y), Vec2::new(x + w, y + h)))
+        };
+        for kind in kinds {
+            match kind {
+                EntityKind::Line(l) => out.1.push((l.a.xy(), l.b.xy())),
+                EntityKind::Circle(c) => out.2.push((c.center.xy(), c.radius)),
+                EntityKind::Text(t) if !t.value.is_empty() => out.0.push(text(t)),
+                EntityKind::Dimension(dm) => {
+                    let g = cadcraft_render::dimension_in(d, dm);
+                    out.1.extend(g.lines.iter().flat_map(|l| l.windows(2)).map(|w| (w[0], w[1])));
+                    let ink = g.text.iter().flatten().chain(g.text_glyphs.iter().flatten().flatten()).copied();
+                    out.0.push(("dimension".into(), Bounds2::from_points(ink)));
+                }
+                EntityKind::Insert(i) => {
+                    out.0.extend(i.attribs.iter().filter(|a| !a.text.value.is_empty()).map(|a| text(&a.text)));
+                    let to = |p: Vec3| i.insert.xy() + p.xy() * i.scale.x;
+                    for e in d.block(&i.block).into_iter().flat_map(|b| b.entities.iter()) {
+                        match &e.kind {
+                            EntityKind::Line(l) => out.1.push((to(l.a), to(l.b))),
+                            EntityKind::Circle(c) => out.2.push((to(c.center), c.radius * i.scale.x)),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Whether the segment `a`–`b` passes through the inside of `r`.
+    fn crosses(r: &Bounds2, a: Vec2, b: Vec2) -> bool {
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (p, q, lo, hi) in [(a.x, b.x, r.min.x, r.max.x), (a.y, b.y, r.min.y, r.max.y)] {
+            if (q - p).abs() < 1e-12 {
+                if p <= lo || p >= hi {
+                    return false;
+                }
+                continue;
+            }
+            let (u, w) = ((lo - p) / (q - p), (hi - p) / (q - p));
+            (t0, t1) = (t0.max(u.min(w)), t1.min(u.max(w)));
+        }
+        t0 < t1
+    }
+
+    /// Every place `kinds` print over themselves: two texts' boxes that meet, and a line or circle that
+    /// crosses a text's box.
+    pub(crate) fn overprints(d: &Drawing, kinds: &[EntityKind]) -> Vec<String> {
+        let (texts, lines, circles) = drawn(d, kinds);
+        let mut out = Vec::new();
+        for (i, (s, r)) in texts.iter().enumerate() {
+            let r = r.expand(-1e-6);
+            for (t, q) in &texts[i + 1..] {
+                if r.min.x < q.max.x && q.min.x < r.max.x && r.min.y < q.max.y && q.min.y < r.max.y {
+                    out.push(format!("{s} meets {t}"));
+                }
+            }
+            out.extend(lines.iter().filter(|(a, b)| crosses(&r, *a, *b)).map(|(a, b)| format!("a line {a:?} {b:?} crosses {s}")));
+            out.extend(
+                circles
+                    .iter()
+                    .filter(|(c, radius)| {
+                        let near = Vec2::new(c.x.clamp(r.min.x, r.max.x), c.y.clamp(r.min.y, r.max.y));
+                        let far =
+                            [r.min, r.max, Vec2::new(r.min.x, r.max.y), Vec2::new(r.max.x, r.min.y)].iter().map(|p| p.dist(*c)).fold(0.0, f64::max);
+                        near.dist(*c) < *radius && far > *radius
+                    })
+                    .map(|(c, _)| format!("the circle at {c:?} crosses {s}")),
+            );
+        }
+        out
+    }
+
+    fn kinds(items: &[Item]) -> Vec<EntityKind> {
+        items.iter().map(entity_of).collect()
+    }
+
+    const GAZES: [(f64, f64); 8] = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0), (0.6, 0.8), (-0.8, 0.6), (-0.6, -0.8), (0.96, -0.28)];
+
+    #[test]
+    fn a_section_symbol_never_prints_over_itself_whichever_way_it_looks() {
+        let (d, font) = (Drawing::new_metric(), TextFont::Stroke);
+        for g in GAZES {
+            for name in ["Section A-A", "Stair section", "A section through the main stair and landing"] {
+                for sheet in [None, Some("1/A301")] {
+                    // The cut line is across the gaze, long enough for the two ends' texts.
+                    let s = cut_symbol(&font, Vec3::ZERO, v(20000.0 * g.1, -20000.0 * g.0), g, name, sheet, 1.0);
+                    let bad = overprints(&d, &kinds(&s));
+                    assert!(bad.is_empty(), "{name} {sheet:?} looking {g:?}: {bad:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_symbol_shows_the_letter_of_a_lettered_section_and_any_other_name_whole() {
+        for (name, shown) in [
+            ("Section A-A", "A"),
+            ("section b-B", "b"),
+            ("A-A", "A"),
+            ("Section 1-1", "1"),
+            ("Stair section", "Stair section"),
+            ("Section A-B", "Section A-B"),
+            ("Section", "Section"),
+            ("-", "-"),
+        ] {
+            assert_eq!(section_letter(name), shown);
+        }
+    }
+
+    #[test]
+    fn an_elevation_marker_never_prints_over_itself_and_keeps_only_a_short_name_inside() {
+        let (d, font) = (Drawing::new_metric(), TextFont::Stroke);
+        for g in GAZES {
+            for name in ["N", "WWWW", "North", "South Elevation"] {
+                let s = elevation_marker(&font, Vec3::ZERO, g, name, Some("12/A201"), 1.0);
+                let bad = overprints(&d, &kinds(&s));
+                assert!(bad.is_empty(), "{name} looking {g:?}: {bad:?}");
+                let at =
+                    s.iter().find_map(|i| if let Item::Text(at, t, _) | Item::Narrow(at, t, ..) = i { (t == name).then_some(*at) } else { None });
+                assert_eq!(at.is_some_and(|p| p.x.hypot(p.y) < ELEV_MARK_MM), name.len() <= 4, "{name} {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn three_levels_and_their_dimensions_never_print_over_each_other() -> R {
+        let (mut s, _plan, sec, _l1, _l2) = levelled()?;
+        s.execute("level", &json!({ "mode": "create", "name": "Upper Roof Terrace", "floorElevationMm": 5440 }))?;
+        let top = local_y(&s, sec, 7520.0)?;
+        s.execute("line", &json!({ "points": [[0, 0], [0, top]] }))?;
+        let b = block_of(&s, sec).ok_or("no block")?;
+        let bad = overprints(s.doc()?, &b.entities.iter().map(|e| e.kind.clone()).collect::<Vec<_>>());
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!((levels_of(&s, sec)?.len(), dims_of(&s, sec)?.len()), (3, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_drawings_symbols_are_rebuilt_by_the_next_command_and_survive_a_round_trip() -> R {
+        let (mut s, plan, _sec, _el) = with_elevation()?;
+        s.execute("sheetset", &json!({}))?;
+        let want = items(&s, plan)?;
+        assert!(want.iter().any(|i| matches!(i, Item::Narrow(..))), "a narrowed sheet number: {want:?}");
+        // The block as it was once written: whole names, and nothing narrowed.
+        let old: Vec<Item> = want
+            .iter()
+            .map(|i| match i {
+                Item::Text(at, t, h) if t == "A" => Item::Text(*at, "A-A".into(), *h),
+                Item::Narrow(at, t, h, _) => Item::Text(*at, t.clone(), *h),
+                i => i.clone(),
+            })
+            .collect();
+        replace_block(s.doc_mut()?, plan, &old)?;
+        assert_eq!(items(&s, plan)?, old);
+        s.execute("line", &json!({ "points": [[100, 20000], [200, 20000]] }))?;
+        assert_eq!(items(&s, plan)?, want);
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(plan_changes(&back)?.is_empty(), "the observer would change nothing after a round trip");
         Ok(())
     }
 
@@ -1725,7 +2036,8 @@ pub(crate) mod tests {
         let list = lamb_overlay(s.doc()?, &Space::Block(view_block_name(sec)), &Options::default());
         let got = levels_of(&s, sec)?;
         assert_eq!(got.len(), 2, "{got:?}");
-        for (y, a, b, _) in got {
+        let b = x1_of(&s, sec)?;
+        for (y, a, _, _) in got {
             assert!(has_point(&list, a, y) && has_point(&list, b, y), "level line at {y}");
         }
         Ok(())
