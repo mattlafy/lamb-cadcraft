@@ -7,8 +7,9 @@
 //! order, then a `Total` row summing the unrounded areas. Several plans on one level: the first in
 //! document order whose walls close is measured, and the message names the others.
 //!
-//! Gross is the area inside the outside walls' outer faces, openings bridged and any courtyard
-//! counted; a detached building on the level adds its own. Inside walls is the area inside the
+//! Gross is the area inside the outside walls' outer faces, openings bridged; a detached building on
+//! the level adds its own. A courtyard counts until OUTSIDEPOINT marks it outside; then the area
+//! inside its walls' faces comes off, and a building standing alone in it adds its own. Inside walls is the area inside the
 //! inner faces of every closed space, named as a room or not, a space around a loose room losing
 //! the floor that room stands on ([`floor_areas_mm2`]). Walls that stand open enclose nothing and
 //! are not subtracted.
@@ -214,6 +215,29 @@ mod tests {
         s.execute("floorareas", &json!({ "layout": "Cover", "at": {"x": 50, "y": 100} }))?;
         let t = bom::titled_table(s.doc()?, "Cover", FLOOR_AREAS_TITLE).ok_or("no table")?;
         assert_eq!((t.insert.x, t.insert.y), (50.0, 100.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_courtyard_marked_by_outsidepoint_comes_off_gross_in_one_undo_step() -> R {
+        let (mut s, _plan) = project()?;
+        layer(&mut s, "WALL-EXT")?;
+        // 12 m square round a loose 4 m square of walls, 3.6 m inside its faces.
+        rect(&mut s, 0.0, 0.0, 12000.0, 12000.0)?;
+        rect(&mut s, 200.0, 200.0, 11800.0, 11800.0)?;
+        rect(&mut s, 4000.0, 4000.0, 8000.0, 8000.0)?;
+        rect(&mut s, 4200.0, 4200.0, 7800.0, 7800.0)?;
+        s.execute("floorareas", &json!({}))?;
+        assert_eq!(cells(&s, "A605", FLOOR_AREAS_TITLE)?[1], ["Level 1", "144.0", "131.5"]);
+        let n = undo_len(&s)?;
+        s.execute("outsidepoint", &json!({ "point": {"x": 6000, "y": 6000} }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        s.execute("floorareas", &json!({}))?;
+        assert_eq!(undo_len(&s)?, n + 2, "one undo step");
+        // 144 less 12.96; inside, the walls' 5.5 and the courtyard come off.
+        assert_eq!(cells(&s, "A605", FLOOR_AREAS_TITLE)?[1], ["Level 1", "131.0", "118.6"]);
+        s.undo()?;
+        assert_eq!(cells(&s, "A605", FLOOR_AREAS_TITLE)?[1][1], "144.0");
         Ok(())
     }
 
