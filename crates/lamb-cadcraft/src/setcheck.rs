@@ -37,6 +37,7 @@ use crate::project::DrawingProject;
 use crate::schema::{LambDocument, read_document, read_entity_data, view_block_name};
 use crate::sheets::{is_enlarged, numbered_viewports, sheet_refs, view_drawn, view_placed};
 use crate::sheetset::{LIST_SHEET, LIST_TITLE, list_table, proposed_by_view, set_sheets};
+use crate::titleblock::{NOTES_TITLE, notes_table};
 use crate::{bom, detailsheets, floorareas, longtable, rooms, schedule, walltypes};
 
 /// The most findings of one kind on one sheet or view that get a line each.
@@ -212,9 +213,11 @@ impl<'a> Checker<'a> {
         let room_rows = rooms::room_rows(d);
         let type_rows = walltypes::wall_type_rows(d);
         let areas = floorareas::floor_areas(d);
+        let notes = self.doc.sheet_info.as_ref().map(|i| i.notes.as_slice()).unwrap_or_default();
         // (home sheet, title, what SHEETSET would write, whether it continues on other sheets)
-        let tables: [(&str, &str, Option<Table>, bool); 6] = [
+        let tables: [(&str, &str, Option<Table>, bool); 7] = [
             (LIST_SHEET, LIST_TITLE, list_table(d, at)?, false),
+            (LIST_SHEET, NOTES_TITLE, notes_table(notes, at), true),
             (bom::DEFAULT_LAYOUT, bom::BOM_TITLE, (!bom_rows.is_empty()).then(|| bom::sized_bom_table(&bom_rows, &self.doc.stock_sizes, at)), true),
             (schedule::DEFAULT_LAYOUT, schedule::OPENING_TITLE, (!openings.is_empty()).then(|| schedule::opening_table(openings, at)), true),
             (rooms::DEFAULT_LAYOUT, rooms::ROOM_TITLE, (!room_rows.is_empty()).then(|| rooms::room_table(&room_rows, at)), true),
@@ -222,7 +225,7 @@ impl<'a> Checker<'a> {
                 walltypes::DEFAULT_LAYOUT,
                 walltypes::WALL_TYPES_TITLE,
                 (!type_rows.is_empty()).then(|| walltypes::wall_type_table(&type_rows, at)),
-                false,
+                true,
             ),
             (floorareas::DEFAULT_LAYOUT, floorareas::FLOOR_AREAS_TITLE, (!areas.is_empty()).then(|| floorareas::floor_area_table(&areas, at)), false),
         ];
