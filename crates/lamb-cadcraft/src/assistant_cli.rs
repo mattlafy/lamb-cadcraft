@@ -124,6 +124,12 @@ fn run_inner(args: &[String], ask: Option<&mut AskFn>, out: &mut dyn Write, err:
 /// observers installed as on the app's startup session.
 pub(crate) fn load(file: Option<&str>) -> Result<Session, String> {
     install_app()?;
+    // A headless session opens, saves and plots as the app does.
+    cadcraft_engine::cmd::file::set_io(cadcraft_engine::cmd::file::IoHooks {
+        read: |b, n| cadcraft_io::read(b, n).map_err(|e| e.to_string()),
+        write: |d, n| cadcraft_io::write(d, n).map_err(|e| e.to_string()),
+        plot: Some(|d, space, opts| cadcraft_io::plotter::plot(d, space, opts).map_err(|e| e.to_string())),
+    });
     let mut s = Session::new();
     crate::maintain::install(&mut s);
     match file {
