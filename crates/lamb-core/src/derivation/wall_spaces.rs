@@ -172,10 +172,15 @@ pub fn inner_area_mm2(space: &Space) -> f64 {
     offset_area(&space.boundary)
 }
 
-/// The signed area of the loop `edges` with every segment offset to its left as
-/// [`inner_area_mm2`] describes. An outline runs with the outside on its left, so it grows by its
-/// half widths, and is negative.
+/// The signed area of [`offset_points`]: negative for an outline.
 fn offset_area(edges: &[BoundaryEdge]) -> f64 {
+    polygon_area_signed(&offset_points(edges))
+}
+
+/// The loop `edges` with every segment offset to its left as [`inner_area_mm2`] describes: a
+/// space's or a courtyard's walls' faces toward it. An outline runs with the outside on its left, so
+/// it grows to its outer faces. Empty for a loop of fewer than three segments.
+pub fn offset_points(edges: &[BoundaryEdge]) -> Vec<Point2> {
     let mut segs: Vec<(Point2, Point2, f64)> = Vec::new();
     for e in edges {
         for w in e.points.windows(2) {
@@ -185,7 +190,7 @@ fn offset_area(edges: &[BoundaryEdge]) -> f64 {
         }
     }
     if segs.len() < 3 {
-        return 0.0;
+        return Vec::new();
     }
     let off: Vec<(Point2, Point2)> = segs
         .iter()
@@ -209,27 +214,45 @@ fn offset_area(edges: &[BoundaryEdge]) -> f64 {
             push_point(&mut poly, Point2 { x: a0.x + da.x * t, y: a0.y + da.y * t });
         }
     }
-    polygon_area_signed(&poly)
+    poly
 }
 
-/// The areas of a level's walls, mm²: gross, inside the outer faces of its [`WallSides::outlines`],
-/// and inside the walls, the [`inner_area_mm2`] of every space. An outline standing inside another
-/// adds nothing to the gross area, and the floor it takes from the space around it comes off the
-/// inside area. `None` when no walls close.
+/// The areas of a level's walls, mm²: gross, inside the outer faces of its [`WallSides::outlines`]
+/// less its [`WallSides::courtyards`] to their walls' faces, and inside the walls, the
+/// [`inner_area_mm2`] of every space. An outline standing alone inside another's courtyard adds its
+/// own gross area; one inside another's space adds none, and the floor it takes from that space
+/// comes off the inside area. `None` when no walls close.
 pub fn floor_areas_mm2(sides: &WallSides) -> Option<(f64, f64)> {
     if sides.outlines.is_empty() {
         return None;
     }
     let polys: Vec<Vec<Point2>> = sides.outlines.iter().map(|o| loop_points(o)).collect();
-    let mut gross = 0.0;
+    // Each region with its area, and whether it is a courtyard. The loop round a structure standing
+    // in a courtyard on a wall stub is negative and bounds no region of its own.
+    let regions: Vec<(Vec<Point2>, f64, bool)> = (sides.spaces.iter().map(|s| (boundary_points(s), false)))
+        .chain(sides.courtyards.iter().map(|c| (loop_points(c), true)))
+        .map(|(poly, courtyard)| {
+            let area = polygon_area_signed(&poly);
+            (poly, area, courtyard)
+        })
+        .filter(|&(_, area, _)| area > 0.0)
+        .collect();
+    let mut gross = -sides.courtyards.iter().map(|c| offset_area(c)).sum::<f64>();
     let mut inside: f64 = sides.spaces.iter().map(inner_area_mm2).sum();
     for (i, outline) in sides.outlines.iter().enumerate() {
-        let area = offset_area(outline).abs();
-        let Some(&at) = polys.get(i).and_then(|p| p.first()) else { continue };
+        let faces = offset_points(outline);
+        let area = polygon_area_signed(&faces).abs();
+        // On its outer face, so clear of its own spaces and courtyards.
+        let Some(&at) = faces.first() else { continue };
         if !polys.iter().enumerate().any(|(k, other)| k != i && point_in_loop(other, at)) {
             gross += area;
-        } else if sides.spaces.iter().any(|s| space_contains(s, at)) {
-            inside -= area;
+            continue;
+        }
+        // The smallest region round it is the one it stands in.
+        match regions.iter().filter(|(poly, ..)| point_in_loop(poly, at)).min_by(|a, b| cmp_f64(a.1, b.1)) {
+            Some((_, _, true)) => gross += area,
+            Some((_, _, false)) => inside -= area,
+            None => {}
         }
     }
     Some((gross, inside))
@@ -243,8 +266,14 @@ pub struct WallSides {
     pub spaces: Vec<Space>,
     /// The outermost closed loop of each group of joined walls, traced with the outside on its left.
     /// A wall with the outside on both sides is on none, so two rooms joined by a garden wall have
-    /// an outline each and an open structure has none. Outside pick points change nothing here.
+    /// an outline each and an open structure has none. Outside pick points change nothing here: a
+    /// space they mark is in [`WallSides::courtyards`].
     pub outlines: Vec<Vec<BoundaryEdge>>,
+    /// Each space an outside pick point turned into `Outside`, in the order of the points, traced
+    /// with the courtyard on its left. A wall with the courtyard on both sides is on none, so a stub
+    /// standing in it is left out, and a closed structure on the end of one has a loop of its own,
+    /// traced the other way round.
+    pub courtyards: Vec<Vec<BoundaryEdge>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -295,8 +324,8 @@ struct HalfEdge {
     half_width: f64,
 }
 
-/// The closed loops of an outer face's walk once every edge it walks both ways is dropped. Such an
-/// edge is a bridge of the graph, so its two passes nest like brackets.
+/// The closed loops of an outer face's or a courtyard's walk once every edge it walks both ways is
+/// dropped. Such an edge is a bridge of the graph, so its two passes nest like brackets.
 fn closed_loops(walk: &[usize]) -> Vec<Vec<usize>> {
     let mut loops = Vec::new();
     let mut open: Vec<usize> = Vec::new();
@@ -453,12 +482,14 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
         }
     }
     // Outside pick points: the smallest remaining space containing each.
+    let mut courtyards = Vec::new();
     for &pt in &params.outside_points {
         let hit = (0..faces.len())
             .filter(|&f| !outside[f] && point_in_loop(&faces[f].poly, pt))
             .min_by(|&a, &b| cmp_f64(faces[a].area, faces[b].area).then(a.cmp(&b)));
         if let Some(f) = hit {
             outside[f] = true;
+            courtyards.extend(closed_loops(&faces[f].walk).iter().map(|l| edges(l)));
         }
     }
 
@@ -494,7 +525,7 @@ pub fn wall_sides(p: &impl ProjectRead, graph: &WallGraph, params: &SideParams) 
             RunSides { left, right, exterior, open_outside_left }
         })
         .collect();
-    WallSides { runs: run_sides, spaces, outlines }
+    WallSides { runs: run_sides, spaces, outlines, courtyards }
 }
 
 #[cfg(test)]

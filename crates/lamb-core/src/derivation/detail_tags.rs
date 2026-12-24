@@ -449,7 +449,7 @@ mod tests {
             .collect();
         let graph = WallGraph { runs: widths.iter().map(|w| run(*w)).collect(), junctions: Vec::new(), free_ends: Vec::new(), bridges };
         let side = RunSides { left: SideKind::Space(0), right: SideKind::Outside, exterior: true, open_outside_left: None };
-        (graph, WallSides { runs: vec![side; widths.len()], spaces: Vec::new(), outlines: Vec::new() })
+        (graph, WallSides { runs: vec![side; widths.len()], spaces: Vec::new(), outlines: Vec::new(), courtyards: Vec::new() })
     }
 
     fn tag(detail: &str, bridge: usize) -> OpeningTag {

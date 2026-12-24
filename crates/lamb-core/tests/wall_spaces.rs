@@ -438,14 +438,77 @@ fn a_garden_wall_off_a_corner_or_between_two_rooms_adds_no_floor() {
     assert_areas(floor_areas_mm2(&s).map(|(g, i)| (g / 1e6, i / 1e6)), 40.0, 4.6 * 3.6 * 2.0);
 }
 
+/// `courtyard()`'s floor inside the walls, m², its courtyard apart: four L-shaped rooms.
+const ROOMS: f64 = 4.0 * (5.7 * 5.7 - 1.9 * 1.9);
+
+/// [`areas`] with outside points at `points`.
+fn marked_areas(entities: Vec<DrawingEntity>, points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let outside_points = points.iter().map(|&(x, y)| pt(x, y)).collect();
+    floor_areas_mm2(&sides(&project(entities), &SideParams { outside_points, ..SideParams::default() })).map(|(g, i)| (g / 1e6, i / 1e6))
+}
+
+/// A 1 m square hut to its outside faces, in the middle of `courtyard()`'s courtyard.
+fn hut() -> Vec<DrawingEntity> {
+    vec![wall(20, &rect(5500.0, 5500.0, 6500.0, 6500.0)), wall(21, &rect(5700.0, 5700.0, 6300.0, 6300.0))]
+}
+
 #[test]
-fn a_courtyard_counts_as_gross_floor_even_marked_outside() {
-    let p = project(courtyard());
-    let open = floor_areas_mm2(&sides(&p, &SideParams::default()));
-    let marked = floor_areas_mm2(&sides(&p, &SideParams { outside_points: vec![pt(6000.0, 6000.0)], ..SideParams::default() }));
-    let (Some(open), Some(marked)) = (open, marked) else { panic!("no closed walls") };
-    assert!((open.0 - 144e6).abs() < 1.0 && (marked.0 - 144e6).abs() < 1.0, "{open:?} {marked:?}");
-    assert!((open.1 - marked.1 - 3600.0 * 3600.0).abs() < 1.0, "{open:?} {marked:?}");
+fn a_courtyard_comes_off_gross_only_when_marked_outside() {
+    assert_areas(areas(courtyard()), 144.0, ROOMS + 3.6 * 3.6);
+    assert_areas(marked_areas(courtyard(), &[(6000.0, 6000.0)]), 144.0 - 3.6 * 3.6, ROOMS);
+    // A second point in it, and one in the open, change nothing.
+    let points = [(6000.0, 6000.0), (-3000.0, 6000.0), (5000.0, 5000.0)];
+    assert_areas(marked_areas(courtyard(), &points), 144.0 - 3.6 * 3.6, ROOMS);
+    assert_areas(marked_areas(courtyard(), &[(-3000.0, 6000.0)]), 144.0, ROOMS + 3.6 * 3.6);
+}
+
+#[test]
+fn a_hut_in_a_marked_courtyard_adds_its_own_area() {
+    let mut e = courtyard();
+    e.extend(hut());
+    assert_areas(areas(e.clone()), 144.0, ROOMS + 3.6 * 3.6 - 1.0 + 0.6 * 0.6);
+    assert_areas(marked_areas(e, &[(4700.0, 4700.0)]), 144.0 - 3.6 * 3.6 + 1.0, ROOMS + 0.6 * 0.6);
+}
+
+#[test]
+fn a_loose_room_in_a_building_with_a_marked_courtyard_still_adds_no_gross() {
+    // In the south-west room.
+    let mut e = courtyard();
+    e.extend([wall(20, &rect(1500.0, 1500.0, 2500.0, 2500.0)), wall(21, &rect(1700.0, 1700.0, 2300.0, 2300.0))]);
+    assert_areas(marked_areas(e, &[(6000.0, 6000.0)]), 144.0 - 3.6 * 3.6, ROOMS - 1.0 + 0.6 * 0.6);
+}
+
+#[test]
+fn a_stub_in_a_marked_courtyard_is_not_traced_and_a_hut_on_one_adds_its_area() {
+    // The courtyard's faces with a stub off the middle of its west wall, to `end`'s first point and
+    // back from its last.
+    let with_stub = |end: &[(f64, f64)]| {
+        let mut face = end.to_vec();
+        face.extend([(4200.0, 6100.0), (4200.0, 7800.0), (7800.0, 7800.0), (7800.0, 4200.0), (4200.0, 4200.0), (4200.0, 5900.0), end[0]]);
+        let mut e = courtyard();
+        e[1] = wall(2, &face);
+        e
+    };
+    let check = |e: Vec<DrawingEntity>, loops: usize, gross: f64, inside: f64| {
+        let s = sides(&project(e), &SideParams { outside_points: vec![pt(4700.0, 4700.0)], ..SideParams::default() });
+        assert_eq!((s.outlines.len(), s.courtyards.len()), (1, loops), "{:?}", s.courtyards);
+        assert_areas(floor_areas_mm2(&s).map(|(g, i)| (g / 1e6, i / 1e6)), gross, inside);
+    };
+    check(with_stub(&[(5200.0, 5900.0), (5200.0, 6100.0)]), 1, 144.0 - 3.6 * 3.6, ROOMS);
+    // A 1.4 m hut's outer face (its inner faces too far apart to pair as a wall), broken where the stub meets it.
+    let mut e = with_stub(&[(5300.0, 5900.0), (5300.0, 5300.0), (6700.0, 5300.0), (6700.0, 6700.0), (5300.0, 6700.0), (5300.0, 6100.0)]);
+    e.push(wall(21, &rect(5500.0, 5500.0, 6500.0, 6500.0)));
+    check(e, 2, 144.0 - 3.6 * 3.6 + 1.4 * 1.4, ROOMS + 1.0);
+}
+
+#[test]
+fn a_round_courtyard_comes_off_to_its_inner_faces() {
+    // A 12 m square building round a ring of wall with faces at radii 2200 and 2000.
+    let ring = |id: u64, r: f64| on_layer(id, "layer-wall-ext", &[(6000.0 + r, 6000.0), (6000.0 - r, 6000.0), (6000.0 + r, 6000.0)], &[1.0, 1.0]);
+    let e = vec![wall(1, &rect(0.0, 0.0, 12000.0, 12000.0)), wall(2, &rect(200.0, 200.0, 11800.0, 11800.0)), ring(3, 2200.0), ring(4, 2000.0)];
+    let Some((gross, inside)) = marked_areas(e, &[(6000.0, 6000.0)]) else { panic!("no closed walls") };
+    assert!((gross - (144.0 - PI * 4.0)).abs() < 0.005, "{gross}");
+    assert!((inside - (11.6 * 11.6 - PI * 2.2 * 2.2)).abs() < 0.005, "{inside}");
 }
 
 #[test]
