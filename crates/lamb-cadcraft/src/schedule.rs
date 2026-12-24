@@ -21,9 +21,12 @@
 //! sill z, Sill is sill z minus the floor. With no such section, or no such opening in it, they come
 //! from the jambs' links to an elevation (LAMB T722, [`jamb_extent`]): the vertical extent of the
 //! plan's jamb caps, the straight segments square to the bridge at its ends. One linked cap is
-//! enough; caps that disagree read nothing, and an extent with no height is passed over (LAMB
-//! T822), so no row has a height of 0. An opening neither reads shows `—` in both; nothing is
-//! guessed from defaults, and blocks used as openings are not read.
+//! enough; caps that disagree read nothing. A cap linked to the bottom edge of an outline takes the
+//! upright of that outline standing at the link (LAMB T831: a plan cut at its floor meets a door's
+//! outline at its corner); any other extent with no height is passed over (LAMB T822), so no row has
+//! a height of 0. An opening neither reads shows `—` in both; nothing is guessed from defaults, a
+//! line drawn at the right place but not linked is only named by SETCHECK ([`unread`]), and blocks
+//! used as openings are not read.
 //!
 //! [`crate::annotations`] writes each [`plan_marks`] entry into the plan's annotation block, so the
 //! plan and the schedule agree, and each [`elevation_marks`] entry into its elevation's (LAMB T710).
@@ -56,18 +59,20 @@ use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step}
 use cadcraft_geom::Vec3;
 use lamb_core::derivation::detail_tags::RunDetail;
 use lamb_core::derivation::markers::{CutLineOverlay, compute_cut_lines_for_view};
-use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_basis, vertical_gaze_dir, vertical_local_to_uz, vertical_uz_to_local};
-use lamb_core::derivation::read::{EntityRef, ProjectRead};
+use lamb_core::derivation::projection::{
+    Uz, plan_local_to_global_xy, project_to_u, vertical_basis, vertical_gaze_dir, vertical_local_to_uz, vertical_uz_to_local,
+};
+use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewRef};
 use lamb_core::derivation::resolve::{ProvenanceKind, VerticalExtent, resolve_cut_segment};
 use lamb_core::derivation::wall_junctions::{RunEnd, wall_graph};
 use lamb_core::derivation::wall_spaces::{SideKind, boundary_points, outside_on_left};
 use lamb_core::derivation::walls::{RunCurve, WallRun, WallRunParams};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::point::{add2, cross2, dist2, dot2, lerp2, normalize2, sub2};
-use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, resolved_segments};
+use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, point_at_param, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::triangulate::point_in_loop;
-use lamb_core::model::{AnyView, DrawingLayer, Id, Placement, VerticalIntent};
+use lamb_core::model::{AnyView, DrawingLayer, Id, Level, LineRole, LinkAnchor, Placement, VerticalIntent};
 use serde_json::{Value, json};
 
 use crate::bom;
@@ -420,13 +425,10 @@ fn opening_clusters(p: &DrawingProject<'_>, view: Id, layers: &[String]) -> Vec<
     groups
 }
 
-/// The vertical extent the jamb caps of opening `o` take from their links to an elevation (LAMB
-/// T722). A cap is a straight segment of any entity of the opening's plan, within
+/// The jamb caps of opening `o`: each straight segment of any entity of its plan, within
 /// `TOLERANCE.grouping_mm` of either end of the bridge (a point on the wall's centreline) and square
-/// to it within `TOLERANCE.angle_deg`. `None` when no cap has one authored or proposed extent, or
-/// when two differ by more than `TOLERANCE.height_agreement_mm`. An extent whose top is not above its
-/// bottom by more than `TOLERANCE.coincidence_mm` (a cap linked to a level line) is passed over. `lines` are the plan's ([`plan_lines`]).
-fn jamb_extent(p: &DrawingProject<'_>, lines: &[(EntityRef<'_>, Vec<ResolvedSegment>)], o: &Opening) -> Option<VerticalExtent> {
+/// to it within `TOLERANCE.angle_deg`. `lines` are the plan's ([`plan_lines`]).
+fn caps<'l, 'a>(lines: &'l [(EntityRef<'a>, Vec<ResolvedSegment>)], o: &Opening) -> Vec<(&'l EntityRef<'a>, &'l ResolvedSegment)> {
     let along = normalize2(sub2(o.to, o.from));
     let square = TOLERANCE.angle_deg.to_radians().sin();
     // The box around a straight segment: most of a plan is ruled out by it.
@@ -441,27 +443,180 @@ fn jamb_extent(p: &DrawingProject<'_>, lines: &[(EntityRef<'_>, Vec<ResolvedSegm
             && dot2(sub2(s.to, s.from), along).abs() <= square * len
             && [o.from, o.to].iter().any(|end| in_reach(s, *end) && closest_point_on_segment(s, *end).distance <= TOLERANCE.grouping_mm)
     };
+    lines.iter().flat_map(|(e, segments)| segments.iter().filter(|s| is_cap(s)).map(move |s| (e, s))).collect()
+}
+
+/// The ends of `s`, a segment of vertical view `view`, as (u, z), lower first, when it is straight,
+/// upright within `TOLERANCE.angle_deg` and has a height.
+fn upright(view: &ViewRef<'_>, s: &ResolvedSegment) -> Option<(Uz, Uz)> {
+    let (a, b) = (vertical_local_to_uz(view, s.from), vertical_local_to_uz(view, s.to));
+    let (low, high) = if a.z <= b.z { (a, b) } else { (b, a) };
+    let rise = high.z - low.z;
+    (!is_arc(s.bulge) && rise > TOLERANCE.coincidence_mm && (a.u - b.u).abs() <= TOLERANCE.angle_deg.to_radians().tan() * rise).then_some((low, high))
+}
+
+/// The extents of the uprights of the elevation line `at` is on that end at `at` (LAMB T831). None
+/// for a line of any other view.
+fn uprights_at(p: &DrawingProject<'_>, at: &LinkAnchor) -> Vec<VerticalExtent> {
+    let Some(view) = p.entity_view_id(at.entity_id).and_then(|v| p.view(v)).filter(|v| v.elevation) else { return Vec::new() };
+    let Some(segments) = p.entity(at.entity_id).and_then(|e| e.polyline.as_deref().map(resolved_segments)) else { return Vec::new() };
+    let Some(point) = segments.iter().find(|s| s.index == at.segment_index).map(|s| point_at_param(s, at.segment_param)) else { return Vec::new() };
+    segments
+        .iter()
+        .filter(|s| dist2(s.from, point).min(dist2(s.to, point)) <= TOLERANCE.coincidence_mm)
+        .filter_map(|s| upright(&view, s))
+        .map(|(low, high)| VerticalExtent { bottom: low.z, top: high.z })
+        .collect()
+}
+
+/// The vertical extent the jamb [`caps`] of opening `o` take from their links to an elevation (LAMB
+/// T722). An extent whose top is not above its bottom by more than `TOLERANCE.coincidence_mm` gives
+/// way to the uprights standing at the cap's links ([`uprights_at`]); with none (a cap linked to a
+/// level line) it is passed over. `None` when no cap has an authored or proposed extent, or when two
+/// extents differ by more than `TOLERANCE.height_agreement_mm`.
+fn jamb_extent(p: &DrawingProject<'_>, lines: &[(EntityRef<'_>, Vec<ResolvedSegment>)], o: &Opening) -> Option<VerticalExtent> {
+    let agree = |a: f64, b: f64| (a - b).abs() <= TOLERANCE.height_agreement_mm;
     let mut read: Option<VerticalExtent> = None;
-    for (e, segments) in lines {
-        for s in segments.iter().filter(|s| is_cap(s)) {
-            let spans = resolve_cut_segment(p, e, s.index).unwrap_or_default();
-            let [span] = spans.as_slice() else { continue };
-            if !matches!(span.provenance, ProvenanceKind::Authored | ProvenanceKind::Proposed) {
-                continue;
-            }
-            let Some(extent) = span.extent.filter(|x| x.top - x.bottom > TOLERANCE.coincidence_mm) else { continue };
+    for (e, s) in caps(lines, o) {
+        let spans = resolve_cut_segment(p, e, s.index).unwrap_or_default();
+        let [span] = spans.as_slice() else { continue };
+        if !matches!(span.provenance, ProvenanceKind::Authored | ProvenanceKind::Proposed) {
+            continue;
+        }
+        let Some(extent) = span.extent else { continue };
+        let extents = if extent.top - extent.bottom > TOLERANCE.coincidence_mm {
+            vec![extent]
+        } else {
+            p.links_for_segment(e.id, s.index).iter().flat_map(|l| uprights_at(p, l.other)).collect()
+        };
+        for extent in extents {
             match &read {
-                Some(first) => {
-                    let agree = |a: f64, b: f64| (a - b).abs() <= TOLERANCE.height_agreement_mm;
-                    if !agree(first.top, extent.top) || !agree(first.bottom, extent.bottom) {
-                        return None;
-                    }
-                }
+                Some(first) if !agree(first.top, extent.top) || !agree(first.bottom, extent.bottom) => return None,
+                Some(_) => {}
                 None => read = Some(extent),
             }
         }
     }
     read
+}
+
+/// The floor of `level` and the next floor above it, infinite when there is none.
+fn storey(levels: &[Level], level: &Level) -> (f64, f64) {
+    let floor = level.floor_elevation.value;
+    let next = levels.iter().map(|l| l.floor_elevation.value).filter(|z| *z > floor + TOLERANCE.coincidence_mm).fold(f64::INFINITY, f64::min);
+    (floor, next)
+}
+
+/// Whether a sill at `z` stands on the level from `floor` up to `next`.
+fn on_level((floor, next): (f64, f64), z: f64) -> bool {
+    z >= floor - TOLERANCE.coincidence_mm && z < next - TOLERANCE.coincidence_mm
+}
+
+/// Why an opening has no height or sill, for SETCHECK (LAMB T831). It words a message and never
+/// fills in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// Inside the house, and no section cuts it.
+    Inside,
+    /// Outside, no section cuts it and no elevation draws it.
+    NotDrawn,
+    /// A line on its own layer stands at one of its jambs on `elevation`, linked to neither.
+    NotLinked {
+        elevation: Id,
+        /// Its plan is cut between that line's ends.
+        cut_through: bool,
+        /// Its jambs on the plan have a line of role `cut`.
+        role_cut: bool,
+    },
+}
+
+/// Why each opening of `found` has no height or sill in `rows`, its row; `None` when it has both, or
+/// when none of the reasons is true: a section cuts it without drawing it, or its jambs are linked to
+/// sides that disagree.
+pub(crate) fn unread(p: &DrawingProject<'_>, found: &[Opening], rows: &[OpeningRow]) -> Vec<Option<Unread>> {
+    let missing = |i: usize| rows.get(i).is_some_and(|r| r.height.is_none() || r.sill.is_none());
+    if !(0..found.len()).any(missing) {
+        return vec![None; found.len()];
+    }
+    let marks = facing_marks(p, found, rows);
+    let mut plans: HashMap<Id, PlanLines<'_>> = HashMap::new();
+    let mut why = Vec::with_capacity(found.len());
+    for (i, o) in found.iter().enumerate() {
+        why.push(if missing(i) {
+            let (cuts, lines) = plans.entry(o.mark.plan).or_insert_with_key(|id| (section_cuts(p, *id), plan_lines(p, *id)));
+            let cut = cuts.iter().any(|c| crossing_u(c.from, c.to, o.from, o.to).is_some());
+            let caps = caps(lines, o);
+            if !o.exterior {
+                (!cut).then_some(Unread::Inside)
+            } else {
+                let on = marks.iter().filter(|m| m.row == i).map(|m| m.view);
+                not_linked(p, o, &caps, on).or_else(|| (!cut && !linked_to_a_side(p, &caps)).then_some(Unread::NotDrawn))
+            }
+        } else {
+            None
+        });
+    }
+    why
+}
+
+/// A plan's section cut lines and its [`plan_lines`].
+type PlanLines<'a> = (Vec<CutLineOverlay>, Vec<(EntityRef<'a>, Vec<ResolvedSegment>)>);
+
+/// Whether a cap is linked to an elevation line with a height, or to the foot of one.
+fn linked_to_a_side(p: &DrawingProject<'_>, caps: &[(&EntityRef<'_>, &ResolvedSegment)]) -> bool {
+    let side = |a: &LinkAnchor| {
+        let view = p.entity_view_id(a.entity_id).and_then(|v| p.view(v)).filter(|v| v.elevation)?;
+        let segments = resolved_segments(p.entity(a.entity_id)?.polyline.as_deref()?);
+        segments.iter().find(|s| s.index == a.segment_index).and_then(|s| upright(&view, s))
+    };
+    caps.iter().any(|(e, s)| p.links_for_segment(e.id, s.index).iter().any(|l| side(l.other).is_some() || !uprights_at(p, l.other).is_empty()))
+}
+
+/// [`Unread::NotLinked`] for the first of `elevations` where a line on a layer of opening `o` stands
+/// upright within `TOLERANCE.grouping_mm` of either jamb's `u`, from a foot on the opening's level,
+/// and is linked to none of its `caps`.
+fn not_linked(
+    p: &DrawingProject<'_>,
+    o: &Opening,
+    caps: &[(&EntityRef<'_>, &ResolvedSegment)],
+    elevations: impl Iterator<Item = Id>,
+) -> Option<Unread> {
+    let levels = &p.document().levels;
+    let storey = storey(levels, o.level.and_then(|i| levels.get(i))?);
+    let plan = p.view(o.mark.plan)?;
+    let Some(Placement::Plan { cut_elevation, .. }) = plan.placement else { return None };
+    let ends = [plan_local_to_global_xy(&plan, o.from).ok()?, plan_local_to_global_xy(&plan, o.to).ok()?];
+    let own: Vec<EntityRef<'_>> = o.ids.iter().filter_map(|id| p.entity(*id)).collect();
+    let is_own = |layer: &str| own.iter().any(|e| e.layer_id == layer);
+    let linked: HashSet<Id> = caps.iter().flat_map(|(e, s)| p.links_for_segment(e.id, s.index)).map(|l| l.other.entity_id).collect();
+    for id in elevations {
+        let Some(view) = p.view(id) else { continue };
+        let Some(host) = view.host_view_id().and_then(|h| p.view(h)) else { continue };
+        let Ok(basis) = vertical_basis(&view, &host) else { continue };
+        let jambs = ends.map(|e| project_to_u(&basis, e));
+        let sides: Vec<(Uz, Uz)> = p
+            .entities(id)
+            .filter(|e| is_own(e.layer_id) && !linked.contains(&e.id))
+            .filter_map(|e| Some(resolved_segments(e.polyline.as_deref()?)))
+            .flatten()
+            .filter_map(|s| upright(&view, &s))
+            .filter(|(low, _)| on_level(storey, low.z) && jambs.iter().any(|u| (u - low.u).abs() <= TOLERANCE.grouping_mm))
+            .collect();
+        if sides.is_empty() {
+            continue;
+        }
+        let tol = TOLERANCE.coincidence_mm;
+        let cut_through = sides.iter().any(|(low, high)| *cut_elevation >= low.z - tol && *cut_elevation <= high.z + tol);
+        // The lines a link can end on: its own at the jambs, else the wall's there, else what spans it.
+        let is_cut = |e: &EntityRef<'_>| p.role_of(e) == LineRole::Cut;
+        let mut at_jambs: Vec<&EntityRef<'_>> = caps.iter().map(|(e, _)| *e).filter(|e| is_own(e.layer_id)).collect();
+        if at_jambs.is_empty() {
+            at_jambs = caps.iter().map(|(e, _)| *e).collect();
+        }
+        let role_cut = if at_jambs.is_empty() { own.iter().any(is_cut) } else { at_jambs.into_iter().any(is_cut) };
+        return Some(Unread::NotLinked { elevation: id, cut_through, role_cut });
+    }
+    None
 }
 
 /// Every entity of `plan` that has segments, with them.
@@ -499,11 +654,18 @@ pub fn opening_rows(d: &Drawing) -> Vec<OpeningRow> {
     DrawingProject::new(d).map_or_else(|_| Vec::new(), |p| rows_of(&p, &openings(&p)))
 }
 
+/// The cut lines of the sections crossing `plan`.
+fn section_cuts(p: &DrawingProject<'_>, plan: Id) -> Vec<CutLineOverlay> {
+    let is_section =
+        |id: Id| p.document().views.iter().any(|v| matches!(v, AnyView::Vertical(s) if s.id == id && s.intent == VerticalIntent::Section));
+    let cuts = compute_cut_lines_for_view(p, plan).unwrap_or_default();
+    cuts.into_iter().filter(|c| is_section(c.source_view_id)).collect()
+}
+
 /// The row of each opening of `found`.
 fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
     let (d, doc) = (p.drawing(), p.document());
     let levels = &doc.levels;
-    let is_section = |id: Id| doc.views.iter().any(|v| matches!(v, AnyView::Vertical(s) if s.id == id && s.intent == VerticalIntent::Section));
     let name_of = |id: Id| doc.views.iter().find(|v| v.id() == id).map(|v| v.name().to_owned());
     let mut sections: HashMap<Id, Vec<(f64, f64, f64, f64)>> = HashMap::new();
     let mut plans: HashMap<Id, PlanRead<'_>> = HashMap::new();
@@ -511,31 +673,25 @@ fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
     for o in found {
         let level = o.level.and_then(|i| levels.get(i));
         let plan = plans.entry(o.mark.plan).or_insert_with_key(|id| PlanRead {
-            cuts: compute_cut_lines_for_view(p, *id).unwrap_or_default(),
+            cuts: section_cuts(p, *id),
             details: opening_details(d, *id),
             lines: plan_lines(p, *id),
         });
-        let crossing = plan
-            .cuts
-            .iter()
-            .filter(|c| is_section(c.source_view_id))
-            .find_map(|c| crossing_u(c.from, c.to, o.from, o.to).map(|u| (c.source_view_id, u)));
+        let crossing = plan.cuts.iter().find_map(|c| crossing_u(c.from, c.to, o.from, o.to).map(|u| (c.source_view_id, u)));
         // (height, sill above the floor)
         let read = level.and_then(|level| {
-            let floor = level.floor_elevation.value;
-            let next = levels.iter().map(|l| l.floor_elevation.value).filter(|z| *z > floor + TOLERANCE.coincidence_mm).fold(f64::INFINITY, f64::min);
-            let on_level = |sill: f64| sill >= floor - TOLERANCE.coincidence_mm && sill < next - TOLERANCE.coincidence_mm;
+            let storey = storey(levels, level);
             let cut = crossing.and_then(|(section, u)| {
                 sections
                     .entry(section)
                     .or_insert_with(|| section_openings(p, section))
                     .iter()
-                    .filter(|(at, sill, _, _)| (at - u).abs() <= o.wall_width && on_level(*sill))
+                    .filter(|(at, sill, _, _)| (at - u).abs() <= o.wall_width && on_level(storey, *sill))
                     .min_by(|a, b| (a.0 - u).abs().total_cmp(&(b.0 - u).abs()))
                     .map(|(_, sill, head, _)| (*sill, *head))
             });
-            let seen = || jamb_extent(p, &plan.lines, o).map(|e| (e.bottom, e.top)).filter(|(sill, _)| on_level(*sill));
-            cut.or_else(seen).map(|(sill, head)| (head - sill, sill - floor))
+            let seen = || jamb_extent(p, &plan.lines, o).map(|e| (e.bottom, e.top)).filter(|(sill, _)| on_level(storey, *sill));
+            cut.or_else(seen).map(|(sill, head)| (head - sill, sill - storey.0))
         });
         let jamb_detail = plan.details.get(o.bridge).copied().flatten().and_then(name_of);
         let record = o.record.and_then(|r| doc.opening_records.get(r));
@@ -563,13 +719,17 @@ pub fn elevation_marks(d: &Drawing) -> Vec<ElevationMark> {
 
 /// [`elevation_marks`] of the openings `found`.
 fn marks_on_elevations(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<ElevationMark> {
-    let doc = p.document();
     let placed_elevation = |v: &AnyView| matches!(v, AnyView::Vertical(e) if e.intent == VerticalIntent::Elevation && e.placement.is_some());
-    if found.is_empty() || !doc.views.iter().any(placed_elevation) {
+    if found.is_empty() || !p.document().views.iter().any(placed_elevation) {
         return Vec::new();
     }
+    facing_marks(p, found, &rows_of(p, found))
+}
+
+/// [`marks_on_elevations`] of `found` with its `rows`.
+fn facing_marks(p: &DrawingProject<'_>, found: &[Opening], rows: &[OpeningRow]) -> Vec<ElevationMark> {
+    let doc = p.document();
     let levels = &doc.levels;
-    let rows = rows_of(p, found);
     // Each exterior opening in global XY: (row index, level, global midpoint, global out, z, floor).
     let placed: Vec<(usize, usize, Point2, Point2, f64, f64)> = found
         .iter()
@@ -965,6 +1125,11 @@ pub(crate) mod tests {
 
     fn rows(s: &Session) -> T<Vec<Vec<String>>> {
         Ok(opening_rows(s.doc()?).iter().map(cells).collect())
+    }
+
+    /// Each opening's Height and Sill cells.
+    pub(crate) fn opening_cells(s: &Session) -> T<Vec<(String, String)>> {
+        Ok(rows(s)?.iter().map(|r| (r[4].clone(), r[5].clone())).collect())
     }
 
     /// Every cell of the A602 table below its header row.
@@ -1394,6 +1559,9 @@ pub(crate) mod tests {
         assert_eq!(height_and_sill(&s)?, pair("1200", "900"));
         let (s, _, south) = jambs_in_elevation(&[(2000.0, 900.0, 2100.0), (3000.0, 1000.0, 2100.0)])?;
         assert_eq!(height_and_sill(&s)?, pair(NONE, NONE));
+        let p = DrawingProject::new(s.doc()?)?;
+        let found = openings(&p);
+        assert_eq!(unread(&p, &found, &rows_of(&p, &found)), [None], "linked to sides that disagree: no reason is given");
         assert_eq!(mark_texts(&s, south)?, [("W01".to_owned(), 3000.0, UNREAD_MARK_Z_MM)]);
         Ok(())
     }
@@ -1444,6 +1612,71 @@ pub(crate) mod tests {
         let (mut s, plan, _) = jambs_in_elevation(&[(2000.0, 900.0, 2100.0), (3000.0, 900.0, 2100.0)])?;
         section_through(&mut s, plan, &[(800.0, 2300.0)], 3000.0)?;
         assert_eq!(height_and_sill(&s)?, pair("1500", "800"));
+        Ok(())
+    }
+
+    /// Draws closed outlines `(plan x0, x1, sill, head)` on `name` in elevation `south` (u = x + 500),
+    /// then edits the plan.
+    pub(crate) fn outlines(s: &mut Session, plan: Id, south: Id, name: &str, boxes: &[(f64, f64, f64, f64)]) -> R {
+        s.execute("editview", &json!({ "viewId": south.0 }))?;
+        layer(s, name)?;
+        for &(x0, x1, sill, head) in boxes {
+            let ring = {
+                let p = DrawingProject::new(s.doc()?)?;
+                let v = p.view(south).ok_or("no elevation")?;
+                [(x0, sill), (x1, sill), (x1, head), (x0, head)].map(|(x, z)| vertical_uz_to_local(&v, Uz { u: x + 500.0, z })).map(|q| [q.x, q.y])
+            };
+            s.execute("pline", &json!({ "vertices": ring, "closed": true }))?;
+        }
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        Ok(())
+    }
+
+    /// `door_south` with the door's leaf square to the wall at x 2000, DOOR lines `seen`, and a South
+    /// elevation. The plan is cut at its floor.
+    fn leaf_and_elevation() -> T<(Session, Id, Id)> {
+        let (mut s, plan) = door_south()?;
+        s.execute("layerrole", &json!({ "layer": "DOOR", "role": "seen" }))?;
+        opening(&mut s, "DOOR", (2000.0, 100.0), (2000.0, 1100.0))?;
+        let south = elevation(&mut s, plan, "South", (-500.0, -1000.0), (5500.0, -1000.0))?;
+        Ok((s, plan, south))
+    }
+
+    #[test]
+    fn a_door_linked_at_the_corner_of_its_outline_reads_the_outlines_height() -> R {
+        let (mut s, plan, south) = leaf_and_elevation()?;
+        outlines(&mut s, plan, south, "DOOR", &[(2000.0, 3000.0, 0.0, 2100.0)])?;
+        assert!(!read_document(s.doc()?)?.links.is_empty(), "the leaf links to the outline");
+        assert_eq!(height_and_sill(&s)?, pair("2100", "0"));
+        assert_eq!(mark_texts(&s, south)?, [("D01".to_owned(), 3000.0, 1050.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_door_linked_to_a_level_line_or_between_two_uprights_reads_nothing() -> R {
+        let (mut s, plan, south) = leaf_and_elevation()?;
+        s.execute("editview", &json!({ "viewId": south.0 }))?;
+        layer(&mut s, "DOOR")?;
+        let local = |s: &Session, pts: &[(f64, f64)]| -> T<Vec<[f64; 2]>> {
+            let p = DrawingProject::new(s.doc()?)?;
+            let v = p.view(south).ok_or("no elevation")?;
+            Ok(pts.iter().map(|&(u, z)| vertical_uz_to_local(&v, Uz { u, z })).map(|q| [q.x, q.y]).collect())
+        };
+        let level = local(&s, &[(2500.0, 0.0), (3500.0, 0.0)])?;
+        s.execute("line", &json!({ "points": level }))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        assert!(!read_document(s.doc()?)?.links.is_empty());
+        assert_eq!(height_and_sill(&s)?, pair(NONE, NONE));
+
+        // An upright going up and one going down from the link's point.
+        let (mut s, plan, south) = leaf_and_elevation()?;
+        s.execute("editview", &json!({ "viewId": south.0 }))?;
+        layer(&mut s, "DOOR")?;
+        let both = local(&s, &[(3500.0, 0.0), (2500.0, 0.0), (2500.0, 2100.0), (2500.0, 0.0), (2500.0, -300.0)])?;
+        s.execute("pline", &json!({ "vertices": both }))?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        assert!(!read_document(s.doc()?)?.links.is_empty());
+        assert_eq!(height_and_sill(&s)?, pair(NONE, NONE));
         Ok(())
     }
 }
