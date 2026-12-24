@@ -110,6 +110,9 @@ pub struct RunAssembly {
     /// The line count of each repeat copy, in order, after the bands: `bands + copies.iter().sum()
     /// == lines.len()`.
     pub copies: Vec<usize>,
+    /// `lines[0]` is the detail's reference laid as a drawn face ([`drawn_faces`]), not one of its
+    /// other lines (LAMB T816).
+    pub face_band: bool,
     pub skipped: Option<String>,
     /// The detail is thicker or thinner than the drawn wall; `None` when they agree or the run was
     /// skipped.
@@ -123,6 +126,24 @@ pub struct RunAssembly {
     /// or the run is an arc. A missing trailing entry reads as empty.
     pub copy_hatches: Vec<Vec<(String, Hatch)>>,
 }
+
+impl RunAssembly {
+    /// `lines` without the reference's drawn face: those that can be a framing member (LAMB T816).
+    pub fn member_lines(&self) -> &[AssemblyLine] {
+        self.lines.get(usize::from(self.face_band)..).unwrap_or_default()
+    }
+}
+
+/// The lines of `placements` placements of one detail, laid one after another with the same count
+/// each, without the drawn faces that end each: its last `faces` (LAMB T816).
+fn without_faces(lines: &[AssemblyLine], faces: usize, placements: usize) -> Vec<AssemblyLine> {
+    let each = (lines.len() / placements.max(1)).max(1);
+    lines.chunks(each).flat_map(|p| p.iter().take(p.len().saturating_sub(faces))).cloned().collect()
+}
+
+/// A placed corner, jamb or end detail: its lines, its hatches with their layers, and how many lines
+/// at the end of each placement are the reference's drawn faces.
+type PlacedDetail = (Vec<AssemblyLine>, Vec<(String, Hatch)>, usize);
 
 /// A detail's hatch laid along a run as a strip between two of its bands.
 #[derive(Clone, Debug, PartialEq)]
@@ -390,16 +411,24 @@ fn drawn_faces(d: &Drawing, detail: Id, r: &DetailRef, lines: &[(Point2, Point2,
 
 /// The bands an edge detail lays from `reference` (its reference `r`, moved for a grid or
 /// structural centre by [`laid_reference`]): [`detail_bands`] of `lines`, with a one-line drawn face
-/// ([`drawn_faces`]) first, at offset 0, unless its layer already has a band there.
-fn edge_bands(d: &Drawing, detail: Id, r: &DetailRef, reference: (Point2, Point2), lines: &[(Point2, Point2, String)]) -> Result<Vec<Band>, String> {
+/// ([`drawn_faces`]) first, at offset 0, unless its layer already has a band there; and whether that
+/// face is in them.
+fn edge_bands(
+    d: &Drawing,
+    detail: Id,
+    r: &DetailRef,
+    reference: (Point2, Point2),
+    lines: &[(Point2, Point2, String)],
+) -> Result<(Vec<Band>, bool), String> {
     let mut bands = detail_bands(reference, lines)?;
     if r.corner.is_none()
         && let Some((_, _, layer)) = drawn_faces(d, detail, r, lines).into_iter().next()
         && !bands.iter().any(|b| b.offset.abs() <= TOLERANCE.coincidence_mm && b.layer == layer)
     {
         bands.insert(0, Band { offset: 0.0, layer });
+        return Ok((bands, true));
     }
-    Ok(bands)
+    Ok((bands, false))
 }
 
 /// One layer of an edge detail's build-up (LAMB T688): a layer name and the spread of its face
@@ -425,7 +454,7 @@ pub fn detail_layers(d: &Drawing, detail: Id) -> Result<Vec<DetailLayer>, String
     }
     let lines = detail_lines(d, detail, &r.handles())?;
     let mut out: Vec<DetailLayer> = Vec::new();
-    for b in edge_bands(d, detail, &r, (r.from, r.to), &lines)? {
+    for b in edge_bands(d, detail, &r, (r.from, r.to), &lines)?.0 {
         match out.iter_mut().find(|l| l.layer == b.layer) {
             Some(l) => {
                 let far = (l.offset + l.thickness).max(b.offset);
@@ -618,8 +647,9 @@ fn laid_reference(
 }
 
 /// One run's lines from `detail` (bands, then each repeat's copies), how many of them are bands, the
-/// line count of each copy, its width conflict, the face it was laid from, its band hatches and each
-/// copy's repeat-member hatches ([`repeat_hatches`], straight runs only), or why not.
+/// line count of each copy, its width conflict, the face it was laid from, its band hatches, each
+/// copy's repeat-member hatches ([`repeat_hatches`], straight runs only) and whether the first band is
+/// the reference's drawn face, or why not.
 #[allow(clippy::type_complexity)]
 fn run_lines(
     d: &Drawing,
@@ -627,11 +657,11 @@ fn run_lines(
     detail: Id,
     run: &lamb_core::derivation::walls::WallRun,
     sides: &lamb_core::derivation::wall_spaces::RunSides,
-) -> Result<(Vec<AssemblyLine>, usize, Vec<usize>, Option<WidthConflict>, FaceRef, Vec<BandHatch>, Vec<Vec<(String, Hatch)>>), String> {
+) -> Result<(Vec<AssemblyLine>, usize, Vec<usize>, Option<WidthConflict>, FaceRef, Vec<BandHatch>, Vec<Vec<(String, Hatch)>>, bool), String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
     let lines = detail_lines(d, detail, &r.handles())?;
     let (reference, face) = laid_reference(d, view, run, sides, &r, &lines)?;
-    let bands = edge_bands(d, detail, &r, reference, &lines)?;
+    let (bands, face_band) = edge_bands(d, detail, &r, reference, &lines)?;
     let frame = detail_frame(reference, &lines)?;
     let mut laid = lay_bands(run, sides, face, &bands)?;
     let n = laid.len();
@@ -664,7 +694,7 @@ fn run_lines(
         RunCurve::Arc { .. } => Vec::new(),
         RunCurve::Line { .. } => band_hatches(d, detail, run, sides, face, &frame, &bands)?,
     };
-    Ok((laid, n, copies, width_conflict(run, face, &bands), face, hatches, copy_hatches))
+    Ok((laid, n, copies, width_conflict(run, face, &bands), face, hatches, copy_hatches, face_band))
 }
 
 /// LAMB T464: each stud-move point, in order, shifts the not-yet-moved repeat copy whose centre
@@ -735,6 +765,7 @@ pub fn assembly_lines(d: &Drawing, plan: Id) -> Result<Vec<RunAssembly>, String>
                 lines: Vec::new(),
                 bands: 0,
                 copies: Vec::new(),
+                face_band: false,
                 skipped: Some(why.into()),
                 conflict: None,
                 face: None,
@@ -748,12 +779,13 @@ pub fn assembly_lines(d: &Drawing, plan: Id) -> Result<Vec<RunAssembly>, String>
             };
             let Ok(detail) = id.parse::<u64>().map(Id) else { return skip("detail id is not a number", None) };
             match run_lines(d, plan, detail, run, side) {
-                Ok((lines, bands, copies, conflict, face, hatches, copy_hatches)) => RunAssembly {
+                Ok((lines, bands, copies, conflict, face, hatches, copy_hatches, face_band)) => RunAssembly {
                     run: i,
                     detail: Some(detail),
                     lines,
                     bands,
                     copies,
+                    face_band,
                     skipped: None,
                     conflict,
                     face: Some(face),
@@ -791,14 +823,17 @@ pub fn assembly_lines(d: &Drawing, plan: Id) -> Result<Vec<RunAssembly>, String>
             }
         }
     }
+    // A placed detail trims its runs as far as its member lines reach: its reference's drawn faces may
+    // be longer, and would take studs out of the run beside it (LAMB T816).
     for c in corner_assembly(d, plan)?.iter().filter(|c| c.skipped.is_none()) {
         let Some(j) = graph.junctions.get(c.junction) else { continue };
-        for (i, reach) in corner_reach(j, &graph.runs, &c.lines).into_iter().enumerate() {
+        let lines = c.member_lines();
+        for (i, reach) in corner_reach(j, &graph.runs, &lines).into_iter().enumerate() {
             let Some(u) = arm_direction(j, &graph.runs, i).filter(|_| reach > 0.0) else { continue };
             let Some(r) = runs.get_mut(j.arms[i].run).filter(|r| r.skipped.is_none()) else { continue };
             trim_run(r, j.point, u, reach);
         }
-        for (i, reach) in corner_arc_reach(j, &graph.runs, &c.lines).into_iter().enumerate() {
+        for (i, reach) in corner_arc_reach(j, &graph.runs, &lines).into_iter().enumerate() {
             let arm = &j.arms[i];
             let Some((center, end, toward)) = graph.runs.get(arm.run).and_then(|run| arc_end(run, arm.end)).filter(|_| reach > 0.0) else { continue };
             let Some(r) = runs.get_mut(arm.run).filter(|r| r.skipped.is_none()) else { continue };
@@ -807,11 +842,12 @@ pub fn assembly_lines(d: &Drawing, plan: Id) -> Result<Vec<RunAssembly>, String>
     }
     for o in opening_assembly(d, plan)?.iter().filter(|o| o.skipped.is_none()) {
         let Some(b) = graph.bridges.get(o.bridge) else { continue };
-        let half = o.lines.len() / 2;
+        let lines = o.member_lines();
+        let half = lines.len() / 2;
         let ends: Vec<((usize, RunEnd), Point2, &[AssemblyLine])> = match o.end {
-            None => vec![(b.a, b.from, &o.lines[..half]), (b.b, b.to, &o.lines[half..])],
-            Some(false) => vec![(b.a, b.from, &o.lines[..])],
-            Some(true) => vec![(b.b, b.to, &o.lines[..])],
+            None => vec![(b.a, b.from, &lines[..half]), (b.b, b.to, &lines[half..])],
+            Some(false) => vec![(b.a, b.from, &lines[..])],
+            Some(true) => vec![(b.b, b.to, &lines[..])],
         };
         for (key, point, lines) in ends {
             trim_jamb(&mut runs, &graph.runs, key, point, lines);
@@ -820,7 +856,7 @@ pub fn assembly_lines(d: &Drawing, plan: Id) -> Result<Vec<RunAssembly>, String>
     for e in end_assembly(d, plan)?.iter().filter(|e| e.skipped.is_none()) {
         let Some(&(i, end)) = graph.free_ends.get(e.end) else { continue };
         let Some(run) = graph.runs.get(i) else { continue };
-        trim_jamb(&mut runs, &graph.runs, (i, end), run_end_point(&run.centreline, end), &e.lines);
+        trim_jamb(&mut runs, &graph.runs, (i, end), run_end_point(&run.centreline, end), &e.member_lines());
     }
     Ok(runs)
 }
@@ -862,6 +898,7 @@ fn trim_run(r: &mut RunAssembly, node: Point2, u: Point2, reach: f64) {
         keep
     });
     r.bands = r.lines.len();
+    r.face_band &= kept.first().is_some_and(|k| *k);
     let kept_index = |band: usize| kept.get(band).copied().unwrap_or(false).then(|| kept.iter().take(band).filter(|k| **k).count());
     r.hatches.retain_mut(|h| match (kept_index(h.from_band), kept_index(h.to_band)) {
         (Some(from), Some(to)) => {
@@ -902,7 +939,7 @@ fn trim_arc_run(r: &mut RunAssembly, center: Point2, end_angle: f64, toward: f64
         Point2 { x: center.x + radius * a.cos(), y: center.y + radius * a.sin() }
     };
     let mut rest = r.lines.split_off(r.bands);
-    r.lines.retain_mut(|l| {
+    let keep = |l: &mut AssemblyLine| {
         let Some(arc) = l.arc else { return true };
         let ang = |p: Point2| (p.y - center.y).atan2(p.x - center.x);
         let span = if arc.ccw { ang(l.to) - ang(l.from) } else { ang(l.from) - ang(l.to) }.rem_euclid(TAU);
@@ -922,8 +959,15 @@ fn trim_arc_run(r: &mut RunAssembly, center: Point2, end_angle: f64, toward: f64
             l.to = q;
         }
         true
+    };
+    let mut kept = Vec::with_capacity(r.lines.len());
+    r.lines.retain_mut(|l| {
+        let k = keep(l);
+        kept.push(k);
+        k
     });
     r.bands = r.lines.len();
+    r.face_band &= kept.first().is_some_and(|k| *k);
     let inside = |p: Point2| {
         let d = delta(p);
         d > -reach && d < reach - tol
@@ -952,9 +996,18 @@ pub struct CornerAssembly {
     pub junction: usize,
     pub detail: Option<Id>,
     pub lines: Vec<AssemblyLine>,
+    /// How many lines at the end of `lines` are the reference's drawn faces ([`drawn_faces`], LAMB T816).
+    pub faces: usize,
     /// The detail's hatches placed with its lines (LAMB T691), with their layers; empty when skipped.
     pub hatches: Vec<(String, Hatch)>,
     pub skipped: Option<String>,
+}
+
+impl CornerAssembly {
+    /// `lines` without the reference's drawn faces: those that can be a framing member (LAMB T816).
+    pub fn member_lines(&self) -> Vec<AssemblyLine> {
+        without_faces(&self.lines, self.faces, 1)
+    }
 }
 
 /// The face, per-arm insets and `outward` flag a corner or jamb detail is placed with
@@ -1025,10 +1078,10 @@ fn corner_lines(
     quadrant: Option<usize>,
     runs: &[WallRun],
     sides: &[lamb_core::derivation::wall_spaces::RunSides],
-) -> Result<(Vec<AssemblyLine>, Vec<(String, Hatch)>), String> {
+) -> Result<PlacedDetail, String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
     let (lines, faces) = junction_members(d, detail, &r)?;
-    let members = lines.len() + faces.len();
+    let (members, drawn) = (lines.len() + faces.len(), faces.len());
     let hatches = junction_hatches(d, detail)?;
     let all: Vec<_> = lines.iter().cloned().chain(faces).chain(hatch_points(&hatches)).collect();
     if j.arms.len() == 4 {
@@ -1038,14 +1091,16 @@ fn corner_lines(
         let (_, insets, outward) = junction_placement(d, view, &r, &lines, &arms, runs, &quadrant_sides)?;
         let inset = |i: usize| insets.get(i).copied().unwrap_or(0.0);
         let placed = place_corner_x(j, k, runs, sides, (r.from, r.to), &all, [inset(0), inset(1)], outward)?;
-        return Ok(split_placed(placed, members, &hatches));
+        let (placed, hatches) = split_placed(placed, members, &hatches);
+        return Ok((placed, hatches, drawn));
     }
     // A T's branch arm carries no reference, so it needs no grid line.
     let branch = if j.arms.len() == 3 { lamb_core::derivation::assembly::tee_butt(j, runs).map(|(b, _, _)| b) } else { None };
     let arms: Vec<Option<usize>> = j.arms.iter().enumerate().map(|(k, a)| (Some(k) != branch).then_some(a.run)).collect();
     let (face, insets, outward) = junction_placement(d, view, &r, &lines, &arms, runs, sides)?;
     let placed = place_corner(j, runs, sides, face, (r.from, r.to), &all, &insets, outward)?;
-    Ok(split_placed(placed, members, &hatches))
+    let (placed, hatches) = split_placed(placed, members, &hatches);
+    Ok((placed, hatches, drawn))
 }
 
 /// Every junction of `view`'s wall graph whose corner detail resolves (`Tagged`, `Spread` or
@@ -1075,15 +1130,21 @@ pub fn corner_assembly(d: &Drawing, view: Id) -> Result<Vec<CornerAssembly>, Str
             RunDetail::Tagged(id) | RunDetail::Spread(id) | RunDetail::Gap(id) => id,
             RunDetail::Conflict | RunDetail::Untyped => continue,
         };
-        let skip =
-            |why: String, detail: Option<Id>| CornerAssembly { junction: i, detail, lines: Vec::new(), hatches: Vec::new(), skipped: Some(why) };
+        let skip = |why: String, detail: Option<Id>| CornerAssembly {
+            junction: i,
+            detail,
+            lines: Vec::new(),
+            faces: 0,
+            hatches: Vec::new(),
+            skipped: Some(why),
+        };
         let Ok(detail) = id.parse::<u64>().map(Id) else {
             out.push(skip("detail id is not a number".into(), None));
             continue;
         };
         let quadrant = if j.arms.len() == 4 { quadrant_of(i, id) } else { None };
         out.push(match corner_lines(d, view, detail, j, quadrant, &graph.runs, &sides.runs) {
-            Ok((lines, hatches)) => CornerAssembly { junction: i, detail: Some(detail), lines, hatches, skipped: None },
+            Ok((lines, hatches, faces)) => CornerAssembly { junction: i, detail: Some(detail), lines, faces, hatches, skipped: None },
             Err(e) => skip(e, Some(detail)),
         });
     }
@@ -1100,10 +1161,19 @@ pub struct OpeningAssembly {
     /// `Some(at_b)`: that end only — a section's head or sill (LAMB T505).
     pub end: Option<bool>,
     pub lines: Vec<AssemblyLine>,
+    /// How many lines at the end of each jamb's are the reference's drawn faces ([`drawn_faces`], LAMB T816).
+    pub faces: usize,
     /// The detail's hatches placed with its lines (LAMB T691), with their layers — in a plan jamb
     /// `a`'s, then jamb `b`'s; empty when skipped.
     pub hatches: Vec<(String, Hatch)>,
     pub skipped: Option<String>,
+}
+
+impl OpeningAssembly {
+    /// `lines` without the reference's drawn faces: those that can be a framing member (LAMB T816).
+    pub fn member_lines(&self) -> Vec<AssemblyLine> {
+        without_faces(&self.lines, self.faces, if self.end.is_none() { 2 } else { 1 })
+    }
 }
 
 /// One opening detail's lines placed at both jambs of `bridge`, a's then b's — or with `end:
@@ -1116,10 +1186,10 @@ fn opening_lines(
     end: Option<bool>,
     runs: &[WallRun],
     sides: &[lamb_core::derivation::wall_spaces::RunSides],
-) -> Result<(Vec<AssemblyLine>, Vec<(String, Hatch)>), String> {
+) -> Result<PlacedDetail, String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
     let (lines, faces) = junction_members(d, detail, &r)?;
-    let members = lines.len() + faces.len();
+    let (members, drawn) = (lines.len() + faces.len(), faces.len());
     let hatches = junction_hatches(d, detail)?;
     let all: Vec<_> = lines.iter().cloned().chain(faces).chain(hatch_points(&hatches)).collect();
     let (face, insets, outward) = junction_placement(d, view, &r, &lines, &[Some(bridge.a.0), Some(bridge.b.0)], runs, sides)?;
@@ -1130,12 +1200,13 @@ fn opening_lines(
             let (lines_b, hatches_b) = split_placed(b, members, &hatches);
             lines_a.extend(lines_b);
             hatches_a.extend(hatches_b);
-            Ok((lines_a, hatches_a))
+            Ok((lines_a, hatches_a, drawn))
         }
         Some(at_b) => {
             let inset = insets.get(usize::from(at_b)).copied().unwrap_or(0.0);
             let placed = place_opening_end(bridge, at_b, runs, sides, face, (r.from, r.to), &all, inset, outward)?;
-            Ok(split_placed(placed, members, &hatches))
+            let (placed, hatches) = split_placed(placed, members, &hatches);
+            Ok((placed, hatches, drawn))
         }
     }
 }
@@ -1159,14 +1230,21 @@ pub fn opening_assembly(d: &Drawing, view: Id) -> Result<Vec<OpeningAssembly>, S
             RunDetail::Tagged(id) | RunDetail::Spread(id) | RunDetail::Gap(id) => id,
             RunDetail::Conflict | RunDetail::Untyped => continue,
         };
-        let skip =
-            |why: String, detail: Option<Id>| OpeningAssembly { bridge: i, detail, end, lines: Vec::new(), hatches: Vec::new(), skipped: Some(why) };
+        let skip = |why: String, detail: Option<Id>| OpeningAssembly {
+            bridge: i,
+            detail,
+            end,
+            lines: Vec::new(),
+            faces: 0,
+            hatches: Vec::new(),
+            skipped: Some(why),
+        };
         let Ok(detail) = id.parse::<u64>().map(Id) else {
             out.push(skip("detail id is not a number".into(), None));
             continue;
         };
         out.push(match opening_lines(d, view, detail, b, end, &graph.runs, &sides.runs) {
-            Ok((lines, hatches)) => OpeningAssembly { bridge: i, detail: Some(detail), end, lines, hatches, skipped: None },
+            Ok((lines, hatches, faces)) => OpeningAssembly { bridge: i, detail: Some(detail), end, lines, faces, hatches, skipped: None },
             Err(e) => skip(e, Some(detail)),
         });
     }
@@ -1180,9 +1258,18 @@ pub struct EndAssembly {
     pub end: usize,
     pub detail: Option<Id>,
     pub lines: Vec<AssemblyLine>,
+    /// How many lines at the end of `lines` are the reference's drawn faces ([`drawn_faces`], LAMB T816).
+    pub faces: usize,
     /// The detail's hatches placed with its lines (LAMB T691), with their layers; empty when skipped.
     pub hatches: Vec<(String, Hatch)>,
     pub skipped: Option<String>,
+}
+
+impl EndAssembly {
+    /// `lines` without the reference's drawn faces: those that can be a framing member (LAMB T816).
+    pub fn member_lines(&self) -> Vec<AssemblyLine> {
+        without_faces(&self.lines, self.faces, 1)
+    }
 }
 
 /// One termination detail's lines placed at free end `(i, end)` as one jamb ([`place_run_end`]).
@@ -1193,17 +1280,18 @@ fn end_lines(
     (i, end): (usize, RunEnd),
     runs: &[WallRun],
     sides: &[lamb_core::derivation::wall_spaces::RunSides],
-) -> Result<(Vec<AssemblyLine>, Vec<(String, Hatch)>), String> {
+) -> Result<PlacedDetail, String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
     let (lines, faces) = junction_members(d, detail, &r)?;
-    let members = lines.len() + faces.len();
+    let (members, drawn) = (lines.len() + faces.len(), faces.len());
     let hatches = junction_hatches(d, detail)?;
     let all: Vec<_> = lines.iter().cloned().chain(faces).chain(hatch_points(&hatches)).collect();
     let (face, insets, outward) = junction_placement(d, view, &r, &lines, &[Some(i)], runs, sides)?;
     let run = runs.get(i).ok_or("the free end names no run")?;
     let side = sides.get(i).ok_or("the free end's run has no sides")?;
     let placed = place_run_end(run, side, end, face, (r.from, r.to), &all, insets.first().copied().unwrap_or(0.0), outward)?;
-    Ok(split_placed(placed, members, &hatches))
+    let (placed, hatches) = split_placed(placed, members, &hatches);
+    Ok((placed, hatches, drawn))
 }
 
 /// Every free end of a plan or section `view`'s wall graph whose termination detail resolves
@@ -1219,13 +1307,14 @@ pub fn end_assembly(d: &Drawing, view: Id) -> Result<Vec<EndAssembly>, String> {
             RunDetail::Tagged(id) | RunDetail::Spread(id) | RunDetail::Gap(id) => id,
             RunDetail::Conflict | RunDetail::Untyped => continue,
         };
-        let skip = |why: String, detail: Option<Id>| EndAssembly { end: i, detail, lines: Vec::new(), hatches: Vec::new(), skipped: Some(why) };
+        let skip =
+            |why: String, detail: Option<Id>| EndAssembly { end: i, detail, lines: Vec::new(), faces: 0, hatches: Vec::new(), skipped: Some(why) };
         let Ok(detail) = id.parse::<u64>().map(Id) else {
             out.push(skip("detail id is not a number".into(), None));
             continue;
         };
         out.push(match end_lines(d, view, detail, *key, &graph.runs, &sides.runs) {
-            Ok((lines, hatches)) => EndAssembly { end: i, detail: Some(detail), lines, hatches, skipped: None },
+            Ok((lines, hatches, faces)) => EndAssembly { end: i, detail: Some(detail), lines, faces, hatches, skipped: None },
             Err(e) => skip(e, Some(detail)),
         });
     }
@@ -2546,6 +2635,7 @@ pub(crate) mod tests {
             lines: vec![l],
             bands: 1,
             copies: vec![],
+            face_band: false,
             skipped: None,
             conflict: None,
             face: None,
@@ -4682,6 +4772,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_run_s_drawn_face_is_no_member_line_and_a_trim_that_drops_it_drops_no_other() {
+        let band = |x: f64, y: f64| AssemblyLine { from: Point2 { x: 0.0, y }, to: Point2 { x, y }, layer: "A".into(), arc: None };
+        for face in [500.0, 50.0] {
+            let mut r = RunAssembly {
+                run: 0,
+                detail: None,
+                lines: vec![band(face, 0.0), band(400.0, 10.0)],
+                bands: 2,
+                copies: vec![],
+                face_band: true,
+                skipped: None,
+                conflict: None,
+                face: None,
+                hatches: vec![],
+                copy_hatches: vec![],
+            };
+            assert_eq!(r.member_lines(), [band(400.0, 10.0)]);
+            trim_run(&mut r, Point2 { x: 0.0, y: 0.0 }, Point2 { x: 1.0, y: 0.0 }, 100.0);
+            assert_eq!(r.face_band, face > 100.0);
+            assert_eq!(r.member_lines().len(), 1, "{r:?}");
+            assert!(r.member_lines().iter().all(|l| l.from.y == 10.0), "{r:?}");
+        }
+    }
+
+    #[test]
     fn a_band_a_trim_drops_takes_its_strip_with_it_and_the_rest_keep_their_bands() {
         let band = |x: f64, y: f64| AssemblyLine { from: Point2 { x: 0.0, y }, to: Point2 { x, y }, layer: "A".into(), arc: None };
         let hatch = |from_band, to_band| BandHatch { from_band, to_band, layer: "H".into(), hatch: hatch_defaults() };
@@ -4691,6 +4806,7 @@ pub(crate) mod tests {
             lines: vec![band(50.0, 0.0), band(500.0, 10.0), band(500.0, 20.0)],
             bands: 3,
             copies: vec![],
+            face_band: false,
             skipped: None,
             conflict: None,
             face: None,
@@ -5134,7 +5250,7 @@ pub(crate) mod tests {
     }
 
     /// Moves `detail`'s reference onto `layer`.
-    fn relayer_reference(s: &mut Session, detail: Id, layer: &str) -> R {
+    pub(crate) fn relayer_reference(s: &mut Session, detail: Id, layer: &str) -> R {
         let r = detail_reference(s.doc()?, detail)?.ok_or("no reference")?;
         let hs: Vec<String> = r.handles().iter().map(|h| h.hex()).collect();
         s.execute("editview", &json!({ "viewId": detail.0 }))?;

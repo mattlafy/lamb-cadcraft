@@ -15,7 +15,9 @@
 //! member layer are grouped per layer into connected components, ends joining within
 //! `TOLERANCE.coincidence_mm` (a drawn rectangle is one, a lone line is one), and each component
 //! is one of the item named by its layer, added to the same row as the run copies. A plan's
-//! opening `lines` hold both jambs, so its components need no doubling.
+//! opening `lines` hold both jambs, so its components need no doubling. A detail's reference laid as
+//! a drawn face (LAMB T809) is a face line, not lumber: it is no member, joins no two members and
+//! gives no cut length (LAMB T816), but its band counts in the lengths below.
 //!
 //! Bands have a running length (LAMB T649), plans only: in a section a band's length is its height
 //! or its run across the cut. For each laid run of a placed plan, each layer among its bands
@@ -302,7 +304,7 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                     bump(level, layer.to_owned(), vi, 1, 0.0, 0.0);
                 }
                 if vertical.is_some() {
-                    add_cuts(&mut cut, level, &r.lines, &members);
+                    add_cuts(&mut cut, level, r.member_lines(), &members);
                 } else {
                     let storey = level.and_then(|l| storey_height(levels, l));
                     if let Some(l) = level
@@ -316,7 +318,8 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                 }
             }
         }
-        // A placed detail: its own row, plus the members drawn inside it, at one level.
+        // A placed detail: its own row, plus the members drawn inside it (`lines`: its member lines),
+        // at one level.
         let mut place = |item: String, n: usize, lines: &[AssemblyLine]| {
             let level = level_of(lines_mid(lines));
             bump(level, item, vi, n, 0.0, 0.0);
@@ -326,18 +329,18 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
         };
         if let Ok(corners) = corner_assembly(d, id) {
             for c in corners.iter().filter(|c| c.detail.is_some() && c.skipped.is_none() && !c.lines.is_empty()) {
-                place(format!("{} (corner)", detail_name(c.detail)), 1, &c.lines);
+                place(format!("{} (corner)", detail_name(c.detail)), 1, &c.member_lines());
             }
         }
         if let Ok(openings) = opening_assembly(d, id) {
             for o in openings.iter().filter(|o| o.detail.is_some() && o.skipped.is_none() && !o.lines.is_empty()) {
                 let n = if o.end.is_none() { 2 } else { 1 };
-                place(format!("{} (jamb)", detail_name(o.detail)), n, &o.lines);
+                place(format!("{} (jamb)", detail_name(o.detail)), n, &o.member_lines());
             }
         }
         if let Ok(ends) = end_assembly(d, id) {
             for e in ends.iter().filter(|e| e.detail.is_some() && e.skipped.is_none() && !e.lines.is_empty()) {
-                place(format!("{} (end)", detail_name(e.detail)), 1, &e.lines);
+                place(format!("{} (end)", detail_name(e.detail)), 1, &e.member_lines());
             }
         }
     }
@@ -662,7 +665,8 @@ pub(crate) fn bomtable_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
 pub(crate) mod tests {
     use super::*;
     use crate::assembly::tests::{
-        clad_room, corner_detail, d_room, free_wall_section, gap_room, line, room_with, undo_len, window_room, window_section, without_assembly,
+        clad_room, corner_detail, d_room, free_wall_section, gap_room, line, relayer_reference, room_with, undo_len, window_room, window_section,
+        without_assembly,
     };
     use crate::schema::{read_document, write_document};
     use lamb_core::geometry::IDENTITY_TRANSFORM;
@@ -846,6 +850,7 @@ pub(crate) mod tests {
             lines: vec![at(100.0, "A"), at(300.0, "A"), at(200.0, "B"), at(900.0, "A")],
             bands: 3,
             copies: vec![1],
+            face_band: false,
             skipped: None,
             conflict: None,
             face: None,
@@ -1349,9 +1354,9 @@ pub(crate) mod tests {
             rows.contains(&BomRow {
                 level: "Level 1".into(),
                 item: "STUD".into(),
-                // Two rectangles a corner, and its reference: drawn on STUD too, it is laid as a
-                // face of that layer (LAMB T809) and counted as one more component.
-                count: n + 3 * 4,
+                // Two rectangles a corner. Its reference, drawn on STUD too, is laid as a face of that
+                // layer (LAMB T809) and is no member (LAMB T816).
+                count: n + 2 * 4,
                 each_mm: 0.0,
                 length_mm: 0.0,
                 area_m2: 0.0,
@@ -1361,6 +1366,75 @@ pub(crate) mod tests {
             "{n}: {rows:?}"
         );
         assert_eq!(count_of(&rows, "CD (corner)"), 4, "{rows:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn two_studs_touching_a_corner_detail_s_drawn_reference_are_two_members() -> R {
+        let (mut s, plan) = stud_room()?;
+        let cd = corner_detail(&mut s, plan, "exterior_face", false, (0.0, 0.0))?;
+        s.execute("editview", &json!({ "viewId": cd.0 }))?;
+        s.execute("layer.current", &json!({ "name": "STUD" }))?;
+        // One from the far end of each arm of the reference (-1000,0) → (0,0) → (0,1000).
+        line(&mut s, [-1000.0, 0.0], [-1000.0, 200.0])?;
+        line(&mut s, [0.0, 1000.0], [-200.0, 1000.0])?;
+        relayer_reference(&mut s, cd, "STUD")?;
+        let d = s.doc()?;
+        let corners = corner_assembly(d, plan)?;
+        assert!(corners.len() == 4 && corners.iter().all(|c| c.skipped.is_none() && c.faces == 2), "{corners:?}");
+        let rows = bom_rows(d);
+        assert_eq!(count_of(&rows, "STUD"), copies(d, plan)? + 2 * 4, "{rows:?}");
+        Ok(())
+    }
+
+    /// The BOM of `s` as it is, then with `detail`'s reference moved onto STUD, a layer it draws studs on.
+    fn rows_before_and_after(s: &mut Session, detail: Id) -> T<(Vec<BomRow>, Vec<BomRow>)> {
+        let before = bom_rows(s.doc()?);
+        relayer_reference(s, detail, "STUD")?;
+        Ok((before, bom_rows(s.doc()?)))
+    }
+
+    #[test]
+    fn a_jamb_and_an_end_detail_s_reference_on_stud_changes_no_row() -> R {
+        let (mut s, plan) = window_room(false, true)?;
+        let l1 = add_level(&mut s, "Level 1", 0.0)?;
+        place(&mut s, plan, l1)?;
+        let (d1, jd) = (view_named(&s, "D1")?, view_named(&s, "JD")?);
+        repeat_on(&mut s, d1, "STUD")?;
+        draw_rect(&mut s, jd, "STUD", (-48.0, 50.0), (-10.0, 150.0), plan)?;
+        let n = copies(s.doc()?, plan)?;
+        let (before, after) = rows_before_and_after(&mut s, jd)?;
+        assert!(opening_assembly(s.doc()?, plan)?.iter().all(|o| o.faces == 2 && o.member_lines().len() + 4 == o.lines.len()));
+        assert_eq!(count_of(&after, "STUD"), n + 2, "{after:?}");
+        assert_eq!(after, before);
+
+        let (mut s, plan, jd) = gap_room()?;
+        let l1 = add_level(&mut s, "Level 1", 0.0)?;
+        place(&mut s, plan, l1)?;
+        s.execute("detailtag", &json!({ "detailViewId": jd.0, "corner": true, "tip": {"x": 2000, "y": 100}, "bubble": {"x": 1500, "y": -400} }))?;
+        let d1 = view_named(&s, "D1")?;
+        repeat_on(&mut s, d1, "STUD")?;
+        draw_rect(&mut s, jd, "STUD", (-48.0, 50.0), (-10.0, 150.0), plan)?;
+        let n = copies(s.doc()?, plan)?;
+        let (before, after) = rows_before_and_after(&mut s, jd)?;
+        assert!(end_assembly(s.doc()?, plan)?.iter().all(|e| e.faces == 2));
+        assert_eq!(count_of(&after, "STUD"), n + 2, "{after:?}");
+        assert_eq!(after, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_head_detail_s_long_reference_on_stud_is_not_the_section_s_longest_stud() -> R {
+        let (mut s, sec, _) = window_section(true)?;
+        add_level(&mut s, "Level 1", 0.0)?;
+        add_level(&mut s, "Level 2", 2000.0)?;
+        let head = view_named(&s, "H")?;
+        draw_rect(&mut s, head, "STUD", (-48.0, 50.0), (-10.0, 150.0), sec)?;
+        let (before, after) = rows_before_and_after(&mut s, head)?;
+        // The reference's arm is 1000 long; the wall over the window is 900 high.
+        assert!(opening_assembly(s.doc()?, sec)?.iter().any(|o| o.faces == 2 && o.lines.iter().any(|l| close(line_length(l), 1000.0))));
+        assert!(after.iter().any(|r| r.item == "STUD" && r.each_mm > 0.0 && r.each_mm < 900.0), "{after:?}");
+        assert_eq!(after, before);
         Ok(())
     }
 
