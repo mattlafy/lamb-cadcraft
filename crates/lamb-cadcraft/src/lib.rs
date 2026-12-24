@@ -99,6 +99,7 @@ mod sheetlinks;
 pub mod sheets;
 pub mod sheetset;
 pub mod solids_cli;
+mod stocksize;
 mod studgrid;
 pub mod sweeps;
 pub mod tagfollow;

@@ -526,6 +526,24 @@ mod tests {
     }
 
     #[test]
+    fn a_long_bom_with_stock_sizes_splits_with_its_order_column() -> R {
+        use crate::schema::{StockSize, StockSizeRecord};
+        let sizes = [StockSizeRecord { layer: "ITEM 0".into(), size: StockSize::Stick { length_mm: 3660.0 } }];
+        let rows: Vec<BomRow> = rows(200).into_iter().map(|r| BomRow { each_mm: 2440.0, ..r }).collect();
+        for paper in ["ARCH D", "A3"] {
+            let s = project(paper)?;
+            let mut d = s.doc()?.clone();
+            let make = |at| crate::bom::sized_bom_table(&rows, &sizes, at);
+            refresh(&mut d, HOME, TITLE, None, &make, is_total)?;
+            let got = check(&d, HOME, TITLE, &make(Point2 { x: 0.0, y: 0.0 }))?;
+            assert!(got.len() > 2, "{} parts on {paper}", got.len());
+            assert!(got.iter().all(|(_, t)| !is_total(&t.cells[HEAD_ROWS]) && t.cells[1][6].text == "Order"));
+            assert_eq!(got.last().and_then(|(_, t)| t.cells.last()).map(|r| r[0].text.as_str()), Some("Set total"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn no_total_leads_a_part_whatever_the_height() {
         let rows = rows(64);
         let whole = bom_table(&rows, Point2 { x: 0.0, y: 0.0 });

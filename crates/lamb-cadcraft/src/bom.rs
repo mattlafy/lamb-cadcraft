@@ -53,6 +53,11 @@
 //! level no vertical view measures has none (left blank), never a storey-height guess. Plans,
 //! details and placed corners, jambs and ends add no cut length.
 //!
+//! Once a counted layer has a stock size ([`crate::stocksize`], LAMB T806) the table has an `Order`
+//! column before `View`: the sticks or sheets a level takes, on the row that is the level's number
+//! to order from (its `total` row, or the single row), and after the last level a `Set total` row
+//! per sized layer sums them. With no sizes neither is there.
+//!
 //! `bomtable {layout?, at?}` (`bom`): the table (`Level | Item | Count | Each | Length | Area | View`, titled
 //! `Framing BOM`, a zero count, cut length, length or area left blank, a cut length written `2.44 m`, a length `12.4 m`, an area `37.2 m²`) on layout `layout` (default `A601`, the BOM's sheet in the set
 //! ([`crate::sheetset`]), created without viewports when absent) at
@@ -63,7 +68,8 @@
 //! stands without `at`, a level's `total` rows never first in a part, and `layout` and `handle` are
 //! part 1's; on any other layout it is one table. Nothing to count is refused, nothing
 //! changed. Returns `{layout, handle, rows: [{level, item, count, eachMm, lengthMm, areaM2, view}],
-//! totals: [{level, item, count, eachMm, lengthMm, areaM2}], message}`, the message's item count
+//! totals: [{level, item, count, eachMm, lengthMm, areaM2, order}], message}`, `order` a total's
+//! `{pieces, lengthMm?, widthMm?, heightMm?}` or null, the message's item count
 //! summing the totals.
 
 use std::collections::{HashMap, HashSet};
@@ -89,15 +95,21 @@ use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::repeats::detail_repeats;
 use crate::schedule::titled_on;
-use crate::schema::{read_document, view_block_name};
+use crate::schema::{StockSizeRecord, read_document, view_block_name};
 use crate::sheets::{sheet_page, usable_area};
+use crate::stocksize;
 
 pub const BOM_TITLE: &str = "Framing BOM";
 pub(crate) const DEFAULT_LAYOUT: &str = "A601";
 const NO_LEVEL: &str = "—";
+const SET_TOTAL: &str = "Set total";
 const TEXT_HEIGHT: f64 = 2.5;
 const ROW_HEIGHT: f64 = 7.0;
+const HEADER: [&str; 7] = ["Level", "Item", "Count", "Each", "Length", "Area", "View"];
 const COL_WIDTHS: [f64; 7] = [30.0, 38.0, 12.0, 15.0, 20.0, 15.0, 25.0];
+/// The `Order` column's place, just before `View`, and its width.
+const ORDER_COL: usize = 6;
+const ORDER_WIDTH: f64 = 42.0;
 
 /// One BOM row: `count` of `item`, `each_mm` the cut length of one piece, `length_mm` of it as a
 /// continuous band and `area_m2` of that band over the level's storey height (each 0 when there is
@@ -415,30 +427,56 @@ pub fn level_totals(rows: &[BomRow]) -> Vec<BomRow> {
 }
 
 /// The BOM table with its top-left corner at `at` (paper mm): `rows` in order, each level's rows
-/// followed by a `"<level> total"` row for every item with two or more rows on it.
+/// followed by a `"<level> total"` row for every item with two or more rows on it. No stock sizes.
 pub fn bom_table(rows: &[BomRow], at: Point2) -> Table {
+    sized_bom_table(rows, &[], at)
+}
+
+/// [`bom_table`] with what to order in the stock sizes `sizes`, when one of them is a counted layer's.
+pub(crate) fn sized_bom_table(rows: &[BomRow], sizes: &[StockSizeRecord], at: Point2) -> Table {
     let count = |n: usize| if n > 0 { n.to_string() } else { String::new() };
     let each = |mm: f64| if mm > 0.0 { format!("{:.2} m", mm / 1000.0) } else { String::new() };
     let length = |mm: f64| if mm > 0.0 { format!("{:.1} m", mm / 1000.0) } else { String::new() };
     let area = |m2: f64| if m2 > 0.0 { format!("{m2:.1} m²") } else { String::new() };
-    let cells = |level: String, r: &BomRow, view: String| {
-        vec![level, r.item.clone(), count(r.count), each(r.each_mm), length(r.length_mm), area(r.area_m2), view]
-    };
     let totals = level_totals(rows);
+    let set = stocksize::set_orders(&totals, sizes);
+    let sized = !set.is_empty();
+    let with_order = |mut row: Vec<String>, order: String| {
+        if sized {
+            row.insert(ORDER_COL, order);
+        }
+        row
+    };
+    let cells = |level: String, r: &BomRow, view: String, order: String| {
+        let row = vec![level, r.item.clone(), count(r.count), each(r.each_mm), length(r.length_mm), area(r.area_m2), view];
+        with_order(row, order)
+    };
+    let rows_of = |t: &BomRow| rows.iter().filter(|o| o.level == t.level && o.item == t.item).count();
+    let order_of = |t: &BomRow| stocksize::size_of(sizes, &t.item).map(|size| stocksize::order(size, t).text(size)).unwrap_or_default();
     let mut out: Vec<Vec<String>> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
-        out.push(cells(r.level.clone(), r, r.view.clone()));
+        let single = totals.iter().find(|t| t.level == r.level && t.item == r.item).filter(|t| rows_of(t) == 1);
+        out.push(cells(r.level.clone(), r, r.view.clone(), single.map(order_of).unwrap_or_default()));
         if rows.get(i + 1).is_some_and(|n| n.level == r.level) {
             continue;
         }
         for t in totals.iter().filter(|t| t.level == r.level) {
-            if rows.iter().filter(|o| o.level == t.level && o.item == t.item).count() >= 2 {
-                out.push(cells(format!("{} total", t.level), t, String::new()));
+            if rows_of(t) >= 2 {
+                out.push(cells(format!("{} total", t.level), t, String::new(), order_of(t)));
             }
         }
     }
-    let rows = out;
-    schedule_table(BOM_TITLE, &["Level", "Item", "Count", "Each", "Length", "Area", "View"], &COL_WIDTHS, &rows, at)
+    for o in &set {
+        let mut row = vec![SET_TOTAL.to_owned(), o.item.clone()];
+        row.resize(HEADER.len(), String::new());
+        out.push(with_order(row, o.text()));
+    }
+    let (mut header, mut widths) = (HEADER.to_vec(), COL_WIDTHS.to_vec());
+    if sized {
+        header.insert(ORDER_COL, "Order");
+        widths.insert(ORDER_COL, ORDER_WIDTH);
+    }
+    schedule_table(BOM_TITLE, &header, &widths, &out, at)
 }
 
 /// Whether `e` is a table titled `title`.
@@ -529,7 +567,7 @@ pub(crate) fn remove_table(d: &mut Drawing, layout: &str, title: &str) -> bool {
     !old.is_empty()
 }
 
-/// Whether `row` of a BOM table is a level's total: it names no view.
+/// Whether `row` of a BOM table is a level's or the set's total: it names no view.
 fn is_total(row: &[TableCell]) -> bool {
     row.first().is_some_and(|c| c.text.ends_with(" total")) && row.last().is_some_and(|c| c.text.is_empty())
 }
@@ -541,7 +579,8 @@ pub(crate) fn refresh_bom(d: &mut Drawing) -> Result<Vec<SheetChange>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    longtable::refresh(d, DEFAULT_LAYOUT, BOM_TITLE, None, &|at| bom_table(&rows, at), is_total)
+    let sizes = read_document(d).map_err(other)?.stock_sizes;
+    longtable::refresh(d, DEFAULT_LAYOUT, BOM_TITLE, None, &|at| sized_bom_table(&rows, &sizes, at), is_total)
 }
 
 /// Whether the table titled `title` on `layout` reaches below the sheet's usable area.
@@ -567,7 +606,8 @@ pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Build on a copy and assign it back once: one undo step.
     let mut d = d0.clone();
-    let make = |at| bom_table(&rows, at);
+    let sizes = read_document(&d).map_err(other)?.stock_sizes;
+    let make = |at| sized_bom_table(&rows, &sizes, at);
     let handle = if layout == DEFAULT_LAYOUT {
         let at = match at {
             Some(at) => Some(at),
@@ -586,7 +626,7 @@ pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
         "layout": layout,
         "handle": format!("{:X}", handle.0),
         "rows": rows.iter().map(|r| json!({ "level": r.level, "item": r.item, "count": r.count, "eachMm": r.each_mm, "lengthMm": r.length_mm, "areaM2": r.area_m2, "view": r.view })).collect::<Vec<_>>(),
-        "totals": totals.iter().map(|t| json!({ "level": t.level, "item": t.item, "count": t.count, "eachMm": t.each_mm, "lengthMm": t.length_mm, "areaM2": t.area_m2 })).collect::<Vec<_>>(),
+        "totals": totals.iter().map(|t| json!({ "level": t.level, "item": t.item, "count": t.count, "eachMm": t.each_mm, "lengthMm": t.length_mm, "areaM2": t.area_m2, "order": stocksize::order_json(&sizes, t) })).collect::<Vec<_>>(),
         "message": message,
     }))
 }
