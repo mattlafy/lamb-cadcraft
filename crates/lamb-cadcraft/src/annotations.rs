@@ -41,6 +41,14 @@
 //! command, writing the drawing back only when one changed, so the change lands in the command's own
 //! undo step.
 //!
+//! In a plan the marks give way to each other and to what is drawn (LAMB T833). The view block, room tags,
+//! section symbols, grid bubbles and enlarged areas' boxes stay where they are; then opening marks,
+//! exterior strings, elevation markers, clear and locating dimensions and wall type tags each take the first of their
+//! places clear of all those before them ([`crate::clearance`]). A dimension's number too wide for its
+//! span stands beyond the end of its string or in a second row ([`string_row`]).
+//! Clear means [`CLEAR_MM`] from every text, circle and line and along no line. When no place is clear a mark takes the one that
+//! meets the fewest things, so none is left out. An extension line starts past the texts and circles it would cross.
+//!
 //! The annotation is the same size on paper at any scale (LAMB T644): every length here is its value
 //! at 1:50 and is multiplied by [`k`]`(`[`view_scale`]`)`, and a floor-to-floor dimension carries
 //! that scale as its DIMSCALE override, in the drawing's current dimension style
@@ -54,8 +62,8 @@ use cadcraft_doc::{
 };
 use cadcraft_engine::Session;
 use cadcraft_fonts::{TextFont, text_width};
-use cadcraft_geom::{Bounds2, Vec3};
-use cadcraft_render::{DisplayList, Options};
+use cadcraft_geom::{Bounds2, Vec2, Vec3};
+use cadcraft_render::{DimGeometry, DisplayList, Kind, LineRole as DimLine, Options, dimension_in};
 use lamb_core::derivation::datums::{GridMember, compute_datum_lines_for_view, named_grids};
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
 use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_uz_to_local};
@@ -67,7 +75,9 @@ use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::triangulate::{point_in_loop, polygon_area_signed};
 use lamb_core::model::{AnyView, Id, LineRole, Placement, VerticalIntent, resolve_entity_role};
 
-use crate::bubbles::BUBBLE_BLOCK;
+use crate::autodim::{DimSpan, Place};
+use crate::bubbles::{BUBBLE_BLOCK, BUBBLE_RADIUS_MM};
+use crate::clearance::{Shape, Taken, Turned, first_clear};
 use crate::detailtags::graph_and_sides;
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, area_text, room_tags_and_sides};
@@ -106,6 +116,24 @@ pub const GRID_GAP_MM: f64 = 500.0;
 pub const ELEV_MARK_MM: f64 = 300.0;
 /// The middle of an elevation marker's texts is this far above and below its centre, × its radius.
 const ELEV_TEXT_UP: f64 = 0.35;
+/// Two texts' or circles' boxes in a plan stand at least this far apart where there is room.
+const CLEAR_MM: f64 = 50.0;
+/// An opening's mark that is clear neither side of the opening moves along the wall by half the opening and this.
+const MARK_ASIDE_MM: f64 = 250.0;
+/// A dimension string moves out by this much at a time, to at most [`STRING_REACH_MM`] beyond the
+/// string before it or the wall, and stands at least [`STRING_APART_MM`] beyond the string before it.
+const STRING_STEP_MM: f64 = 100.0;
+const STRING_APART_MM: f64 = 500.0;
+const STRING_REACH_MM: f64 = 4000.0;
+/// An elevation marker moves along its cut line by this much at a time, and at last this far past an end.
+const MARKER_STEP_MM: f64 = 500.0;
+/// A wall type tag moves along its run by this much at a time, never further than [`TAG_REACH_MM`].
+const TAG_STEP_MM: f64 = 400.0;
+const TAG_REACH_MM: f64 = 20_000.0;
+/// How far along what it may move on a dimension inside the building tries after where it is.
+const ALONG: [f64; 9] = [1.0 / 2.0, 2.0 / 3.0, 1.0 / 4.0, 3.0 / 4.0, 1.0 / 8.0, 7.0 / 8.0, 1.0 / 3.0, 3.0 / 8.0, 5.0 / 8.0];
+/// How far a drawn curve may be from the chords it is tested as.
+const CHORD_MM: f64 = 5.0;
 /// Every generated entity's layer inside the block.
 const LAYER: &str = "0";
 /// The linetype of every grid line the block generates ([`Item::CenterLine`]).
@@ -127,8 +155,9 @@ pub(crate) enum Item {
     /// A level label and its height: left-aligned.
     Label(Vec3, String, f64),
     /// A rotated-linear dimension: its two measured points, its rotation in radians, a point on its
-    /// dimension line, and the view scale that is its DIMSCALE.
-    Dim(Vec3, Vec3, f64, Vec3, f64),
+    /// dimension line, the view scale that is its DIMSCALE, and the middle of its number when that is
+    /// not where the style puts it.
+    Dim(Vec3, Vec3, f64, Vec3, f64, Option<Vec3>),
     /// A circle: its centre and radius.
     Circle(Vec3, f64),
 }
@@ -296,7 +325,7 @@ pub(crate) fn item_bounds(font: &TextFont, i: &Item) -> Bounds2 {
         Item::Text(at, s, h) => text(at, s, *h, 1.0, -0.5),
         Item::Narrow(at, s, h, factor) => text(at, s, *h, *factor, -0.5),
         Item::Label(at, s, h) => text(at, s, *h, 1.0, 0.0),
-        Item::Dim(a, b, _, line_at, _) => points(&[*a, *b, *line_at]),
+        Item::Dim(a, b, _, line_at, _, _) => points(&[*a, *b, *line_at]),
         Item::Circle(c, r) => points(&[v(c.x - r, c.y - r), v(c.x + r, c.y + r)]),
     }
 }
@@ -520,13 +549,15 @@ fn wanted(
         if dp.document().auto_dim_elevations.contains(&id) {
             let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
             out.extend(
-                crate::autodim::elevation(d, dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)),
+                crate::autodim::elevation(d, dp, id, k(scale))
+                    .into_iter()
+                    .map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale, None)),
             );
         }
         if dp.document().auto_dim_sections.contains(&id) {
             let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
             out.extend(
-                crate::autodim::section(d, dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)),
+                crate::autodim::section(d, dp, id, k(scale)).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale, None)),
             );
         }
         out.extend(grid_items(d, dp, id, true, k(scale))?);
@@ -536,33 +567,442 @@ fn wanted(
         out.extend(crate::sectionrooms::items(dp, id, scale, rooms, sides));
         return Ok(out);
     }
-    let plan = id;
+    plan_items(dp, id, sheet_of, marks, rooms, tags)
+}
+
+/// Placed plan `plan`'s items, each kind placed clear of what the module doc says comes before it.
+fn plan_items(
+    dp: &DrawingProject,
+    plan: Id,
+    sheet_of: &dyn Fn(Id) -> Option<String>,
+    marks: &[PlanMark],
+    rooms: &[RoomTag],
+    tags: &[WallTag],
+) -> Result<Vec<Item>, String> {
+    let d = dp.drawing();
+    let scale = view_scale(d, dp.document(), plan);
     let f = k(scale);
-    let height = CUT_TEXT_MM * f;
+    let (height, gap) = (CUT_TEXT_MM * f, CLEAR_MM * f);
     let font = text_font(d);
-    let mut out = Vec::new();
-    for c in compute_cut_lines_for_view(dp, plan)? {
+    let cut_lines = compute_cut_lines_for_view(dp, plan)?;
+    // Each cut line's symbol; an elevation's marker is placed after the strings.
+    let mut cuts: Vec<Vec<Item>> = cut_lines
+        .iter()
+        .map(|c| {
+            if is_elevation(dp, c.source_view_id) {
+                return Vec::new();
+            }
+            let sheet = sheet_of(c.source_view_id);
+            cut_symbol(&font, v(c.from.x, c.from.y), v(c.to.x, c.to.y), (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f)
+        })
+        .collect();
+    let room_tags: Vec<Item> = rooms
+        .iter()
+        .filter(|r| r.plan == plan)
+        .flat_map(|r| room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height))
+        .collect();
+    let grids = grid_items(d, dp, plan, false, f)?;
+    let enlarged = enlarged_boxes(d, plan, scale);
+    let mut dims = PlanDims::new(d, &crate::autodim::plan_dims(dp, plan, f), scale);
+
+    let mut taken = Taken::default();
+    if !dims.spans.is_empty() || cuts.iter().any(Vec::is_empty) || marks.iter().any(|m| m.plan == plan) || tags.iter().any(|t| t.plan == plan) {
+        taken.add(&drawn_shape(d, plan));
+        for items in cuts.iter().chain([&room_tags, &grids, &enlarged]) {
+            taken.add(&shape_of(&font, items));
+        }
+    }
+
+    let mut mark_items = Vec::new();
+    for m in marks.iter().filter(|m| m.plan == plan) {
+        let (near, aside) = (MARK_OFFSET_MM * f, m.width / 2.0 + MARK_ASIDE_MM * f);
+        let place = |o: f64, s: f64| {
+            let item = Item::Text(v(m.at.x + m.out.x * o - m.out.y * s, m.at.y + m.out.y * o + m.out.x * s), m.mark.clone(), height);
+            let shape = shape_of(&font, std::slice::from_ref(&item));
+            (item, shape)
+        };
+        // A mark beside an upright wall may need more room than the usual distance leaves it.
+        let reach = place(0.0, 0.0).1.boxes.first().map_or(0.0, |b| b.reach(Vec2::new(m.out.x, m.out.y)));
+        let far = near.max(m.wall_width / 2.0 + reach + 1.5 * gap);
+        let square = [near, far, -near, -far].map(|o| (o, 0.0));
+        let shifted = [near, far, -near, -far].into_iter().flat_map(|o| [(o, aside), (o, -aside)]);
+        let places = square.into_iter().chain(shifted).map(|(o, s)| place(o, s));
+        if let Some((item, shape)) = first_clear(&taken, gap, places) {
+            taken.add(&shape);
+            mark_items.push(item);
+        }
+    }
+
+    dims.place_strings(&mut taken);
+
+    for (c, slot) in cut_lines.iter().zip(&mut cuts).filter(|(c, _)| is_elevation(dp, c.source_view_id)) {
         let sheet = sheet_of(c.source_view_id);
-        if is_elevation(dp, c.source_view_id) {
-            let mid = v((c.from.x + c.to.x) / 2.0, (c.from.y + c.to.y) / 2.0);
-            out.extend(elevation_marker(&font, mid, (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f));
+        let (from, to) = (Vec2::new(c.from.x, c.from.y), Vec2::new(c.to.x, c.to.y));
+        let (mid, along) = (from.mid(to), (to - from).normalized());
+        let marker = |at: Vec2| elevation_marker(&font, at.to3(0.0), (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f);
+        let shape = shape_of(&font, &marker(mid));
+        let (half, past) = (from.dist(to) / 2.0, MARKER_STEP_MM * f);
+        let places = steps_either_way(MARKER_STEP_MM * f, half)
+            .chain([half, -half, half + past, -half - past])
+            .map(|s| (mid + along * s, shape.moved(along * s)));
+        if let Some((at, shape)) = first_clear(&taken, gap, places) {
+            taken.add(&shape);
+            *slot = marker(at);
+        }
+    }
+
+    dims.place_inside(&mut taken);
+
+    let mut tag_symbols = Vec::new();
+    for t in tags.iter().filter(|t| t.plan == plan) {
+        let off = t.half_width + MARK_OFFSET_MM * f;
+        let symbol = |at: Vec2| wall_tag_symbol(at.to3(0.0), &t.mark, height);
+        // The mark keeps clear with the whole of its hexagon.
+        let bounds = symbol(Vec2::ZERO).iter().fold(Bounds2::EMPTY, |b, i| b.union(&item_bounds(&font, i)));
+        let shape = Shape { boxes: Turned::upright(&bounds).into_iter().collect(), lines: Vec::new() };
+        let places = [off, -off].into_iter().flat_map(|off| steps_either_way(TAG_STEP_MM * f, TAG_REACH_MM * f).map(move |s| (off, s))).filter_map(
+            |(off, s)| {
+                let (p, inward) = t.along(s)?;
+                let at = Vec2::new(p.x + inward.x * off, p.y + inward.y * off);
+                Some((at, shape.moved(at)))
+            },
+        );
+        if let Some((at, shape)) = first_clear(&taken, gap, places) {
+            taken.add(&shape);
+            tag_symbols.extend(symbol(at));
+        }
+    }
+
+    let mut out: Vec<Item> = cuts.into_iter().flatten().collect();
+    for part in [mark_items, tag_symbols, room_tags, dims.items(&taken), grids, enlarged] {
+        out.extend(part);
+    }
+    Ok(out)
+}
+
+/// `0`, then `step` one way and the other, `2 * step` one way and the other, no further than `reach`.
+fn steps_either_way(step: f64, reach: f64) -> impl Iterator<Item = f64> {
+    let n = if step > 0.0 { (reach / step + 1e-9).floor().max(0.0) as i32 } else { 0 };
+    std::iter::once(0.0).chain((1..=n).flat_map(move |i| [f64::from(i) * step, f64::from(-i) * step]))
+}
+
+/// What `items` cover, a dimension left out: a box per text and circle, and the lines.
+fn shape_of(font: &TextFont, items: &[Item]) -> Shape {
+    let mut out = Shape::default();
+    for i in items {
+        match i {
+            Item::Line(a, b) | Item::CenterLine(a, b) => out.lines.push((a.xy(), b.xy())),
+            Item::Text(..) | Item::Narrow(..) | Item::Label(..) => out.boxes.extend(Turned::upright(&item_bounds(font, i))),
+            Item::Circle(c, r) => out.boxes.push(Turned::circle(c.xy(), *r)),
+            Item::Dim(..) => {}
+        }
+    }
+    out
+}
+
+/// What dimension geometry `g` covers: its number, turned as it is, and its dimension line and arrows. Its extension
+/// lines may cross anything.
+fn dim_shape(g: &DimGeometry) -> Shape {
+    let ink = g.text.iter().flatten().chain(g.text_glyphs.iter().flatten().flatten()).copied();
+    let drawn = g.lines.iter().zip(&g.line_roles).filter(|(_, role)| **role == DimLine::Dim);
+    Shape { boxes: Turned::round(ink, g.text_angle).into_iter().collect(), lines: drawn.flat_map(|(l, _)| pieces(l)).collect() }
+}
+
+/// The straight pieces of a run of points.
+fn pieces(points: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
+    points.iter().copied().zip(points.iter().copied().skip(1))
+}
+
+/// The box round single-line text `t`, turned as it is; `None` for one stretched between two points.
+fn text_box(d: &Drawing, t: &Text) -> Option<Turned> {
+    let font = cadcraft_render::style_font(&d.text_style(&t.style).cloned().unwrap_or_default());
+    let (w, h) = (text_width(&font, &t.value, t.height, t.width_factor), t.height);
+    let start = match t.halign {
+        HAlign::Left => 0.0,
+        HAlign::Center | HAlign::Middle => -0.5,
+        HAlign::Right => -1.0,
+        HAlign::Aligned | HAlign::Fit => return None,
+    };
+    // A bottom-justified text's baseline is a third of its height above its point.
+    let foot = match (t.halign, t.valign) {
+        (HAlign::Middle, _) | (_, VAlign::Middle) => -0.5,
+        (_, VAlign::Baseline) => 0.0,
+        (_, VAlign::Bottom) => 1.0 / 3.0,
+        (_, VAlign::Top) => -1.0,
+    };
+    let at = if t.halign == HAlign::Left && t.valign == VAlign::Baseline { t.insert } else { t.align_pt.unwrap_or(t.insert) };
+    let axis = Vec2::from_angle(t.rotation);
+    let middle = at.xy() + axis * ((start + 0.5) * w) + axis.perp() * ((foot + 0.5) * h);
+    (w > 0.0).then_some(Turned { middle, axis, half: Vec2::new(w / 2.0, h / 2.0) })
+}
+
+/// What is drawn in view `id`'s own block: a box round each text and detail bubble, and every line, curves as
+/// chords. Hatches, fills, points and images are left out.
+fn drawn_shape(d: &Drawing, id: Id) -> Shape {
+    let mut out = Shape::default();
+    let mut cache = BlockBoundsCache::default();
+    let (mut lines, mut notes): (Vec<&Entity>, Vec<&Entity>) = (Vec::new(), Vec::new());
+    let block = d.block(&view_block_name(id));
+    for e in block.into_iter().flat_map(|b| b.entities.iter()).filter(|e| d.in_extents(e)) {
+        match &e.kind {
+            EntityKind::Text(t) => {
+                out.boxes.extend(text_box(d, t).or_else(|| Turned::upright(&extent_bounds_cached(d, e, &mut cache))));
+            }
+            EntityKind::MText(_) | EntityKind::Table(_) | EntityKind::Tolerance(_) => {
+                out.boxes.extend(Turned::upright(&extent_bounds_cached(d, e, &mut cache)));
+            }
+            EntityKind::Dimension(dm) => out.add(dim_shape(&dimension_in(d, dm))),
+            EntityKind::Insert(i) => {
+                out.boxes.extend(i.attribs.iter().filter(|a| !a.invisible).filter_map(|a| text_box(d, &a.text)));
+                if i.block.eq_ignore_ascii_case(BUBBLE_BLOCK) {
+                    out.boxes.push(Turned::circle(i.insert.xy(), BUBBLE_RADIUS_MM * i.scale.x.abs()));
+                } else {
+                    lines.push(e);
+                }
+            }
+            EntityKind::MLeader(_) => notes.push(e),
+            EntityKind::Hatch(_)
+            | EntityKind::Solid(_)
+            | EntityKind::Trace(_)
+            | EntityKind::Point(_)
+            | EntityKind::Image(_)
+            | EntityKind::Wipeout(_)
+            | EntityKind::Viewport(_)
+            | EntityKind::Ray(_)
+            | EntityKind::XLine(_) => {}
+            _ => lines.push(e),
+        }
+    }
+    let opts = Options { tolerance: CHORD_MM, linetypes: false, fill: false, text: false, ..Options::default() };
+    // A multileader's text is part of it, so it is drawn: its glyphs are boxes when filled and lines when not.
+    let written = Options { fill: true, text: true, ..opts.clone() };
+    for (entities, opts) in [(lines, opts), (notes, written)] {
+        if entities.is_empty() {
             continue;
         }
-        out.extend(cut_symbol(&font, v(c.from.x, c.from.y), v(c.to.x, c.to.y), (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f));
+        let list = cadcraft_render::build_entities(d, entities, &opts);
+        for p in &list.prims {
+            let range = p.start as usize..p.start as usize + p.len as usize;
+            match p.kind {
+                Kind::Polyline => out.lines.extend(list.verts.get(range).into_iter().flat_map(pieces)),
+                Kind::Tris => {
+                    let round = Bounds2::from_points(list.tris.get(range).into_iter().flatten().copied());
+                    out.boxes.extend(Turned::upright(&round));
+                }
+                _ => {}
+            }
+        }
     }
-    for m in marks.iter().filter(|m| m.plan == plan) {
-        let off = MARK_OFFSET_MM * f;
-        out.push(Item::Text(v(m.at.x + m.out.x * off, m.at.y + m.out.y * off), m.mark.clone(), height));
+    out
+}
+
+/// One of a plan's strings of dimensions: which of its spans, its numbers that are not where the style puts them,
+/// and what it covers, at the place its spans give.
+struct Row {
+    spans: std::ops::Range<usize>,
+    numbers: Vec<Option<Vec2>>,
+    shape: Shape,
+}
+
+/// Where a number too wide for a span at the end of its string goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    Beyond,
+    SecondRow,
+}
+
+/// A string's spans with each number too wide for its own (its length less two arrows) moved: at an end of
+/// the string, when `ends` is [`Ends::Beyond`], past that end in line with the others; else into a second row one and a half text heights
+/// further from the line, on the outside, centred on its span or the least along that clears the numbers
+/// already there. A number that fits stands `along` its span, half way being where the style puts it. `spans` starts
+/// at `first` of the plan's.
+fn string_row(d: &Drawing, style: &str, first: usize, spans: &[DimSpan], scale: f64, ends: Ends, along: f64) -> Row {
+    let set = d.dim_style(style).cloned().unwrap_or_default();
+    let (arrow, gap) = (set.arrow_size * scale, (set.text_gap * scale).max(1.5 * CLEAR_MM * k(scale)));
+    let at = |p: Point2| v(p.x, p.y);
+    let dim = |s: &DimSpan, number: Option<Vec2>| {
+        dimension_in(d, &rotated_dim(at(s.a), at(s.b), s.rotation, at(s.line_at), scale, style, number.map(|n| n.to3(0.0))))
+    };
+    let mut order: Vec<(f64, f64, usize)> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let u = Vec2::from_angle(s.rotation);
+            let (a, b) = (at(s.a).xy().dot(u), at(s.b).xy().dot(u));
+            (a.min(b), a.max(b), i)
+        })
+        .collect();
+    order.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let last = order.len().saturating_sub(1);
+    let mut numbers = vec![None; spans.len()];
+    let mut shape = Shape::default();
+    let mut second: Vec<(f64, f64)> = Vec::new();
+    for (n, (lo, hi, i)) in order.iter().copied().enumerate() {
+        let Some(s) = spans.get(i) else { continue };
+        let g = dim(s, None);
+        let here = dim_shape(&g);
+        let (u, across) = (Vec2::from_angle(s.rotation), Vec2::from_angle(s.rotation).perp());
+        let mid = (lo + hi) / 2.0;
+        let half = here.boxes.first().map_or(0.0, |b| b.reach(u));
+        let wide = half > 0.0 && (2.0 * half > hi - lo - 2.0 * arrow || (g.text_pos.dot(u) - mid).abs() > half.min(hi - lo) / 2.0);
+        let line = at(s.line_at).xy().dot(across);
+        let lift = g.text_pos.dot(across) - line;
+        let play = (hi - lo) / 2.0 - arrow - half;
+        if !wide && (along == 0.5 || half == 0.0 || play < CLEAR_MM * k(scale)) {
+            shape.add(here);
+            continue;
+        }
+        let beyond = ends == Ends::Beyond;
+        let (along, lift) = if !wide {
+            (mid + ((along - 0.5) * (hi - lo)).clamp(-play, play), lift)
+        } else if beyond && n == last {
+            (hi + gap + half, lift)
+        } else if beyond && n == 0 {
+            (lo - gap - half, lift)
+        } else {
+            let out = match s.place {
+                Place::Out { out, .. } => at(out).xy().dot(across),
+                _ => lift,
+            };
+            let side = if out < 0.0 { -1.0 } else { 1.0 };
+            // A number on the wall's side of its line goes over to the other side.
+            let lift = if lift * side < 0.0 { -lift } else { lift + side * 1.5 * g.text_height };
+            let apart = half + CLEAR_MM * k(scale);
+            let clears = |c: &f64| second.iter().all(|(a, b)| c + apart <= a + 1e-6 || c - apart >= b - 1e-6);
+            let places = second.iter().flat_map(|(a, b)| [a - apart, b + apart]).chain([mid]).filter(clears);
+            let along = places.min_by(|a, b| (a - mid).abs().total_cmp(&(b - mid).abs())).unwrap_or(mid);
+            second.push((along - half, along + half));
+            (along, lift)
+        };
+        let number = u * along + across * (line + lift);
+        shape.add(dim_shape(&dim(s, Some(number))));
+        if let Some(slot) = numbers.get_mut(i) {
+            *slot = Some(number);
+        }
     }
-    out.extend(tag_items(tags, plan, f));
-    for r in rooms.iter().filter(|r| r.plan == plan) {
-        out.extend(room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height));
+    Row { spans: first..first + spans.len(), numbers, shape }
+}
+
+/// A plan's generated dimensions while they are placed: every span and, per string, how it stands.
+struct PlanDims<'a> {
+    d: &'a Drawing,
+    style: String,
+    scale: f64,
+    spans: Vec<DimSpan>,
+    /// Per span, how far it moves and the middle of its number, before the move.
+    placed: Vec<(Vec2, Option<Vec2>)>,
+}
+
+impl<'a> PlanDims<'a> {
+    fn new(d: &'a Drawing, dims: &[(crate::autodim::Kind, DimSpan)], scale: f64) -> PlanDims<'a> {
+        let spans: Vec<DimSpan> = dims.iter().map(|(_, s)| *s).collect();
+        PlanDims { d, style: current_dim_style(d), scale, placed: vec![(Vec2::ZERO, None); spans.len()], spans }
     }
-    let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-    out.extend(crate::autodim::plan_dims(dp, plan, f).into_iter().map(|(_, d)| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
-    out.extend(grid_items(d, dp, plan, false, f)?);
-    out.extend(enlarged_boxes(d, id, scale));
-    Ok(out)
+
+    /// The strings whose first span is one of `kind`.
+    fn rows(&self, ends: Ends, along: f64, kind: impl Fn(&Place) -> bool) -> Vec<Row> {
+        let mut first = 0;
+        let mut out = Vec::new();
+        for spans in self.spans.chunk_by(|a, b| a.string == b.string) {
+            if spans.first().is_some_and(|s| kind(&s.place)) {
+                out.push(string_row(self.d, &self.style, first, spans, self.scale, ends, along));
+            }
+            first += spans.len();
+        }
+        out
+    }
+
+    fn put(&mut self, row: &Row, by: Vec2) {
+        for (slot, number) in self.placed.iter_mut().skip(row.spans.start).zip(&row.numbers) {
+            *slot = (by, *number);
+        }
+    }
+
+    /// Places the strings beside walls, after those that stay: each stack from its wall outward, a string at least
+    /// [`STRING_APART_MM`] beyond the one before it.
+    fn place_strings(&mut self, taken: &mut Taken) {
+        let f = k(self.scale);
+        for row in self.rows(Ends::Beyond, 0.5, |p| matches!(p, Place::Stay)) {
+            taken.add(&row.shape);
+            self.put(&row, Vec2::ZERO);
+        }
+        let mut stacks: Vec<(usize, Vec<(u8, f64, Vec2, bool, Row)>)> = Vec::new();
+        for row in self.rows(Ends::Beyond, 0.5, |p| matches!(p, Place::Out { .. })) {
+            let Some(Place::Out { out, off, stack, rank, carried }) = self.spans.get(row.spans.start).map(|s| s.place) else { continue };
+            let one = (rank, off, Vec2::new(out.x, out.y), carried, row);
+            match stacks.iter_mut().find(|s| s.0 == stack) {
+                Some(s) => s.1.push(one),
+                None => stacks.push((stack, vec![one])),
+            }
+        }
+        for (_, mut strings) in stacks {
+            strings.sort_by_key(|s| s.0);
+            let mut before: Option<f64> = None;
+            for (_, off, out, carried, row) in strings {
+                let from = before.map_or(crate::autodim::INNER_STRING_MM * f, |b| b + STRING_APART_MM * f);
+                let reach = before.unwrap_or(0.0) + STRING_REACH_MM * f;
+                let step = STRING_STEP_MM * f;
+                let n = ((reach - from) / step + 1e-9).floor().max(0.0) as u32;
+                // A wall's own string first where it stood alone.
+                let own = (!carried && off >= from - 1e-6).then_some(off);
+                let places = own.into_iter().chain((0..=n).map(|i| from + f64::from(i) * step)).map(|p| (p, row.shape.moved(out * (p - off))));
+                if let Some((p, shape)) = first_clear(taken, CLEAR_MM * f, places) {
+                    taken.add(&shape);
+                    self.put(&row, out * (p - off));
+                    before = Some(p);
+                }
+            }
+        }
+    }
+
+    /// Places the clear and locating dimensions along the walls they run between. A number too wide at the end
+    /// of one tries both beyond the end and the second row, since a wall is usually there; when no place is clear, a
+    /// number that fits tries a third and two thirds along its span, since a line square to it may cross them all.
+    fn place_inside(&mut self, taken: &mut Taken) {
+        let inside = |p: &Place| matches!(p, Place::Along { .. });
+        let variants: Vec<Vec<Row>> = [0.5, 1.0 / 3.0, 2.0 / 3.0]
+            .into_iter()
+            .flat_map(|along| [Ends::Beyond, Ends::SecondRow].map(|ends| self.rows(ends, along, inside)))
+            .collect();
+        for n in 0..variants.first().map_or(0, Vec::len) {
+            let mut rows: Vec<&Row> = Vec::new();
+            for r in variants.iter().filter_map(|v| v.get(n)) {
+                if !rows.iter().any(|q| q.numbers == r.numbers) {
+                    rows.push(r);
+                }
+            }
+            let start = rows.first().and_then(|r| self.spans.get(r.spans.start));
+            let Some(Place::Along { run, at }) = start.map(|s| s.place) else { continue };
+            let run = Vec2::new(run.x, run.y);
+            let places = rows.iter().flat_map(|r| {
+                std::iter::once(at).chain(ALONG).map(move |t| {
+                    let by = run * (t - at);
+                    ((by, *r), r.shape.moved(by))
+                })
+            });
+            if let Some(((by, r), shape)) = first_clear(taken, CLEAR_MM * k(self.scale), places) {
+                taken.add(&shape);
+                self.put(r, by);
+            }
+        }
+    }
+
+    /// The dimensions where they were placed. An extension line that would cross one of the boxes `taken` starts
+    /// past the last of them: the measured point moves square to the dimension, which measures the same.
+    fn items(&self, taken: &Taken) -> Vec<Item> {
+        let gap = CLEAR_MM * k(self.scale);
+        let one = |(s, (by, number)): (&DimSpan, &(Vec2, Option<Vec2>))| {
+            let at = |p: Point2| v(p.x + by.x, p.y + by.y);
+            let measured = |p: Point2| {
+                let Place::Out { out, carried: false, .. } = s.place else { return at(p) };
+                let (from, out) = (Vec2::new(p.x, p.y), Vec2::new(out.x, out.y));
+                let foot = from + out * (at(s.line_at).xy() - from).dot(out);
+                from.lerp(foot, taken.past(from, foot, gap)).to3(0.0)
+            };
+            Item::Dim(measured(s.a), measured(s.b), s.rotation, at(s.line_at), self.scale, number.map(|n| (n + *by).to3(0.0)))
+        };
+        self.spans.iter().zip(&self.placed).map(one).collect()
+    }
 }
 
 /// `true` when view `id` is an elevation.
@@ -643,7 +1083,7 @@ fn level_lines(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<Item
     for w in zs.windows(2) {
         if w[1] - w[0] > TOLERANCE.coincidence_mm {
             let (a, b) = (v(end, y_of(w[0])), v(end, y_of(w[1])));
-            out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, dim_line_pt(b, scale), scale));
+            out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, dim_line_pt(b, scale), scale, None));
             spans += 1;
         }
     }
@@ -654,11 +1094,11 @@ fn level_lines(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<Item
     let top = if up > 0.0 { ext.max.y } else { ext.min.y };
     if (top - y_hi) * up > TOLERANCE.coincidence_mm {
         let (a, b) = (v(end, y_hi), v(end, top));
-        out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, dim_line_pt(b, scale), scale));
+        out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, dim_line_pt(b, scale), scale, None));
         spans += 1;
         if spans >= 2 {
             let (a, b) = (v(end, y_lo), v(end, top));
-            out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, overall_line_pt(b, scale), scale));
+            out.push(Item::Dim(a, b, std::f64::consts::FRAC_PI_2, overall_line_pt(b, scale), scale, None));
         }
     }
     out
@@ -718,7 +1158,9 @@ fn entity_in(i: &Item, dim_style: &str) -> EntityKind {
         Item::Text(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Center)),
         Item::Narrow(at, s, h, factor) => EntityKind::Text(Text { width_factor: *factor, ..text(*at, s, *h, HAlign::Center) }),
         Item::Label(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Left)),
-        Item::Dim(a, b, rotation, line_at, scale) => EntityKind::Dimension(rotated_dim(*a, *b, *rotation, *line_at, *scale, dim_style)),
+        Item::Dim(a, b, rotation, line_at, scale, number) => {
+            EntityKind::Dimension(rotated_dim(*a, *b, *rotation, *line_at, *scale, dim_style, *number))
+        }
         Item::Circle(center, radius) => EntityKind::Circle(Circle { center: *center, radius: *radius }),
     }
 }
@@ -739,14 +1181,15 @@ fn overall_line_pt(b: Vec3, scale: f64) -> Vec3 {
 /// A linear dimension from `a` to `b` at `rotation` and 1:`scale`, as DIMLINEAR draws one: `defpt`
 /// the point `line_at` on the dimension line, measured text, style `style` with DIMSCALE overridden
 /// to `scale` and DIMDEC to 0 (whole millimetres), never associative.
-fn rotated_dim(a: Vec3, b: Vec3, rotation: f64, line_at: Vec3, scale: f64, style: &str) -> Dimension {
+/// Its number's middle is `number`, or where the style puts it.
+fn rotated_dim(a: Vec3, b: Vec3, rotation: f64, line_at: Vec3, scale: f64, style: &str, number: Option<Vec3>) -> Dimension {
     let mut overrides = serde_json::Map::new();
     overrides.insert("scale".to_owned(), serde_json::json!(scale));
     overrides.insert("decimals".to_owned(), serde_json::json!(0));
     Dimension {
         kind: DimKind::Linear { rotation },
         defpt: line_at,
-        text_mid: Vec3::ZERO,
+        text_mid: number.unwrap_or(Vec3::ZERO),
         p13: a,
         p14: b,
         p15: Vec3::ZERO,
@@ -755,7 +1198,7 @@ fn rotated_dim(a: Vec3, b: Vec3, rotation: f64, line_at: Vec3, scale: f64, style
         style: style.into(),
         measurement: 0.0,
         text_rotation: 0.0,
-        user_text_pos: false,
+        user_text_pos: number.is_some(),
         block: None,
         insertion_point: Vec3::ZERO,
         overrides,
@@ -787,7 +1230,7 @@ fn is_grid_linetype(e: &Entity) -> bool {
 /// `true` when `block` holds exactly `want`, in order: each on layer `0`, LINE ends, TEXT
 /// alignment points and DIMENSION points within [`TOLERANCE`]`.coincidence_mm`, the same text
 /// strings, heights and width factors, and every dimension at the wanted rotation and line with measured text,
-/// style `dim_style`, the wanted DIMSCALE and no decimals.
+/// style `dim_style`, the wanted DIMSCALE, no decimals and its number where wanted.
 fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
     block.entities.len() == want.len()
         && block.entities.iter().zip(want).all(|(e, w)| {
@@ -814,7 +1257,7 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
                     (EntityKind::Text(t), Item::Label(at, s, h)) => {
                         t.halign == HAlign::Left && near(t.align_pt.unwrap_or(t.insert), *at) && t.value == *s && same_size(t.height, *h)
                     }
-                    (EntityKind::Dimension(dm), Item::Dim(a, b, rotation, line_at, scale)) => {
+                    (EntityKind::Dimension(dm), Item::Dim(a, b, rotation, line_at, scale, number)) => {
                         let set = DimStyle::default().with_overrides(&dm.overrides);
                         same_dim_line(dm, *rotation, *line_at)
                             && near(dm.p13, *a)
@@ -823,6 +1266,8 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
                             && dm.style.eq_ignore_ascii_case(dim_style)
                             && same_size(set.scale, *scale)
                             && set.decimals == 0
+                            && dm.user_text_pos == number.is_some()
+                            && number.is_none_or(|n| near(dm.text_mid, n))
                     }
                     (EntityKind::Circle(c), Item::Circle(at, r)) => near(c.center, *at) && same_size(c.radius, *r),
                     _ => false,
@@ -945,9 +1390,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::overlays::lamb_overlay;
     use crate::schema::read_document;
-    use cadcraft_geom::Vec2;
-    use cadcraft_render::{Kind, build_plot};
-    use serde_json::json;
+    use cadcraft_render::build_plot;
+    use serde_json::{Value, json};
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
     type T<X> = std::result::Result<X, Box<dyn std::error::Error>>;
@@ -995,7 +1439,7 @@ pub(crate) mod tests {
                     EntityKind::Text(t) => Ok(Item::Text(t.align_pt.unwrap_or(t.insert), t.value.clone(), t.height)),
                     EntityKind::Dimension(dm) if is_vertical(&dm.kind) => {
                         let scale = DimStyle::default().with_overrides(&dm.overrides).scale;
-                        Ok(Item::Dim(dm.p13, dm.p14, std::f64::consts::FRAC_PI_2, dm.defpt, scale))
+                        Ok(Item::Dim(dm.p13, dm.p14, std::f64::consts::FRAC_PI_2, dm.defpt, scale, dm.user_text_pos.then_some(dm.text_mid)))
                     }
                     _ => Err("unexpected kind".into()),
                 }
@@ -2453,6 +2897,276 @@ pub(crate) mod tests {
         s.execute("editview", &json!({ "viewId": ground.0 }))?;
         walled(&mut s, 0.0, 0.0, 8000.0, 5000.0)?;
         assert_eq!(width(&s)?, [8000]);
+        Ok(())
+    }
+
+    /// The texts of the plan's annotation block and where each stands.
+    fn texts_at(s: &Session, plan: Id) -> T<Vec<(String, f64, f64)>> {
+        let block = block_of(s, plan).ok_or("no block")?;
+        let texts = block.entities.iter().filter_map(|e| if let EntityKind::Text(t) = &e.kind { Some(t) } else { None });
+        Ok(texts.map(|t| (t.value.clone(), t.align_pt.unwrap_or(t.insert).x, t.align_pt.unwrap_or(t.insert).y)).collect())
+    }
+
+    /// Every kind of plan dimension and the wall type tags on, on `plan`.
+    fn everything_on(s: &mut Session, plan: Id) -> R {
+        for p in [json!({}), json!({ "interior": true }), json!({ "locate": true }), json!({ "grid": true })] {
+            let mut p = p;
+            p["view"] = json!(plan.0);
+            s.execute("autodim", &p)?;
+        }
+        s.execute("walltags", &json!({ "viewId": plan.0 }))?;
+        Ok(())
+    }
+
+    /// `tools/print-review.mjs`'s ground floor with all that p03 shows: the walls, openings and grids of
+    /// `autodim`'s house, the stair and a door's swing, three rooms, four detail tags, four elevation and two section lines.
+    fn dressed_house() -> T<(Session, Id)> {
+        let (mut s, plan) = crate::autodim::tests::house()?;
+        let id = |r: &Value| r["viewId"].as_u64().map(Id).ok_or("no id");
+        s.execute("layer.new", &json!({ "name": "STAIR", "current": true }))?;
+        s.execute("layerrole", &json!({ "layer": "STAIR", "role": "seen" }))?;
+        for i in 0..15 {
+            let x = 1500 + i * 255;
+            s.execute("line", &json!({ "points": [[x, 6100], [x, 7017]] }))?;
+        }
+        s.execute("line", &json!({ "points": [[1500, 6100], [5070, 6100]] }))?;
+        s.execute("line", &json!({ "points": [[1700, 6550], [4900, 6550]] }))?;
+        s.execute("text", &json!({ "at": [2700, 6620], "text": "UP 15R" }))?;
+        s.execute("arc", &json!({ "center": [9508.5, 4800], "radius": 900, "start": 0, "end": 90 }))?;
+        s.execute("line", &json!({ "points": [[9508.5, 4800], [10408.5, 4800]] }))?;
+        for (name, x, y) in [("Living Room", 2700, 4300), ("Office", 7000, 2500), ("Kitchen", 7900, 5600)] {
+            s.execute("room", &json!({ "viewId": plan.0, "at": { "x": x, "y": y }, "name": name }))?;
+        }
+        let mut details = Vec::new();
+        for (name, width) in [("W1 Exterior Wall", 183.0), ("P1 Partition", 115.0), ("C1 Corner", 0.0), ("J1 Jamb", 0.0)] {
+            let detail = id(&s.execute("newdetail", &json!({ "name": name, "cutDirection": "plan" }))?)?;
+            details.push(detail);
+            if width > 0.0 {
+                s.execute("editview", &json!({ "viewId": detail.0 }))?;
+                s.execute("layer.current", &json!({ "name": "0" }))?;
+                let r = s.execute("line", &json!({ "points": [[0, 0], [1000, 0]] }))?;
+                let line = r["handles"][0].as_str().or(r["handle"].as_str()).ok_or("no line")?.to_owned();
+                s.execute("detailref", &json!({ "handle": line, "kind": "exterior_face" }))?;
+                s.execute("layer.current", &json!({ "name": "WALL-EXT" }))?;
+                s.execute("line", &json!({ "points": [[0, 0], [1000, 0]] }))?;
+                s.execute("line", &json!({ "points": [[0, width], [1000, width]] }))?;
+            }
+        }
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.new", &json!({ "name": "TAGS", "current": true }))?;
+        s.execute("layerrole", &json!({ "layer": "TAGS", "role": "annotation" }))?;
+        let tags =
+            [((4300, 0), (4300, -900), false), ((5400, 3000), (4700, 3000), false), ((0, 0), (-700, -700), true), ((3000, 30), (2100, -900), true)];
+        for (detail, (tip, bubble, corner)) in details.iter().zip(tags) {
+            let at = |p: (i32, i32)| json!({ "x": p.0, "y": p.1 });
+            s.execute("detailtag", &json!({ "detailViewId": detail.0, "corner": corner, "tip": at(tip), "bubble": at(bubble) }))?;
+        }
+        let mut cut = |command: &str, name: &str, a: [i32; 2], b: [i32; 2]| {
+            let at = |p: [i32; 2]| json!({ "x": p[0], "y": p[1] });
+            s.execute(command, &json!({ "name": name, "inferLines": false, "hostViewId": plan.0, "cutFrom": at(a), "cutTo": at(b) })).map(|_| ())
+        };
+        cut("newelevationline", "South Elevation", [-1000, -1500], [10600, -1500])?;
+        cut("newelevationline", "East Elevation", [11100, -1000], [11100, 8200])?;
+        cut("newelevationline", "North Elevation", [10600, 8700], [-1000, 8700])?;
+        cut("newelevationline", "West Elevation", [-1500, 8200], [-1500, -1000])?;
+        cut("newsectionline", "Section A-A", [2100, -1000], [2100, 8200])?;
+        cut("newsectionline", "Section B-B", [-1000, 1900], [10600, 1900])?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        Ok((s, plan))
+    }
+
+    /// Every place a generated text or circle of `view` meets another or a placed one, or one of its dimension
+    /// lines crosses a text or circle, or a drawn line a generated text. Read from the blocks as they are drawn.
+    fn clashes(s: &Session, view: Id) -> T<Vec<String>> {
+        let d = s.doc()?;
+        let of =
+            |name: String| -> Vec<EntityKind> { d.block(&name).map(|b| b.entities.iter().map(|e| e.kind.clone()).collect()).unwrap_or_default() };
+        let (generated, placed) = (of(annotation_block_name(view)), of(view_block_name(view)));
+        let boxes = |kinds: &[EntityKind]| {
+            let (texts, _, circles) = drawn(d, kinds);
+            let circle = |(c, r): (Vec2, f64)| ("circle".to_owned(), Bounds2::from_points([c - Vec2::new(r, r), c + Vec2::new(r, r)]));
+            texts.into_iter().chain(circles.into_iter().map(circle)).collect::<Vec<_>>()
+        };
+        let (ours, theirs) = (boxes(&generated), boxes(&placed));
+        let meet = |a: &Bounds2, b: &Bounds2| a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y;
+        let own = |(s, a): &(String, Bounds2), (t, b): &(String, Bounds2)| {
+            // A symbol's own text in its own circle.
+            t == "circle" && s != "dimension" && b.contains_box(a) && (a.center().x - b.center().x).abs() < 1.0
+        };
+        let mut out = Vec::new();
+        for (i, a) in ours.iter().enumerate() {
+            for b in ours.iter().skip(i + 1).chain(&theirs) {
+                if meet(&a.1.expand(-1e-6), &b.1) && !own(a, b) && !own(b, a) {
+                    out.push(format!("{} {:?} meets {} {:?}", a.0, a.1.center(), b.0, b.1.center()));
+                }
+            }
+        }
+        let mut dim_lines = Vec::new();
+        for k in &generated {
+            if let EntityKind::Dimension(dm) = k {
+                let g = dimension_in(d, dm);
+                let lines = g.lines.iter().zip(&g.line_roles).filter(|(_, r)| **r == DimLine::Dim);
+                dim_lines.extend(lines.flat_map(|(l, _)| l.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()));
+            }
+        }
+        for (t, b) in ours.iter().chain(&theirs) {
+            let b = b.expand(-1e-6);
+            out.extend(dim_lines.iter().filter(|(p, q)| crosses(&b, *p, *q)).map(|(p, q)| format!("dimension line {p:?} {q:?} crosses {t}")));
+        }
+        for k in &placed {
+            let EntityKind::Line(l) = k else { continue };
+            let through = ours.iter().filter(|(t, b)| t != "circle" && crosses(&b.expand(-1e-6), l.a.xy(), l.b.xy()));
+            out.extend(through.map(|(t, b)| format!("{:?} {:?} crosses {t} {:?}", l.a, l.b, b.center())));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn a_dressed_plans_marks_stand_clear_of_each_other_and_of_what_is_drawn() -> R {
+        let (mut s, plan) = dressed_house()?;
+        let view = |s: &Session| -> T<Vec<EntityKind>> {
+            Ok(s.doc()?.block(&view_block_name(plan)).ok_or("no block")?.entities.iter().map(|e| e.kind.clone()).collect())
+        };
+        let kept = ["Living Room", "Office", "Kitchen", "A", "B", "1", "2", "3"];
+        let placed =
+            |s: &Session| -> T<Vec<(String, f64, f64)>> { Ok(texts_at(s, plan)?.into_iter().filter(|t| kept.contains(&t.0.as_str())).collect()) };
+        let (drawn_before, placed_before) = (view(&s)?, placed(&s)?);
+        assert!(placed_before.len() >= 3 + 4 + 10, "{placed_before:?}");
+        everything_on(&mut s, plan)?;
+        let tags = texts_at(&s, plan)?.iter().filter(|t| t.0 == "W1" || t.0 == "W2").count();
+        assert!(tags >= 3, "the walls are tagged: {tags}");
+        assert_eq!(clashes(&s, plan)?, Vec::<String>::new());
+        assert_eq!(view(&s)?, drawn_before);
+        assert_eq!(placed(&s)?, placed_before);
+
+        assert!(settled(s.doc()?)?, "a second pass changes nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "nor after a round trip");
+        Ok(())
+    }
+
+    /// A string of spans between `stations` along x at y 0, `out` up or down.
+    fn string_of(stations: &[f64], up: bool) -> Vec<DimSpan> {
+        let out = Point2 { x: 0.0, y: if up { 1.0 } else { -1.0 } };
+        let place = Place::Out { out, off: 800.0, stack: 0, rank: 0, carried: false };
+        let at = |x: f64, y: f64| Point2 { x, y };
+        let span = |w: &[f64]| DimSpan { a: at(w[0], 0.0), b: at(w[1], 0.0), rotation: 0.0, line_at: at(w[1], 800.0 * out.y), string: 0, place };
+        stations.windows(2).map(span).collect()
+    }
+
+    #[test]
+    fn a_number_too_wide_for_its_span_goes_past_the_strings_end_or_to_a_second_row() -> R {
+        let (s, _) = crate::autodim::tests::placed()?;
+        let d = s.doc()?;
+        let style = current_dim_style(d);
+        for up in [true, false] {
+            // 1085, 115 and 5400; two narrow neighbours; an end of 100.
+            for stations in [vec![0.0, 1085.0, 1200.0, 6600.0], vec![0.0, 2000.0, 2115.0, 2230.0, 5000.0], vec![0.0, 1000.0, 1100.0]] {
+                let spans = string_of(&stations, up);
+                let row = string_row(d, &style, 0, &spans, 50.0, Ends::Beyond, 0.5);
+                assert_eq!(row.shape.boxes.len(), spans.len());
+                for (i, a) in row.shape.boxes.iter().enumerate() {
+                    assert!(row.shape.boxes.iter().skip(i + 1).all(|b| !a.meets(b, 0.0)), "{stations:?}: {:?}", row.shape.boxes);
+                    assert!(row.shape.lines.iter().all(|(p, q)| !a.crossed(*p, *q, 0.0)), "{stations:?} up {up}: {:?}", row.shape);
+                }
+                let moved: Vec<bool> = row.numbers.iter().map(Option::is_some).collect();
+                let narrow: Vec<bool> = stations.windows(2).map(|w| w[1] - w[0] < 200.0).collect();
+                assert_eq!(moved, narrow, "only a number that does not fit moves");
+                if stations.len() == 3 {
+                    let (end, first) = (row.shape.boxes[1], row.shape.boxes[0]);
+                    assert!(end.middle.x - end.half.x > 1100.0, "past the end: {end:?}");
+                    assert!((end.middle.y - first.middle.y).abs() < 1.0, "in line: {end:?} {first:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_with_nothing_in_the_way_is_laid_out_as_each_mark_first_stands() -> R {
+        let (mut s, plan) = crate::autodim::tests::placed()?;
+        crate::autodim::tests::outline(
+            &mut s,
+            &["WALL-EXT"],
+            &[(0, [0.0, 0.0, 6000.0, 200.0]), (0, [0.0, 3800.0, 6000.0, 4000.0]), (0, [0.0, 0.0, 200.0, 4000.0]), (0, [5800.0, 0.0, 6000.0, 4000.0])],
+            &[[2000.0, 0.0, 3200.0, 200.0]],
+        )?;
+        s.execute("layer.new", &json!({ "name": "WINDOW", "current": true }))?;
+        s.execute("line", &json!({ "points": [[2000, 100], [3200, 100]] }))?;
+        s.execute("autodim", &json!({}))?;
+        s.execute("autodim", &json!({ "interior": true }))?;
+        let mut lines: Vec<(i64, i64)> = Vec::new();
+        for e in block_of(&s, plan).ok_or("no block")?.entities.iter() {
+            if let EntityKind::Dimension(dm) = &e.kind {
+                assert!(!dm.user_text_pos, "every number fits");
+                let DimKind::Linear { rotation } = dm.kind else { return Err("not linear".into()) };
+                let up = rotation.abs() > 1.0;
+                lines.push((i64::from(up), if up { dm.defpt.x } else { dm.defpt.y }.round() as i64));
+            }
+        }
+        lines.sort();
+        assert_eq!(lines, [(0, -800), (0, -800), (0, -800), (0, 1367), (0, 4800), (1, -800), (1, 4100)], "the present places");
+        assert_eq!(texts_at(&s, plan)?.iter().map(|m| (m.1.round(), m.2.round())).collect::<Vec<_>>(), [(2600.0, -300.0)]);
+        Ok(())
+    }
+
+    /// Run in release with `--ignored --nocapture`: the time to lay out a plan of 60 openings and 20 rooms.
+    #[test]
+    #[ignore = "timing, in release"]
+    fn a_large_plan_is_laid_out_quickly() -> R {
+        let (mut s, plan) = crate::autodim::tests::placed()?;
+        let (w, h, t) = (5.0 * 5000.0, 4.0 * 5000.0, 200.0);
+        let mut walls = Vec::new();
+        for i in 0..=5 {
+            let x = f64::from(i) * 5000.0;
+            walls.push((usize::from(i % 5 != 0), [x, 0.0, x + t, h + t]));
+        }
+        for j in 0..=4 {
+            let y = f64::from(j) * 5000.0;
+            walls.push((usize::from(j % 4 != 0), [0.0, y, w + t, y + t]));
+        }
+        walls.sort_by_key(|w| w.0);
+        let mut holes = Vec::new();
+        for i in 0..5 {
+            for j in 0..=4 {
+                let (x, y) = (f64::from(i) * 5000.0, f64::from(j) * 5000.0);
+                holes.push([x + 1500.0, y, x + 2700.0, y + t]);
+                holes.extend((j == 0 || j == 4).then_some([x + 3300.0, y, x + 4100.0, y + t]));
+            }
+        }
+        for i in 0..=5 {
+            for j in 0..4 {
+                let (x, y) = (f64::from(i) * 5000.0, f64::from(j) * 5000.0);
+                holes.push([x, y + 1800.0, x + t, y + 2700.0]);
+            }
+        }
+        holes.push([0.0, 3500.0, t, 4300.0]);
+        assert_eq!(holes.len(), 60);
+        crate::autodim::tests::outline(&mut s, &["WALL-EXT", "WALL-INT"], &walls, &holes)?;
+        s.execute("layer.new", &json!({ "name": "WINDOW", "current": true }))?;
+        for [x0, y0, x1, y1] in &holes {
+            let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let points = if x1 - x0 > y1 - y0 { [[*x0, my], [*x1, my]] } else { [[mx, *y0], [mx, *y1]] };
+            s.execute("line", &json!({ "points": points }))?;
+        }
+        for i in 0..20 {
+            let at = json!({ "x": f64::from(i % 5) * 5000.0 + 2600.0, "y": f64::from(i / 5) * 5000.0 + 2600.0 });
+            s.execute("room", &json!({ "viewId": plan.0, "at": at, "name": format!("Room {i}") }))?;
+        }
+        everything_on(&mut s, plan)?;
+        let d = s.doc()?;
+        let dp = DrawingProject::new(d).map_err(|e| e.to_string())?;
+        let (marks, (rooms, _), tags) = (marks(&dp).0, room_tags_and_sides(d), wall_tags(d));
+        assert_eq!((marks.len(), rooms.len()), (60, 20));
+        let time = |f: &dyn Fn() -> usize| {
+            let from = std::time::Instant::now();
+            let n = (0..10).map(|_| f()).sum::<usize>() / 10;
+            (n, from.elapsed().as_secs_f64() * 100.0)
+        };
+        let (n, whole) = time(&|| plan_items(&dp, plan, &|_| None, &marks, &rooms, &tags).map_or(0, |i| i.len()));
+        let (spans, dims) = time(&|| crate::autodim::plan_dims(&dp, plan, 1.0).len());
+        println!("{n} items in {whole:.1} ms, of which {dims:.1} ms finds the {spans} dimensions");
+        assert!(cfg!(debug_assertions) || whole < 100.0, "{whole} ms");
         Ok(())
     }
 }

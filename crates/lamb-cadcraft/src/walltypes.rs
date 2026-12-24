@@ -196,6 +196,34 @@ pub struct WallTag {
     pub at: Point2,
     pub inward: Point2,
     pub half_width: f64,
+    /// The run's centreline, along which the tag may move.
+    pub run: RunCurve,
+}
+
+impl WallTag {
+    /// The point `s` along the run from its midpoint and the unit normal toward the inside there;
+    /// `None` past the run's ends.
+    pub(crate) fn along(&self, s: f64) -> Option<(Point2, Point2)> {
+        if s == 0.0 {
+            return Some((self.at, self.inward));
+        }
+        match self.run {
+            RunCurve::Line { from, to } => {
+                let (dx, dy) = (to.x - from.x, to.y - from.y);
+                let len = dx.hypot(dy);
+                (s.abs() <= len / 2.0).then(|| (Point2 { x: self.at.x + dx / len * s, y: self.at.y + dy / len * s }, self.inward))
+            }
+            RunCurve::Arc { center, radius, sweep, .. } => {
+                if s.abs() > (radius * sweep).abs() / 2.0 {
+                    return None;
+                }
+                let (sin, cos) = (s / radius).sin_cos();
+                let turned = |p: Point2| Point2 { x: p.x * cos - p.y * sin, y: p.x * sin + p.y * cos };
+                let r = turned(Point2 { x: self.at.x - center.x, y: self.at.y - center.y });
+                Some((Point2 { x: center.x + r.x, y: center.y + r.y }, turned(self.inward)))
+            }
+        }
+    }
 }
 
 /// A run shorter than this (× [`k`] of its view's scale) gets no tag.
@@ -247,7 +275,7 @@ pub fn wall_tags(d: &Drawing) -> Vec<WallTag> {
                 Some(true) => Point2 { x: -left.x, y: -left.y },
                 _ => left,
             };
-            out.push(WallTag { plan, mark: t.mark.clone(), at: run_midpoint(run), inward, half_width: run.width / 2.0 });
+            out.push(WallTag { plan, mark: t.mark.clone(), at: run_midpoint(run), inward, half_width: run.width / 2.0, run: run.centreline });
         }
     }
     out
@@ -596,7 +624,9 @@ mod tests {
         let r = s.execute("walltags", &json!({ "viewId": plan.0 }))?;
         assert_eq!(r["message"], "2 wall tags on Ground Floor.", "{r}");
         assert_eq!(hexagons(&s, plan)?.len(), 2);
-        assert!(hexagons(&s, plan)?.iter().all(|h| (h.1 - 2000.0).abs() < 1.0), "only the 4000 walls");
+        // Only the 4000 walls; the room is too narrow for the tags side by side, so they move along them.
+        let at: Vec<f64> = hexagons(&s, plan)?.iter().map(|h| h.1).collect();
+        assert!(at.iter().all(|y| [0.0, 400.0].contains(&(y - 2000.0).abs())) && at.first() != at.last(), "{at:?}");
         Ok(())
     }
 

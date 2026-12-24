@@ -123,6 +123,9 @@ pub struct PlanMark {
     /// Unit vector square to the bridge, to the outside, or to the left of the wall run's direction
     /// when the outside is undecided.
     pub out: Point2,
+    /// The bridge's length and the wall's width.
+    pub width: f64,
+    pub wall_width: f64,
 }
 
 /// Where an elevation shows an opening's mark, in the elevation's local coordinates.
@@ -191,7 +194,7 @@ fn openings_of_plan(p: &DrawingProject<'_>, plan: Id) -> Vec<Opening> {
         let layer = b.opening_entity_ids.first().and_then(|id| p.entity(*id)).map(|e| e.layer_id.to_owned());
         let name = layer.and_then(|id| p.layers().iter().find(|l| l.id == id).map(|l| l.name.clone())).unwrap_or_default();
         let door = name.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("DOOR"));
-        let mark = PlanMark { plan, mark: String::new(), at: lerp2(b.from, b.to, 0.5), out };
+        let mark = PlanMark { plan, mark: String::new(), at: lerp2(b.from, b.to, 0.5), out, width: dist2(b.from, b.to), wall_width: run.width };
         let ids = b.opening_entity_ids.as_slice().into();
         found.push(Opening { bridge, level: None, from: b.from, to: b.to, wall_width: run.width, mark, door, exterior, ids, record: None });
     }

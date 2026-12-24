@@ -37,6 +37,7 @@ pub mod autodim;
 pub mod bom;
 pub mod bubbles;
 mod choices;
+mod clearance;
 pub mod cli;
 pub mod commands;
 pub mod convert;

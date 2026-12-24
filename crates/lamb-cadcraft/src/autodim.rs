@@ -46,7 +46,11 @@
 //! bubble end: a numbered family's (within 45° of local Y) top, any other's left. The chain is half
 //! [`GRID_GAP_MM`] past the furthest line end, inside the bubble's stub; the overall one is
 //! [`GRID_OVERALL_GAP_MM`] closer to the building. Each measured point is a grid line's intersection
-//! with its dimension line.
+//! with its dimension line. With the plan's exterior strings on, both join the strings of the wall on
+//! their side instead.
+//!
+//! These are where the strings start from: each span says where its string may stand ([`Place`]), and
+//! [`crate::annotations`] moves it clear of the other marks and of what is drawn (LAMB T833).
 //!
 //! Opening dimensions (LAMB T713) are the elevation form, `autodim {view: <elevation>}` with no kind
 //! flag, kept in `auto_dim_elevations`: [`elevation`] gives every opening the elevation marks
@@ -103,7 +107,28 @@ pub(crate) struct DimSpan {
     pub rotation: f64,
     /// A point on the dimension line.
     pub line_at: Point2,
+    /// The plan's string this is part of, which moves whole.
+    pub string: usize,
+    pub place: Place,
 }
+
+/// Where a plan's string may stand, for [`crate::annotations`] to place it clear (LAMB T833).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Place {
+    /// Only where it is.
+    Stay,
+    /// In a stack of strings moving off a wall line along unit `out`, `off` from its face now. The
+    /// strings of `stack` stand in order of `rank`; `carried` when the measured points move too.
+    Out { out: Point2, off: f64, stack: usize, rank: u8, carried: bool },
+    /// Anywhere along `run`, `at` of the way along it now; the measured points move with it.
+    Along { run: Point2, at: f64 },
+}
+
+/// A stack's strings from the wall outward: the openings, the grids, the overall, the grids' overall.
+const RANK_OPENINGS: u8 = 0;
+const RANK_GRID: u8 = 1;
+const RANK_OVERALL: u8 = 2;
+const RANK_GRID_OVERALL: u8 = 3;
 
 /// A run's exterior face: the centreline's ends offset to the outside, and how far the drawn face
 /// reaches, measured along `dir` from `start`.
@@ -204,6 +229,16 @@ pub(crate) fn plan_dims(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<(K
     if doc.auto_dim_grid_plans.contains(&view) {
         out.extend(grid(p, view, factor, &walls).into_iter().map(|c| (Kind::Grid, c)));
     }
+    // Each kind numbers its own strings from 0: one numbering for the plan.
+    let mut last: Option<(Kind, usize)> = None;
+    let mut string = 0;
+    for (kind, d) in &mut out {
+        if last.is_some_and(|l| l != (*kind, d.string)) {
+            string += 1;
+        }
+        last = Some((*kind, d.string));
+        d.string = string;
+    }
     out
 }
 
@@ -282,15 +317,21 @@ fn strings(p: &DrawingProject<'_>, graph: &WallGraph, sides: &WallSides, factor:
         stations.sort_by(f64::total_cmp);
         stations.dedup_by(|b, a| *b - *a <= TOLERANCE.coincidence_mm);
         let place = |s: f64| add2(origin, scale2(dir, s));
-        let span =
-            |a: f64, b: f64, off: f64| DimSpan { a: place(a), b: place(b), rotation: heading, line_at: add2(place(b), scale2(f0.out, off * factor)) };
+        let span = |a: f64, b: f64, off: f64, rank: u8| DimSpan {
+            a: place(a),
+            b: place(b),
+            rotation: heading,
+            line_at: add2(place(b), scale2(f0.out, off * factor)),
+            string: 4 * line + usize::from(rank),
+            place: Place::Out { out: f0.out, off: off * factor, stack: line, rank, carried: false },
+        };
         let wall = |span: DimSpan, overall: bool| WallSpan { span, overall, out: f0.out };
         let openings = stations.len() > 2;
         if openings {
-            out.extend(stations.windows(2).filter_map(|w| Some(wall(span(*w.first()?, *w.get(1)?, INNER_STRING_MM), false))));
+            out.extend(stations.windows(2).filter_map(|w| Some(wall(span(*w.first()?, *w.get(1)?, INNER_STRING_MM, RANK_OPENINGS), false))));
         }
         if let (true, Some(a), Some(b)) = (stations.len() > 1, stations.first(), stations.last()) {
-            out.push(wall(span(*a, *b, if openings { OUTER_STRING_MM } else { INNER_STRING_MM }), true));
+            out.push(wall(span(*a, *b, if openings { OUTER_STRING_MM } else { INNER_STRING_MM }, RANK_OVERALL), true));
         }
     }
     // Of the lines with one overall between them, the one facing up gives it, else left, else the
@@ -326,6 +367,45 @@ struct Pairing {
     gap: f64,
     a: Point2,
     b: Point2,
+    /// The two faces, by index.
+    faces: (usize, usize),
+}
+
+/// Where the clear dimension `g` may slide: the start and extent of what the walls of its two faces share, each face
+/// taken with those that carry straight on from it past a junction or an opening.
+fn shared_run(faces: &[InnerFace], g: &Pairing) -> Option<(Point2, Point2)> {
+    let tol = TOLERANCE.coincidence_mm;
+    let first = faces.get(g.faces.0)?;
+    let whole = |i: usize| {
+        let base = faces.get(i)?;
+        let extent = |f: &InnerFace| {
+            let s = dot2(sub2(f.start, first.start), first.dir);
+            let e = s + f.len * dot2(f.dir, first.dir);
+            (s.min(e), s.max(e))
+        };
+        let (mut lo, mut hi) = extent(base);
+        let on: Vec<(f64, f64)> = faces
+            .iter()
+            .filter(|f| {
+                dot2(f.dir, base.dir) > 0.0
+                    && cross2(f.dir, base.dir).abs() <= TOLERANCE.angle_deg.to_radians().sin()
+                    && cross2(base.dir, sub2(f.start, base.start)).abs() <= tol
+            })
+            .map(extent)
+            .collect();
+        // Each pass joins at least one more face, or is the last.
+        for _ in 0..on.len() {
+            let grown = on.iter().filter(|(a, b)| *a <= hi + tol && *b >= lo - tol).fold((lo, hi), |(l, h), (a, b)| (l.min(*a), h.max(*b)));
+            if grown == (lo, hi) {
+                break;
+            }
+            (lo, hi) = grown;
+        }
+        Some((lo, hi))
+    };
+    let ((a0, a1), (b0, b1)) = (whole(g.faces.0)?, whole(g.faces.1)?);
+    let (lo, hi) = (a0.max(b0), a1.min(b1));
+    (hi - lo > tol).then(|| (add2(first.start, scale2(first.dir, lo)), scale2(first.dir, hi - lo)))
 }
 
 /// A plan's interior clear dimensions: per enclosed space, in order, its clear width and depth
@@ -354,9 +434,9 @@ fn interior(sides: &WallSides) -> Vec<DimSpan> {
             })
             .collect();
         let mut groups: Vec<Pairing> = Vec::new();
-        for fi in &faces {
+        for (i, fi) in faces.iter().enumerate() {
             let left = left_of(fi.dir);
-            for fj in &faces {
+            for (j, fj) in faces.iter().enumerate() {
                 if dot2(fi.dir, fj.dir) >= 0.0 || cross2(fi.dir, fj.dir).abs() > sin_tol {
                     continue;
                 }
@@ -376,10 +456,10 @@ fn interior(sides: &WallSides) -> Vec<DimSpan> {
                 match groups.iter_mut().find(|g| cross2(g.dir, fi.dir).abs() <= sin_tol) {
                     Some(g) => {
                         if overlap > g.overlap + tol || ((overlap - g.overlap).abs() <= tol && gap < g.gap - tol) {
-                            *g = Pairing { dir: g.dir, overlap, gap, a, b };
+                            *g = Pairing { dir: g.dir, overlap, gap, a, b, faces: (i, j) };
                         }
                     }
-                    None => groups.push(Pairing { dir: fi.dir, overlap, gap, a, b }),
+                    None => groups.push(Pairing { dir: fi.dir, overlap, gap, a, b, faces: (i, j) }),
                 }
             }
         }
@@ -392,7 +472,11 @@ fn interior(sides: &WallSides) -> Vec<DimSpan> {
             } else if heading <= -FRAC_PI_2 + 1e-12 {
                 heading += std::f64::consts::PI;
             }
-            out.push(DimSpan { a: g.a, b: g.b, rotation: heading, line_at: lerp2(g.a, g.b, 0.5) });
+            let place = shared_run(&faces, g).map_or(Place::Stay, |(from, run)| {
+                let along = dot2(sub2(g.a, from), run) / dot2(run, run);
+                Place::Along { run, at: along }
+            });
+            out.push(DimSpan { a: g.a, b: g.b, rotation: heading, line_at: lerp2(g.a, g.b, 0.5), string: out.len(), place });
         }
     }
     out
@@ -497,6 +581,7 @@ fn locate(graph: &WallGraph, sides: &WallSides, clear: &[DimSpan]) -> Vec<DimSpa
         }
     }
     let mut out = Vec::new();
+    let mut string = 0;
     for (d, members) in &groups {
         let d = *d;
         let n = Point2 { x: -d.y, y: d.x };
@@ -523,9 +608,16 @@ fn locate(graph: &WallGraph, sides: &WallSides, clear: &[DimSpan]) -> Vec<DimSpa
             }
             let Some((_, t)) = best else { break };
             let mut stations: Vec<f64> = Vec::new();
+            // The extent every wall the chain meets shares, so it can move along it.
+            let mut shared = (f64::NEG_INFINITY, f64::INFINITY);
+            let mut share = |l: &Centreline| {
+                let (lo, hi) = extent(l);
+                shared = (shared.0.max(lo), shared.1.min(hi));
+            };
             for (l, c) in members.iter().zip(covered.iter_mut()) {
                 if crosses(l, t) {
                     *c = true;
+                    share(l);
                     stations.push(dot2(l.from, n));
                 }
             }
@@ -533,23 +625,25 @@ fn locate(graph: &WallGraph, sides: &WallSides, clear: &[DimSpan]) -> Vec<DimSpa
             stations.dedup_by(|b, a| *b - *a <= tol);
             let (Some(&first), Some(&last)) = (stations.first(), stations.last()) else { continue };
             // The nearest parallel exterior run crossing the chain on each side: its inner face.
-            let walls: Vec<(f64, f64)> = lines
-                .iter()
-                .filter(|l| l.exterior && cross2(d, l.dir).abs() <= sin_tol && crosses(l, t))
-                .map(|l| (dot2(l.from, n), l.width / 2.0))
-                .collect();
+            let walls: Vec<(f64, &Centreline)> =
+                lines.iter().filter(|l| l.exterior && cross2(d, l.dir).abs() <= sin_tol && crosses(l, t)).map(|l| (dot2(l.from, n), l)).collect();
             let below = walls.iter().filter(|(s, _)| *s < first - tol).max_by(|a, b| a.0.total_cmp(&b.0));
             let above = walls.iter().filter(|(s, _)| *s > last + tol).min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some(face) = below.map(|(s, w)| s + w).filter(|f| *f < first - tol) {
+            if let Some((face, l)) = below.map(|(s, l)| (s + l.width / 2.0, l)).filter(|f| f.0 < first - tol) {
+                share(l);
                 stations.insert(0, face);
             }
-            if let Some(face) = above.map(|(s, w)| s - w).filter(|f| *f > last + tol) {
+            if let Some((face, l)) = above.map(|(s, l)| (s - l.width / 2.0, l)).filter(|f| f.0 > last + tol) {
+                share(l);
                 stations.push(face);
             }
             let place = |s: f64| add2(scale2(d, t), scale2(n, s));
+            let length = shared.1 - shared.0;
+            let along = if length > tol { Place::Along { run: scale2(d, length), at: (t - shared.0) / length } } else { Place::Stay };
+            string += 1;
             out.extend(stations.windows(2).filter_map(|w| {
                 let a = place(*w.first()?);
-                Some(DimSpan { a, b: place(*w.get(1)?), rotation, line_at: a })
+                Some(DimSpan { a, b: place(*w.get(1)?), rotation, line_at: a, string, place: along })
             }));
         }
     }
@@ -562,6 +656,7 @@ type GridMemberLine = (Point2, Point2, [Point2; 2]);
 /// `view`'s generated grid dimensions with their offsets multiplied by `factor`: per family of
 /// parallel grid lines, in the order of its first line, the chain and then (three or more grids)
 /// the overall dimension (see the module doc), less what `walls`, the plan's exterior strings, give.
+/// Beside exterior strings on its side they join the outermost of those walls' stack.
 fn grid(p: &DrawingProject<'_>, view: Id, factor: f64, walls: &[WallSpan]) -> Vec<DimSpan> {
     let lines = crate::annotations::grid_lines(p.drawing(), p, view, factor).unwrap_or_default();
     let tol = TOLERANCE.coincidence_mm;
@@ -592,7 +687,7 @@ fn grid(p: &DrawingProject<'_>, view: Id, factor: f64, walls: &[WallSpan]) -> Ve
         heading
     };
     let mut out = Vec::new();
-    for (d, numbered, members) in &families {
+    for (family, (d, numbered, members)) in families.iter().enumerate() {
         let (d, numbered) = (*d, *numbered);
         let n = if numbered { Point2 { x: d.y, y: -d.x } } else { Point2 { x: -d.y, y: d.x } };
         let rotation = upright(n.y.atan2(n.x));
@@ -621,15 +716,31 @@ fn grid(p: &DrawingProject<'_>, view: Id, factor: f64, walls: &[WallSpan]) -> Ve
         let side = if numbered { d } else { scale2(d, -1.0) };
         let given = |s: &DimSpan| walls.iter().any(|w| w.overall && same_length(&w.span, s));
         let given_here = |s: &DimSpan| walls.iter().any(|w| !w.overall && dot2(w.out, side) > 0.0 && same_length(&w.span, s));
+        let outermost = walls
+            .iter()
+            .filter(|w| dot2(w.out, side) > 0.0 && cross2(w.out, side).abs() <= sin_tol)
+            .max_by(|x, y| dot2(x.span.a, side).total_cmp(&dot2(y.span.a, side)));
+        let stood = |a: Point2, b: Point2, rank: u8| {
+            let string = 2 * family + usize::from(rank == RANK_GRID_OVERALL);
+            let Some((face, stack)) = outermost.and_then(|w| match w.span.place {
+                Place::Out { stack, .. } => Some((dot2(w.span.a, side), stack)),
+                _ => None,
+            }) else {
+                return DimSpan { a, b, rotation, line_at: a, string, place: Place::Stay };
+            };
+            let off = INNER_STRING_MM * factor;
+            let on = |q: Point2| add2(q, scale2(side, face + off - dot2(q, side)));
+            DimSpan { a: on(a), b: on(b), rotation, line_at: on(a), string, place: Place::Out { out: side, off, stack, rank, carried: true } }
+        };
         out.extend(chain.windows(2).filter_map(|w| {
             let (a, b) = (w.first()?.1, w.get(1)?.1);
-            Some(DimSpan { a, b, rotation, line_at: a }).filter(|s| !given(s) && !given_here(s))
+            Some(stood(a, b, RANK_GRID)).filter(|s| !given(s) && !given_here(s))
         }));
         if chain.len() > 2 {
             let toward = GRID_OVERALL_GAP_MM * factor;
             let overall = stations(if numbered { t - toward } else { t + toward });
             if let (Some(a), Some(b)) = (overall.first(), overall.last()) {
-                out.extend(Some(DimSpan { a: a.1, b: b.1, rotation, line_at: a.1 }).filter(|s| !given(s)));
+                out.extend(Some(stood(a.1, b.1, RANK_GRID_OVERALL)).filter(|s| !given(s)));
             }
         }
     }
@@ -656,7 +767,7 @@ pub(crate) fn elevation(d: &Drawing, dp: &DrawingProject<'_>, view: Id, factor: 
         let at = |z: f64| Point2 { x, y: vertical_uz_to_local(&v, Uz { u: m.u, z }).y };
         out.extend(zs.windows(2).filter_map(|w| {
             let (a, b) = (at(*w.first()?), at(*w.get(1)?));
-            Some(DimSpan { a, b, rotation: FRAC_PI_2, line_at: a })
+            Some(DimSpan { a, b, rotation: FRAC_PI_2, line_at: a, string: 0, place: Place::Stay })
         }));
     }
     out
@@ -687,7 +798,7 @@ pub(crate) fn section(d: &Drawing, dp: &DrawingProject<'_>, view: Id, factor: f6
         let at = |z: f64| Point2 { x, y: vertical_uz_to_local(&v, Uz { u, z }).y };
         out.extend(zs.windows(2).filter_map(|w| {
             let (a, b) = (at(*w.first()?), at(*w.get(1)?));
-            Some(DimSpan { a, b, rotation: FRAC_PI_2, line_at: a })
+            Some(DimSpan { a, b, rotation: FRAC_PI_2, line_at: a, string: 0, place: Place::Stay })
         }));
     }
     out
@@ -889,7 +1000,7 @@ pub(crate) fn autodim_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::schema::{annotation_block_name, view_block_name};
     use cadcraft_doc::{DimKind, Dimension, EntityKind};
@@ -898,7 +1009,7 @@ mod tests {
     type T<X> = std::result::Result<X, Box<dyn std::error::Error>>;
 
     /// A placed plan, edited, on `WALL-EXT`, observers installed.
-    fn placed() -> T<(Session, Id)> {
+    pub(crate) fn placed() -> T<(Session, Id)> {
         crate::commands::install_app()?;
         let mut s = Session::new();
         s.new_drawing(true);
@@ -1406,7 +1517,7 @@ mod tests {
 
     /// Draws the outline of a union of `walls` (layer index, rectangle) less `holes`, as lines on
     /// `layers`, as `tools/print-review.mjs` draws its plans.
-    fn outline(s: &mut Session, layers: &[&str], walls: &[(usize, Rect)], holes: &[Rect]) -> R {
+    pub(crate) fn outline(s: &mut Session, layers: &[&str], walls: &[(usize, Rect)], holes: &[Rect]) -> R {
         let cuts = |i: usize| {
             let mut c: Vec<f64> = walls.iter().map(|w| &w.1).chain(holes).flat_map(|r| [r[i], r[i + 2]]).collect();
             c.sort_by(f64::total_cmp);
@@ -1459,7 +1570,7 @@ mod tests {
 
     /// The ground floor of `tools/print-review.mjs`'s house: 9600 × 7200, 183 outside walls, two 115
     /// partitions, its doors and windows, and grids at x 0, 5400 and 9600 and y 0 and 7200.
-    fn house() -> T<(Session, Id)> {
+    pub(crate) fn house() -> T<(Session, Id)> {
         let (mut s, plan) = placed()?;
         let walls = [
             (0, [0.0, 0.0, 9600.0, 183.0]),
@@ -1498,10 +1609,14 @@ mod tests {
         Ok((s, plan))
     }
 
-    /// The lengths, in order along the wall, of the dimensions measured on the line `axis` = `at`
-    /// (0 is x, 1 is y).
+    /// The lengths, in order along the wall, of the dimensions measured from the line `axis` = `at`
+    /// (0 is x, 1 is y) outward, away from 0 when `at` is over 0.
     fn along(got: &[Summary], axis: usize, at: i64) -> Vec<i64> {
-        let mut on: Vec<_> = got.iter().filter(|d| d.1[axis] == at && d.2[axis] == at).map(|d| (d.1[1 - axis].min(d.2[1 - axis]), d.0)).collect();
+        let mut on: Vec<_> = got
+            .iter()
+            .filter(|d| [d.1, d.2].iter().all(|q| if at > 0 { q[axis] >= at } else { q[axis] <= at }) && d.1[1 - axis] != d.2[1 - axis])
+            .map(|d| (d.1[1 - axis].min(d.2[1 - axis]), d.0))
+            .collect();
         on.sort();
         on.into_iter().map(|d| d.1).collect()
     }
@@ -1514,11 +1629,9 @@ mod tests {
         }
         let got = summary(&s, plan)?;
         assert_eq!(along(&got, 1, 0), [1200, 1800, 3300, 915, 685, 1200, 500], "bottom");
-        assert_eq!(along(&got, 1, 7200), [6600, 9600, 1800, 1200], "top and the overall");
+        assert_eq!(along(&got, 1, 7200), [5400, 6600, 9600, 4200, 1800, 1200], "top, the grids and the overall");
         assert_eq!(along(&got, 0, 0), [2400, 7200, 1800, 3000], "left and the overall");
         assert_eq!(along(&got, 0, 9600), [1200, 1200, 2400, 900, 1500], "right");
-        let grids: Vec<i64> = got.iter().filter(|d| d.1[1] > 7200 && d.2[1] > 7200).map(|d| d.0).collect();
-        assert_eq!(grids, [4200, 5400]);
         let within = |q: [i64; 2]| (183..=9417).contains(&q[0]) && (183..=7017).contains(&q[1]);
         let inside: Vec<i64> = got.iter().filter(|d| within(d.1) && within(d.2)).map(|d| d.0).collect();
         assert_eq!(inside, [3317, 3402, 3902, 5217, 6834]);

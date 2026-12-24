@@ -150,7 +150,7 @@ fn shifted(i: &Item, dx: f64, dy: f64) -> Item {
         Item::Text(at, s, h) => Item::Text(m(at), s.clone(), *h),
         Item::Narrow(at, s, h, factor) => Item::Narrow(m(at), s.clone(), *h, *factor),
         Item::Label(at, s, h) => Item::Label(m(at), s.clone(), *h),
-        Item::Dim(a, b, r, l, sc) => Item::Dim(m(a), m(b), *r, m(l), *sc),
+        Item::Dim(a, b, r, l, sc, n) => Item::Dim(m(a), m(b), *r, m(l), *sc, n.as_ref().map(m)),
         Item::Circle(c, r) => Item::Circle(m(c), *r),
     }
 }
