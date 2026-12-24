@@ -510,6 +510,43 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Two doors in a partition, 100 and 85 mm either side of the wall that meets it: the short lines
+    /// closing the wall at each door are no wall, so the rooms beside them stay three.
+    #[test]
+    fn rooms_beside_two_doors_near_a_crossing_wall_stay_apart() -> R {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        crate::maintain::install(&mut s);
+        let plan = id(&s.execute("lambproject", &json!({}))?)?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.new", &json!({ "name": "WALL-INT", "current": true }))?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [9000, 0], [9000, 7000], [0, 7000]], "closed": true }))?;
+        for points in [
+            json!([[4000, 115], [115, 115], [115, 6885], [4000, 6885]]),
+            json!([[4115, 115], [8885, 115], [8885, 3500], [4115, 3500]]),
+            json!([[4115, 3615], [8885, 3615], [8885, 6885], [4115, 6885]]),
+            json!([[4000, 115], [4000, 2600], [4115, 2600], [4115, 115]]),
+            json!([[4115, 3500], [4115, 3400], [4000, 3400], [4000, 3700], [4115, 3700], [4115, 3615]]),
+            json!([[4000, 6885], [4000, 4500], [4115, 4500], [4115, 6885]]),
+        ] {
+            s.execute("line", &json!({ "points": points }))?;
+        }
+        s.execute("layer.new", &json!({ "name": "DOOR", "current": true }))?;
+        for (a, b) in [(2600.0, 3400.0), (3700.0, 4500.0)] {
+            s.execute("line", &json!({ "points": [[4057.5, a], [4057.5, b]] }))?;
+        }
+        for (name, x, y, number, area) in
+            [("Landing", 2000, 3500, "101", 26.3), ("Bedroom", 6500, 1800, "102", 16.1), ("Bathroom", 6500, 5200, "103", 15.6)]
+        {
+            let r = s.execute("room", &json!({ "at": {"x": x, "y": y}, "name": name }))?;
+            assert_eq!(r["number"], number, "{r}");
+            assert!((r["area_m2"].as_f64().ok_or("no area")? - area).abs() < 0.06, "{r}");
+        }
+        assert_eq!(room_rows(s.doc()?).len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn a_second_room_on_the_level_takes_the_next_number_and_a_second_level_starts_at_201() -> R {
         let (mut s, plan) = project()?;
