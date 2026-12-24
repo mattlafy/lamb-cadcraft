@@ -463,7 +463,7 @@ fn follow(
     order.sort_by_key(|&i| !h.loops[i].outer);
     let mut used = HashSet::new();
     let mut out: Vec<Option<HatchLoop>> = vec![None; h.loops.len()];
-    let mut cut = false;
+    let mut cut: Vec<usize> = Vec::new();
     for i in order {
         let Some(l) = h.loops.get(i) else { continue };
         if l.sources.is_empty() {
@@ -492,7 +492,9 @@ fn follow(
                 && let Some(closed) = std::iter::once(l).chain(&moved).find_map(|l| pieces.close(handle, h, l, within))
             {
                 out[i] = Some(closed);
-                cut |= l.outer;
+                if l.outer {
+                    cut.push(i);
+                }
                 continue;
             }
         }
@@ -507,8 +509,11 @@ fn follow(
             Refill::Open => return Some(Followed::Unbound(Why::Open)),
         }
     }
+    if let Some(pieces) = pieces {
+        pieces.cut_islands(&mut out, &cut);
+    }
     let mut loops: Vec<HatchLoop> = out.into_iter().flatten().collect();
-    if cut {
+    if !cut.is_empty() {
         // An island in the part that was cut off is no island of what is left.
         let outers: Vec<Vec<Vec2>> = loops.iter().filter(|l| l.outer).map(|l| outline_of(&l.vertices, 1e-3)).collect();
         loops.retain(|l| l.outer || outline_of(&l.vertices, 1e-3).iter().any(|p| outers.iter().any(|o| point_in_polygon(o, *p))));
