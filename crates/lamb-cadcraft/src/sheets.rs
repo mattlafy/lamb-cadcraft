@@ -40,8 +40,8 @@
 //! Elevations and sections pack the same way (LAMB T647, [`pack_verticals`]), under the Plan rule:
 //! each takes `plot_scale` when it and its annotation fit the whole area less [`TITLE_ROOM_MM`], else
 //! the next larger standard denominator that fits, on its own. Its viewport is the extents at that
-//! scale plus the annotation's overhang, grown by [`VERTICAL_ROOM`] so it can grow before
-//! [`refit_viewport`] takes a larger scale, at least [`MIN_VP_WIDTH_MM`] wide and [`MIN_VP_HEIGHT_MM`]
+//! scale grown by [`VERTICAL_ROOM`], so the view can grow before [`refit_viewport`] takes a larger
+//! scale, plus the annotation's overhang, at least [`MIN_VP_WIDTH_MM`] wide and [`MIN_VP_HEIGHT_MM`]
 //! tall and at most the area. An undrawn view ([`view_drawn`]) has no size to pack: it keeps a sheet
 //! of its own through [`create_sheet`], whose viewport has room for what is drawn later.
 //!
@@ -510,8 +510,8 @@ const GAP_Y_MM: f64 = 25.0;
 const TITLE_ROOM_MM: f64 = 15.0;
 /// An empty detail is laid out as a square of this side, mm.
 const EMPTY_DETAIL_MM: f64 = 500.0;
-/// A packed vertical view's viewport over what it shows now.
-const VERTICAL_ROOM: f64 = 1.25;
+/// A packed vertical view's viewport over the view's extents now; its annotation's overhang is added as it is.
+const VERTICAL_ROOM: f64 = 1.1;
 
 /// One viewport's place on paper and what it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -623,7 +623,7 @@ pub(crate) fn view_drawn(d: &Drawing, view: Id) -> bool {
 fn vertical_viewport(ext: &Bounds2, over: &dyn Fn(f64) -> Overhang, plot_scale: f64, area: &Bounds2) -> (f64, f64, f64) {
     let room = area.height() - TITLE_ROOM_MM;
     let (n, o) = scale_for(ext, ScaleRule::Plan, plot_scale, area.width(), room, over);
-    let size = |model: f64, overhang: f64, min: f64, max: f64| ((model / n + overhang) * VERTICAL_ROOM).max(min).min(max);
+    let size = |model: f64, overhang: f64, min: f64, max: f64| (model / n * VERTICAL_ROOM + overhang).max(min).min(max);
     (n, size(ext.width(), o.left + o.right, MIN_VP_WIDTH_MM, area.width()), size(ext.height(), o.bottom + o.top, MIN_VP_HEIGHT_MM, room))
 }
 
@@ -1449,20 +1449,23 @@ mod tests {
         let area = Bounds2::new(Vec2::new(15.0, 15.0), Vec2::new(829.0, 594.6));
         let b = |w: f64, h: f64| Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(w, h));
         let none = |_: f64| Overhang::default();
-        assert_eq!(vertical_viewport(&b(5000.0, 3000.0), &none, 50.0, &area), (50.0, 125.0, 75.0), "the extents at 1:50, over again by a quarter");
+        let close = |(n, w, h): (f64, f64, f64), want: (f64, f64, f64)| n == want.0 && (w - want.1).abs() < 1e-9 && (h - want.2).abs() < 1e-9;
+        let plain = vertical_viewport(&b(5000.0, 3000.0), &none, 50.0, &area);
+        assert!(close(plain, (50.0, 110.0, 66.0)), "the extents at 1:50, over again by a tenth: {plain:?}");
         assert_eq!(vertical_viewport(&b(1000.0, 200.0), &none, 50.0, &area), (50.0, MIN_VP_WIDTH_MM, MIN_VP_HEIGHT_MM));
         let over = Overhang { left: 2.0, right: 18.0, bottom: 4.0, top: 6.0 };
-        assert_eq!(vertical_viewport(&b(5000.0, 3000.0), &|_| over, 50.0, &area), (50.0, 150.0, 87.5), "the overhang is on paper");
+        let noted = vertical_viewport(&b(5000.0, 3000.0), &|_| over, 50.0, &area);
+        assert!(close(noted, (50.0, 130.0, 76.0)), "the overhang is on paper: {noted:?}");
         // A view too long for the sheet at the plot scale takes the next that fits.
         assert_eq!(vertical_viewport(&b(100_000.0, 3000.0), &none, 50.0, &area).0, 200.0);
         // The overhang counts in choosing the scale: this fits 1:50 alone, not with it.
         let wide = b(35_000.0, 3000.0);
         assert_eq!(vertical_viewport(&wide, &none, 50.0, &area).0, 50.0);
         assert_eq!(vertical_viewport(&wide, &|_| Overhang { right: 60.0, ..Overhang::default() }, 50.0, &area).0, 100.0);
-        // Nearly the area: the room is capped at it, and the same scale still fits the capped size.
-        let (n, w, h) = vertical_viewport(&b(36_000.0, 25_000.0), &none, 50.0, &area);
-        assert_eq!((n, w, h), (50.0, area.width(), area.height() - TITLE_ROOM_MM));
-        assert_eq!(scale_for(&b(36_000.0, 25_000.0), ScaleRule::Plan, 50.0, w, h, &none).0, n);
+        // Nearly the area: the room stays inside it, and the same scale still fits the viewport.
+        let (n, w, h) = vertical_viewport(&b(36_990.0, 25_650.0), &none, 50.0, &area);
+        assert!(n == 50.0 && w > 813.0 && w <= area.width() && h > 564.0 && h <= area.height() - TITLE_ROOM_MM, "1:{n}, {w} x {h}");
+        assert_eq!(scale_for(&b(36_990.0, 25_650.0), ScaleRule::Plan, 50.0, w, h, &none).0, n);
     }
 
     /// Plots layout `sheet` and returns, per optional content group (by layer name) whose marked

@@ -2518,6 +2518,16 @@ pub(crate) mod tests {
         let r = s.execute("sheetset", &json!({ "pdf": path.to_string_lossy() }))?;
         assert_eq!(set_sheets(s.doc()?), ["A001", "A101", "A201"], "{r}");
         assert_eq!(r["pdf"]["pages"], 3, "{r}");
+        // The sheet of elevations has one name in the strip, the drawing list and the bookmarks.
+        let strip = s.doc()?.layout("A201").ok_or("no layout")?.entities.iter().find_map(|e| {
+            let a = crate::titleblock::frame_of(e)?.attribs.iter().find(|a| a.tag == "TITLE")?;
+            Some(a.text.value.clone())
+        });
+        assert_eq!(strip.as_deref(), Some("Elevations"));
+        let rows = body(&table(&s, "A001", "Drawing List")?);
+        assert!(rows.iter().any(|r| r.starts_with(&["A201".to_owned(), "Elevations".to_owned()])), "{rows:?}");
+        let marks = bookmarks(&std::fs::read(&path)?)?;
+        assert!(marks.contains(&"A201 Elevations".to_owned()), "{marks:?}");
         assert_eq!(craft_pdf::open_slice(&std::fs::read(&path)?, None).map_err(|e| format!("{e:?}"))?.pages().len(), 3);
         Ok(())
     }

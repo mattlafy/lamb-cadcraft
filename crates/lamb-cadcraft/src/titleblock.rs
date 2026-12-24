@@ -11,19 +11,21 @@
 //! its right edge ([`crate::sheets::frame_strip_width`]) and the strip's horizontal dividers. The
 //! Insert's attributes, bottom up and with Lock position set: `SHEET` (the layout name, largest
 //! text), `TITLE` ([`sheet_title`]), `SCALE`, `DATE`, `DRAWN`, `ADDRESS`, `CLIENT`, `PROJECT`,
-//! then `ISSUE1`…`ISSUE6`. A long value is narrowed to fit its cell. Each of the eight cells carries
+//! then `ISSUE1`…`ISSUE6`. A value wider than its cell in the font its text style gives is narrowed to
+//! fit. Each of the eight cells carries
 //! its name (`Project`, `Sheet`…) as small text in its top-left corner, part of the block.
 //!
 //! Above `PROJECT` is the ISSUES area: a heading row (`No.`, `Date`, `Description`, in the block) over
 //! [`ISSUE_ROWS`] rows, the attributes `ISSUE1`…, which hold the latest issues, `ISSUE1` (the bottom
-//! row) the oldest shown, each `<n>  <date>  <description>`; unused rows are empty. A sheet lists the
+//! row) the oldest shown, each `<n>  <date>  <description>`, padded with spaces so its parts start under
+//! the heading's words ([`IssueColumns`]); unused rows are empty. A sheet lists the
 //! set-wide issues and the revisions that touch it: those whose `sheets` name it, and those whose
 //! number is the `REV` of a [`DELTA_BLOCK`] Insert in its paper space. The whole strip shrinks by one
 //! factor to fit a narrow strip or a short page.
 //!
 //! `PROJECT` is `LambDocument.sheet_info.project`, or else the document's name; `CLIENT`,
 //! `ADDRESS`, `DRAWN` and `DATE` are stored text, empty until set. `SCALE` is the common label of
-//! the layout's numbered viewports, `As noted` when they differ, empty when there are none.
+//! the viewports that show a view or an assembly, `As noted` when they differ, empty when there are none.
 //!
 //! [`titleblock_observer`] reconciles every layout after every command: a frame that is off is
 //! updated in place (same handle), so one moved by hand snaps back; a missing one is added, an extra
@@ -72,18 +74,19 @@ use cadcraft_doc::{
     Attrib, AttribModes, Block, Common, Drawing, Entity, EntityKind, HAlign, Handle, Insert, Layout, Line, Space, Table, Text, VAlign,
 };
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
+use cadcraft_fonts::TextFont;
 use cadcraft_geom::Vec3;
 use cadcraft_render::Sheet;
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::model::{AnyView, Id};
+use lamb_core::model::{AnyView, Id, VerticalIntent};
 use serde_json::{Value, json};
 
 use crate::bom;
 use crate::commands::{bad, name_input, other};
 use crate::longtable::{self, SheetChange};
-use crate::schema::{EXT_KEY, Issue, LambDocument, SheetInfo, SheetTitle, read_document, read_entity_data, view_block_name, write_document};
-use crate::sheets::{SHEET_MARGIN_MM, frame_strip_width, numbered_viewports, usable_area, viewport_scale};
+use crate::schema::{EXT_KEY, Issue, LambDocument, SheetInfo, SheetTitle, read_document, read_entity_data, write_document};
+use crate::sheets::{SHEET_MARGIN_MM, frame_strip_width, usable_area, viewport_scale};
 use crate::sheetset::{LIST_COL_WIDTHS, LIST_SHEET, LIST_TITLE};
 use crate::vptitles::scale_label;
 
@@ -126,16 +129,16 @@ const ISSUE_TAGS: [&str; ISSUE_ROWS] = ["ISSUE1", "ISSUE2", "ISSUE3", "ISSUE4", 
 /// An issue row's height and text height, mm; the heading row is the same.
 const ISSUE_ROW_MM: f64 = 7.0;
 const ISSUE_TEXT_MM: f64 = 2.5;
-/// The heading's words, each at an offset in characters of issue text, matching `<n>  <date>  `.
-const ISSUE_HEADING: [(&str, f64); 3] = [("No.", 0.0), ("Date", 3.0), ("Description", 15.0)];
+/// The ISSUES heading's words, one per column of [`IssueColumns`].
+const ISSUE_HEADING: [&str; 3] = ["No.", "Date", "Description"];
+/// The text style of everything the frame writes.
+const STYLE: &str = "Standard";
 /// A cell label's text height, and its inset from the cell's top-left corner, mm.
 const LABEL_MM: f64 = 1.8;
 const LABEL_INSET_MM: f64 = 1.0;
 /// The strip width the cells and text heights are sized for, mm; a narrower strip shrinks them.
 const FULL_STRIP_MM: f64 = 70.0;
 const CELL_PAD_MM: f64 = 3.0;
-/// Estimated advance of a character, as a fraction of its height.
-const CHAR_ADVANCE: f64 = 0.6;
 
 /// Where a page's frame lies, in paper units.
 struct Geometry {
@@ -228,7 +231,7 @@ fn text(p: Vec3, height: f64, width_factor: f64, value: &str) -> Text {
         rotation: 0.0,
         width_factor,
         oblique: 0.0,
-        style: "Standard".into(),
+        style: STYLE.into(),
         halign: HAlign::Left,
         valign: VAlign::Baseline,
         backwards: false,
@@ -249,8 +252,13 @@ fn attrib(tag: &str, p: Vec3, height: f64, width_factor: f64, value: &str) -> At
     }
 }
 
+/// The font the frame's text is drawn in.
+fn frame_font(d: &Drawing) -> TextFont {
+    cadcraft_render::style_font(&d.text_style(STYLE).cloned().unwrap_or_default())
+}
+
 /// The frame a sheet wants, its values in [`tags`] order (missing ones empty).
-fn wanted(sheet: &Sheet, values: Vec<String>) -> Wanted {
+fn wanted(sheet: &Sheet, font: &TextFont, values: Vec<String>) -> Wanted {
     let g = geometry(sheet);
     let room = g.max.0 - g.strip_x - 2.0 * g.pad;
     // A cell's value is centred in the room below its label; an issue row's in the row.
@@ -262,7 +270,7 @@ fn wanted(sheet: &Sheet, values: Vec<String>) -> Wanted {
         .zip(baselines)
         .map(|(tag, (y, text))| {
             let value = values.next().unwrap_or_default();
-            let advance = value.chars().count() as f64 * text * CHAR_ADVANCE;
+            let advance = cadcraft_fonts::text_width(font, &value, text, 1.0);
             let width_factor = if advance > room { room / advance } else { 1.0 };
             (tag, Vec3::new(g.strip_x + g.pad, y, 0.0), text, width_factor, value)
         })
@@ -270,17 +278,58 @@ fn wanted(sheet: &Sheet, values: Vec<String>) -> Wanted {
     Wanted { block: block_name(sheet), attribs }
 }
 
-/// What an issue row says: `<n>  <date>  <description>`.
-fn issue_line(i: &Issue) -> String {
-    format!("{}  {}  {}", i.number, i.date, i.description)
+/// Where text after `before` starts, at height 1.
+fn starts_at(font: &TextFont, before: &str) -> f64 {
+    cadcraft_fonts::text_width(font, &format!("{before}0"), 1.0, 1.0) - cadcraft_fonts::text_width(font, "0", 1.0, 1.0)
+}
+
+/// Where the issue rows' and their heading's three columns start, for text of height 1.
+struct IssueColumns<'a> {
+    font: &'a TextFont,
+    starts: [f64; 3],
+}
+
+impl<'a> IssueColumns<'a> {
+    fn new(font: &'a TextFont) -> Self {
+        let width = |s: &str| cadcraft_fonts::text_width(font, s, 1.0, 1.0);
+        let gap = width("0");
+        // Each column is where whole spaces after `00` and a date land, so a row's parts can reach it.
+        let after = |row: &mut String, clear: f64| {
+            row.push(' ');
+            while starts_at(font, row) < clear && row.len() < 40 {
+                row.push(' ');
+            }
+            starts_at(font, row)
+        };
+        let mut row = "00".to_owned();
+        let date = after(&mut row, width("No.").max(width("00")) + gap);
+        row.push_str("0000-00-00");
+        let description = after(&mut row, date + width("0000-00-00") + gap);
+        Self { font, starts: [0.0, date, description] }
+    }
+
+    /// `i` as one text, `<n>  <date>  <description>`, spaces bringing each part as near its column as
+    /// they can; a part that runs past the next column pushes it along.
+    fn line(&self, i: &Issue) -> String {
+        let width = |s: &str| cadcraft_fonts::text_width(self.font, s, 1.0, 1.0);
+        let space = width("0 0") - width("00");
+        let mut out = i.number.to_string();
+        for (part, start) in [&i.date, &i.description].into_iter().zip(&self.starts[1..]) {
+            let short = start - starts_at(self.font, &out);
+            let spaces = if space > 0.0 { (short / space).round().max(1.0) as usize } else { 1 };
+            out.push_str(&" ".repeat(spaces));
+            out.push_str(part);
+        }
+        out
+    }
 }
 
 /// The issue rows' values, bottom up: the latest [`ISSUE_ROWS`] issues, oldest first, then empties.
-fn issue_values(issues: &[Issue]) -> Vec<String> {
+fn issue_values(issues: &[Issue], columns: &IssueColumns<'_>) -> Vec<String> {
     let mut sorted: Vec<&Issue> = issues.iter().collect();
     sorted.sort_by_key(|i| i.number);
     let shown = sorted.iter().skip(sorted.len().saturating_sub(ISSUE_ROWS));
-    let mut out: Vec<String> = shown.map(|i| issue_line(i)).collect();
+    let mut out: Vec<String> = shown.map(|i| columns.line(i)).collect();
     out.resize(ISSUE_ROWS, String::new());
     out
 }
@@ -329,6 +378,9 @@ fn near(a: Vec3, b: Vec3) -> bool {
     (a.x - b.x).hypot(a.y - b.y) <= TOLERANCE.coincidence_mm
 }
 
+/// How far a width factor may be off, so one written to a file and read back still matches.
+const WIDTH_FACTOR_TOL: f64 = 1e-6;
+
 /// Whether `e` is the frame `w` wants, exactly.
 fn matches(e: &Entity, i: &Insert, w: &Wanted) -> bool {
     e.common.layer == FRAME_LAYER
@@ -337,8 +389,12 @@ fn matches(e: &Entity, i: &Insert, w: &Wanted) -> bool {
         && i.scale == Vec3::new(1.0, 1.0, 1.0)
         && i.rotation == 0.0
         && i.attribs.len() == w.attribs.len()
-        && i.attribs.iter().zip(&w.attribs).all(|(a, (tag, p, _, _, v))| {
-            a.tag == *tag && a.text.value == *v && a.modes.lock_position && near(a.text.align_pt.unwrap_or(a.text.insert), *p)
+        && i.attribs.iter().zip(&w.attribs).all(|(a, (tag, p, _, wf, v))| {
+            a.tag == *tag
+                && a.text.value == *v
+                && a.modes.lock_position
+                && near(a.text.align_pt.unwrap_or(a.text.insert), *p)
+                && (a.text.width_factor - wf).abs() <= WIDTH_FACTOR_TOL
         })
 }
 
@@ -366,14 +422,25 @@ pub(crate) fn is_lamb_sheet(l: &Layout) -> bool {
     is_sheet_name(&l.name) || l.entities.iter().any(|e| named(e).is_some())
 }
 
+/// What a sheet of several views like `v`, or of their assemblies, is called.
+fn kind_title(v: &AnyView, assembly: bool) -> &'static str {
+    match v {
+        _ if assembly => "Framing",
+        AnyView::Plan(_) => "Plans",
+        AnyView::Vertical(v) if v.intent == VerticalIntent::Elevation => "Elevations",
+        AnyView::Vertical(_) => "Sections",
+        AnyView::Detail(_) => "Details",
+    }
+}
+
 /// The title typed for sheet `layout`, if any.
 pub(crate) fn typed_title<'a>(doc: &'a LambDocument, layout: &str) -> Option<&'a str> {
     doc.sheet_info.as_ref()?.titles.iter().find(|t| t.sheet == layout).map(|t| t.title.as_str())
 }
 
 /// What a sheet is called in its title block: the title typed for it, else one view viewport gives the view's name; one assembly
-/// viewport `<view name> framing`; one enlarged viewport `<view name>, enlarged`; several viewports all showing details `Details`, otherwise
-/// `Views`; no viewports the title cell of the layout's first table (never the General Notes), else
+/// viewport `<view name> framing`; one enlarged viewport `<view name>, enlarged`; several viewports all of a kind `Elevations`, `Sections`,
+/// `Plans`, `Details` or, showing assemblies, `Framing`, otherwise `Views`; no viewports the title cell of the layout's first table (never the General Notes), else
 /// the layout's name.
 pub(crate) fn sheet_title(d: &Drawing, doc: &LambDocument, layout: &str) -> String {
     let Some(l) = d.layout(layout) else { return layout.to_owned() };
@@ -408,8 +475,10 @@ pub(crate) fn sheet_title(d: &Drawing, doc: &LambDocument, layout: &str) -> Stri
         [(v, _)] if enlarged => format!("{}, enlarged", v.name()),
         [(v, false)] => v.name().to_owned(),
         [(v, true)] => format!("{} framing", v.name()),
-        many if many.iter().all(|(v, assembly)| !assembly && matches!(v, AnyView::Detail(_))) => "Details".to_owned(),
-        _ => "Views".to_owned(),
+        [first, rest @ ..] => {
+            let kind = kind_title(first.0, first.1);
+            if rest.iter().all(|(v, assembly)| kind_title(v, *assembly) == kind) { kind } else { "Views" }.to_owned()
+        }
     }
 }
 
@@ -427,8 +496,8 @@ fn plan(d: &Drawing) -> std::result::Result<Vec<LayoutPlan>, String> {
         return Ok(Vec::new());
     }
     let doc = read_document(d).map_err(|e| e.to_string())?;
-    let blocks: Vec<(Id, String)> = doc.views.iter().map(|v| (v.id(), view_block_name(v.id()))).collect();
-    let numbered = numbered_viewports(d, &blocks);
+    let font = frame_font(d);
+    let columns = IssueColumns::new(&font);
     let info = doc.sheet_info.clone().unwrap_or_default();
     let project = if info.project.is_empty() { doc.name.clone() } else { info.project.clone() };
     let mut out = Vec::new();
@@ -442,11 +511,15 @@ fn plan(d: &Drawing) -> std::result::Result<Vec<LayoutPlan>, String> {
             }
             continue;
         };
-        let mut labels: Vec<String> = numbered
+        let shows = |e: &Entity| {
+            let shown = named(e).and_then(|(view, assembly)| view.or(assembly));
+            shown.is_some_and(|id| doc.views.iter().any(|v| v.id() == id))
+        };
+        let mut labels: Vec<String> = l
+            .entities
             .iter()
-            .filter(|(_, _, ln, _)| *ln == l.name)
-            .filter_map(|(_, _, _, h)| match l.entities.get(*h).map(|e| &e.kind) {
-                Some(EntityKind::Viewport(vp)) => Some(scale_label(viewport_scale(vp))),
+            .filter_map(|e| match &e.kind {
+                EntityKind::Viewport(vp) if shows(e) => Some(scale_label(viewport_scale(vp))),
                 _ => None,
             })
             .collect();
@@ -467,9 +540,9 @@ fn plan(d: &Drawing) -> std::result::Result<Vec<LayoutPlan>, String> {
             info.client.clone(),
             project.clone(),
         ];
-        values.extend(issue_values(&sheet_issues(&info.issues, l)));
-        let w = wanted(&sheet, values);
-        let stale = d.block(&w.block).is_some_and(|b| !block_is(b, &frame_contents(&sheet)));
+        values.extend(issue_values(&sheet_issues(&info.issues, l), &columns));
+        let w = wanted(&sheet, &font, values);
+        let stale = d.block(&w.block).is_some_and(|b| !block_is(b, &frame_contents(&sheet, &columns)));
         let mut lp = LayoutPlan { layout: l.name.clone(), ..LayoutPlan::default() };
         match frames.next() {
             Some(e) => {
@@ -491,7 +564,7 @@ fn plan(d: &Drawing) -> std::result::Result<Vec<LayoutPlan>, String> {
 
 /// What a page's frame block holds: the printable rectangle, the strip's edge, a divider above every
 /// cell and issue row, each cell's label in its top-left corner and the ISSUES heading.
-fn frame_contents(sheet: &Sheet) -> Vec<EntityKind> {
+fn frame_contents(sheet: &Sheet, columns: &IssueColumns<'_>) -> Vec<EntityKind> {
     let g = geometry(sheet);
     let (x0, y0, x1, y1) = (g.min.0, g.min.1, g.max.0, g.max.1);
     let mut segments =
@@ -504,8 +577,8 @@ fn frame_contents(sheet: &Sheet) -> Vec<EntityKind> {
         out.push(EntityKind::Text(text(at, g.label, 1.0, &title_case(tag))));
     }
     if let Some((bottom, row, h)) = g.issues.last().copied() {
-        for (word, chars) in ISSUE_HEADING {
-            let at = Vec3::new(g.strip_x + g.pad + chars * h * CHAR_ADVANCE, bottom + (row - h) / 2.0, 0.0);
+        for (word, start) in ISSUE_HEADING.into_iter().zip(columns.starts) {
+            let at = Vec3::new(g.strip_x + g.pad + start * h, bottom + (row - h) / 2.0, 0.0);
             out.push(EntityKind::Text(text(at, h, 1.0, word)));
         }
     }
@@ -527,7 +600,7 @@ fn block_is(b: &Block, want: &[EntityKind]) -> bool {
 
 /// A page's block definition, on layer `0`: made when missing, rebuilt when it holds anything else.
 fn ensure_block(d: &mut Drawing, name: &str, sheet: &Sheet) -> std::result::Result<(), String> {
-    let want = frame_contents(sheet);
+    let want = frame_contents(sheet, &IssueColumns::new(&frame_font(d)));
     if d.block(name).is_some_and(|b| block_is(b, &want)) {
         return Ok(());
     }
@@ -1244,6 +1317,17 @@ mod tests {
         i.attribs.iter().find(|a| a.tag == tag).map_or_else(|| "-".to_owned(), |a| a.text.value.clone())
     }
 
+    /// An issue row's parts, whatever spaces line them up.
+    fn parts(i: &Insert, tag: &str) -> String {
+        val(i, tag).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// How wide `a` prints.
+    fn drawn_width(s: &Session, a: &Attrib) -> T<f64> {
+        let font = cadcraft_render::style_font(&s.doc()?.text_style(&a.text.style).cloned().unwrap_or_default());
+        Ok(cadcraft_fonts::text_width(&font, &a.text.value, a.text.height, a.text.width_factor))
+    }
+
     /// The one frame's (SHEET, TITLE, SCALE, PROJECT).
     fn four(s: &Session, name: &str) -> T<(String, String, String, String)> {
         let f = frames(s, name)?;
@@ -1299,9 +1383,20 @@ mod tests {
         s.execute("assemblyplan", &json!({ "viewId": plan.0 }))?;
         s.execute("newsheet", &json!({ "name": "S2", "assemblyIds": [plan.0] }))?;
         let f = four(&s, "S2")?;
-        assert_eq!((f.1.as_str(), f.2.as_str()), ("Ground framing", ""));
+        assert_eq!((f.1.as_str(), f.2.as_str()), ("Ground framing", "1:50"));
         s.execute("newsheet", &json!({ "name": "S3", "viewIds": [d1.0], "assemblyIds": [plan.0] }))?;
         assert_eq!(four(&s, "S3")?.1, "Views");
+
+        let mut s = two_plans()?;
+        let plans: Vec<u64> = read_document(s.doc()?)?.views.iter().map(|v| v.id().0).collect();
+        let mut sections = Vec::new();
+        for (name, y) in [("A", 1000), ("B", 2000)] {
+            let line = json!({ "name": name, "hostViewId": plans[0], "cutFrom": {"x": 0, "y": y}, "cutTo": {"x": 5000, "y": y} });
+            sections.push(id(&s.execute("newsectionline", &line)?)?.0);
+        }
+        s.execute("newsheet", &json!({ "name": "S1", "viewIds": plans }))?;
+        s.execute("newsheet", &json!({ "name": "S2", "viewIds": sections }))?;
+        assert_eq!((four(&s, "S1")?.1, four(&s, "S2")?.1), ("Plans".to_owned(), "Sections".to_owned()));
         Ok(())
     }
 
@@ -1329,8 +1424,8 @@ mod tests {
             s.execute("titleblock", &json!({ "address": "x".repeat(200) }))?;
             let i = frames(&s, "A501")?.remove(0).1;
             let a = i.attribs.iter().find(|a| a.tag == "ADDRESS").ok_or("no ADDRESS")?;
-            let width = 200.0 * a.text.height * CHAR_ADVANCE * a.text.width_factor;
-            assert!(a.text.insert.x + width <= g.max.0, "{paper}");
+            let width = drawn_width(&s, a)?;
+            assert!(a.text.insert.x + width <= g.max.0 - g.pad + 1e-6, "{paper}");
         }
         Ok(())
     }
@@ -1362,22 +1457,22 @@ mod tests {
         for name in ["A101", "A102"] {
             let i = frames(&s, name)?.remove(0).1;
             assert_eq!(
-                ["ISSUE1", "ISSUE2", "ISSUE3", "ISSUE4"].map(|t| val(&i, t)),
-                ["1  2026-11-01  Issued for review", "2  2026-11-02  Issued for permit", "3  2026-11-03  Issued for tender", ""].map(str::to_owned),
+                ["ISSUE1", "ISSUE2", "ISSUE3", "ISSUE4"].map(|t| parts(&i, t)),
+                ["1 2026-11-01 Issued for review", "2 2026-11-02 Issued for permit", "3 2026-11-03 Issued for tender", ""].map(str::to_owned),
                 "{name}"
             );
         }
         let handle = frames(&s, "A101")?[0].0;
         s.undo()?;
-        assert_eq!(val(&frames(&s, "A101")?[0].1, "ISSUE3"), "", "undo takes the row with it");
+        assert_eq!(parts(&frames(&s, "A101")?[0].1, "ISSUE3"), "", "undo takes the row with it");
         s.redo()?;
 
         // Removing keeps the others' numbers; the next one is one past the highest.
         let r = s.execute("issue", &json!({ "remove": 2 }))?;
         assert_eq!(r["issues"].as_array().map(|a| a.iter().map(|i| i["number"].clone()).collect::<Vec<_>>()), Some(vec![json!(1), json!(3)]));
         let i = frames(&s, "A101")?.remove(0).1;
-        assert_eq!(val(&i, "ISSUE2"), "3  2026-11-03  Issued for tender");
-        assert_eq!(val(&i, "ISSUE3"), "");
+        assert_eq!(parts(&i, "ISSUE2"), "3 2026-11-03 Issued for tender");
+        assert_eq!(parts(&i, "ISSUE3"), "");
         assert!(s.execute("issue", &json!({ "remove": 2 })).is_err(), "no issue 2 now");
         let r = s.execute("issue", &json!({ "description": "Rev" }))?;
         assert_eq!(r["issues"][2]["number"], json!(4));
@@ -1396,7 +1491,7 @@ mod tests {
             e.execute("issue", &json!({ "description": format!("I{k}"), "date": "d" }))?;
         }
         let i = frames(&e, "A102")?.remove(0).1;
-        assert_eq!(ISSUE_TAGS.map(|t| val(&i, t)), ["3  d  I3", "4  d  I4", "5  d  I5", "6  d  I6", "7  d  I7", "8  d  I8"].map(str::to_owned));
+        assert_eq!(ISSUE_TAGS.map(|t| parts(&i, t)), ["3 d I3", "4 d I4", "5 d I5", "6 d I6", "7 d I7", "8 d I8"].map(str::to_owned));
         assert_eq!(frames(&s, "A101")?[0].0, handle, "updated in place");
 
         // An empty description is refused and changes nothing.
@@ -1463,6 +1558,60 @@ mod tests {
     }
 
     #[test]
+    fn long_names_and_issues_stay_inside_their_cells() -> R {
+        for paper in ["ARCH D", "A3"] {
+            let (mut s, plan, ..) = room()?;
+            s.execute("sheetsize", &json!({ "paper": paper }))?;
+            s.execute("newsheet", &json!({ "name": "A101", "viewIds": [plan.0] }))?;
+            let long = "Mammoth Meadow Community Wellness Centre";
+            assert_eq!(long.len(), 40);
+            s.execute("titleblock", &json!({ "project": long }))?;
+            s.execute("issue", &json!({ "description": long, "date": "2026-12-24" }))?;
+            let g = geometry(&cadcraft_render::sheet(s.doc()?, "A101").ok_or("no sheet")?);
+            let i = frames(&s, "A101")?.remove(0).1;
+            for tag in ["PROJECT", "ISSUE1"] {
+                let a = i.attribs.iter().find(|a| a.tag == tag).ok_or("no attribute")?;
+                assert!(a.text.width_factor < 1.0, "{paper} {tag}: narrowed");
+            }
+            for a in &i.attribs {
+                assert!(a.text.insert.x + drawn_width(&s, a)? <= g.max.0 - g.pad + 1e-6, "{paper}: {} in its cell", a.tag);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_rows_line_up_under_their_heading() -> R {
+        let mut s = two_plans()?;
+        s.execute("sheetset", &json!({}))?;
+        for _ in 0..11 {
+            s.execute("issue", &json!({ "description": "Rev", "date": "2026-12-24" }))?;
+        }
+        let i = frames(&s, "A101")?.remove(0).1;
+        let font = frame_font(s.doc()?);
+        let width = |t: &str| cadcraft_fonts::text_width(&font, t, ISSUE_TEXT_MM, 1.0);
+        let texts = block_texts(&s, &i.block)?;
+        let heads: Vec<(f64, f64)> = ISSUE_HEADING
+            .iter()
+            .filter_map(|w| texts.iter().find(|t| t.0 == *w && (t.2 - ISSUE_TEXT_MM).abs() < 1e-9))
+            .map(|t| (t.1.x, t.1.x + width(&t.0)))
+            .collect();
+        assert_eq!(heads.len(), 3);
+        assert!(heads.windows(2).all(|w| w[0].1 + width("0") <= w[1].0 + 1e-6), "a character apart: {heads:?}");
+        // One- and two-digit numbers.
+        for (tag, number) in [("ISSUE1", "6"), ("ISSUE6", "11")] {
+            let a = i.attribs.iter().find(|a| a.tag == tag).ok_or("no row")?;
+            assert_eq!(a.text.width_factor, 1.0, "{tag}");
+            for (word, head) in [number, "2026-12-24", "Rev"].iter().zip(&heads) {
+                let before = a.text.value.split(word).next().ok_or("no part")?;
+                let x = a.text.insert.x + width(&format!("{before}0")) - width("0");
+                assert!((x - head.0).abs() <= (width("00") - width("0")) / 2.0 + 1e-6, "{tag} {word}: {x} under {}", head.0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_small_page_shrinks_the_whole_strip_to_fit() -> R {
         // ARCH A portrait is narrow (the strip shrinks with it); A5 landscape is short.
         for (paper, landscape) in [("ARCH A", false), ("A5", true)] {
@@ -1493,11 +1642,11 @@ mod tests {
         assert_eq!(today.len(), 10);
         s.input(Input::Enter)?;
         assert!(s.current_prompt().is_none());
-        assert_eq!(val(&frames(&s, "A101")?[0].1, "ISSUE1"), format!("1  {today}  Issued for permit"));
+        assert_eq!(parts(&frames(&s, "A101")?[0].1, "ISSUE1"), format!("1 {today} Issued for permit"));
         s.start("issue")?;
         s.input(Input::Text("Rev".into()))?;
         s.input(Input::Text("2027-01-02".into()))?;
-        assert_eq!(val(&frames(&s, "A102")?[0].1, "ISSUE2"), "2  2027-01-02  Rev");
+        assert_eq!(parts(&frames(&s, "A102")?[0].1, "ISSUE2"), "2 2027-01-02 Rev");
         Ok(())
     }
 
@@ -1555,7 +1704,7 @@ mod tests {
 
         s.execute("titleblock", &json!({ "project": "P", "address": "A", "drawnBy": "D", "date": "2026-11-05" }))?;
         let i = frames(&s, "A102")?.remove(0).1;
-        assert_eq!(["PROJECT", "ADDRESS", "DRAWN", "DATE", "CLIENT"].map(|t| val(&i, t)), ["P", "A", "D", "2026-11-05", "X"].map(str::to_owned));
+        assert_eq!(["PROJECT", "ADDRESS", "DRAWN", "DATE", "CLIENT"].map(|t| parts(&i, t)), ["P", "A", "D", "2026-11-05", "X"].map(str::to_owned));
         assert_eq!(frames(&s, "A101")?[0].0, handle, "updated in place");
         s.undo()?;
         s.undo()?;
@@ -1771,7 +1920,7 @@ mod tests {
     }
 
     fn row(s: &Session, name: &str, tag: &str) -> T<String> {
-        Ok(val(&frames(s, name)?.remove(0).1, tag))
+        Ok(parts(&frames(s, name)?.remove(0).1, tag))
     }
 
     /// Two sheets A101 and A102, issue 1 set-wide, revision 2 on A102, revision 3 on no sheet.
@@ -1789,8 +1938,8 @@ mod tests {
     #[test]
     fn a_revision_lists_only_on_the_sheets_it_touches() -> R {
         let mut s = revised()?;
-        assert_eq!((row(&s, "A101", "ISSUE1")?, row(&s, "A101", "ISSUE2")?), ("1  d1  Issued for permit".to_owned(), String::new()));
-        assert_eq!(row(&s, "A102", "ISSUE2")?, "2  d2  Rev A");
+        assert_eq!((row(&s, "A101", "ISSUE1")?, row(&s, "A101", "ISSUE2")?), ("1 d1 Issued for permit".to_owned(), String::new()));
+        assert_eq!(row(&s, "A102", "ISSUE2")?, "2 d2 Rev A");
         assert_eq!(row(&s, "A102", "ISSUE3")?, "", "revision 3 names no sheet and has no delta");
 
         // A delta lists revision 3 on A101 alone, in revdelta's own undo step.
@@ -1798,7 +1947,7 @@ mod tests {
         let r = s.execute("revdelta", &json!({ "issue": 3, "at": [100, 120], "layout": "A101" }))?;
         assert_eq!(undo_len(&s)?, n + 1);
         assert_eq!(r["message"], json!("Revision 3 delta on A101."));
-        assert_eq!(row(&s, "A101", "ISSUE2")?, "3  d3  Rev B");
+        assert_eq!(row(&s, "A101", "ISSUE2")?, "3 d3 Rev B");
         assert_eq!(row(&s, "A102", "ISSUE3")?, "");
         let d = deltas(&s, "A101")?;
         assert_eq!(d.len(), 1);
@@ -1820,7 +1969,7 @@ mod tests {
         s.undo()?;
         assert_eq!(row(&s, "A101", "ISSUE2")?, "");
         s.redo()?;
-        assert_eq!(row(&s, "A101", "ISSUE2")?, "3  d3  Rev B");
+        assert_eq!(row(&s, "A101", "ISSUE2")?, "3 d3 Rev B");
 
         // A DXF round trip keeps the issues, the delta and the listing.
         let bytes = cadcraft_io::write(s.doc()?, "t.dxf").map_err(|e| format!("{e:?}"))?;
@@ -1944,12 +2093,12 @@ mod tests {
         s.execute("layout.rename", &json!({ "from": "A102", "to": "A1.2" }))?;
         assert_eq!(undo_len(&s)?, n + 1, "one undo step");
         assert_eq!((row(&s, "A1.2", "SHEET")?, row(&s, "A1.2", "TITLE")?), ("A1.2".to_owned(), "Upper".to_owned()));
-        assert_eq!(row(&s, "A1.2", "ISSUE2")?, "2  d2  Rev A");
+        assert_eq!(row(&s, "A1.2", "ISSUE2")?, "2 d2 Rev A");
         assert_eq!(read_document(s.doc()?)?.sheet_info.ok_or("no info")?.issues[1].sheets, ["A1.2"]);
         s.undo()?;
-        assert_eq!((row(&s, "A102", "TITLE")?, row(&s, "A102", "ISSUE2")?), ("Upper".to_owned(), "2  d2  Rev A".to_owned()));
+        assert_eq!((row(&s, "A102", "TITLE")?, row(&s, "A102", "ISSUE2")?), ("Upper".to_owned(), "2 d2 Rev A".to_owned()));
         s.redo()?;
-        assert_eq!((row(&s, "A1.2", "TITLE")?, row(&s, "A1.2", "ISSUE2")?), ("Upper".to_owned(), "2  d2  Rev A".to_owned()));
+        assert_eq!((row(&s, "A1.2", "TITLE")?, row(&s, "A1.2", "ISSUE2")?), ("Upper".to_owned(), "2 d2 Rev A".to_owned()));
 
         s.execute("layout.delete", &json!({ "name": "A1.2" }))?;
         assert_eq!(titles(&s)?, [("A101".to_owned(), "Main".to_owned())]);
@@ -2017,7 +2166,7 @@ mod tests {
         assert!(s.current_prompt().is_none());
         let d = deltas(&s, "A101")?;
         assert_eq!((d.len(), d[0].1.insert.x, d[0].1.insert.y), (1, 50.0, 60.0));
-        assert_eq!(row(&s, "A101", "ISSUE2")?, "2  d2  Rev A");
+        assert_eq!(row(&s, "A101", "ISSUE2")?, "2 d2 Rev A");
         assert_eq!(row(&s, "A102", "ISSUE2")?, "");
         Ok(())
     }
