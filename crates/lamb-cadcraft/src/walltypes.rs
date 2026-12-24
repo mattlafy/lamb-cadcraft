@@ -3,8 +3,8 @@
 //!
 //! A wall type is an edge detail (a detail whose reference is one face line, not a corner) that
 //! resolves onto at least one wall run of a plan or section view ([`resolve_view_details`]); corner,
-//! opening and end details are not wall types. A type first met on a section's run whose first face is
-//! on a layer starting `FLOOR` or `SLAB` is marked `F`, `ROOF` `R`, and every other type `W` (LAMB
+//! opening and end details are not wall types. A type first met in a section, whose
+//! longest run there has either face on a layer starting `FLOOR` or `SLAB` is marked `F`, `ROOF` `R`, and every other type `W` (LAMB
 //! T810); each letter counts from 1 in the order its types are first met — views in document order,
 //! runs in graph order — and the table lists W, then F, then R. A detail whose build-up cannot be
 //! read ([`detail_layers`]) is skipped.
@@ -14,7 +14,8 @@
 //! ([`crate::sheetset`]), created without viewports when absent) at paper point `at`, placed and
 //! replaced as [`crate::schedule`]'s opening schedule is, continuing on `A611`, … when long. Build-up is each layer's whole-mm thickness
 //! then its name, `·`-separated from the reference face (`13 GYP · 140 STUD`; a zero-thickness layer
-//! shows its name alone); Thickness the largest band offset; Repeats `STUD @ 406` per repeat (its
+//! shows its name alone, and a layer met twice is listed twice); Thickness the distance across the
+//! layers and the reference; Repeats `STUD @ 406` per repeat (its
 //! first member's layer and pitch length); Used in the views' names in document order. One undo
 //! step; no wall types is refused, nothing changed. Returns `{layout, handle, rows: [{mark, detail,
 //! buildUp, thicknessMm, repeats, usedIn}], message}`.
@@ -92,14 +93,22 @@ fn repeats_text(d: &Drawing, detail: Id) -> String {
 /// The letters of the marks, in the order the table lists them: walls, floors and slabs, roofs.
 const LETTERS: [char; 3] = ['W', 'F', 'R'];
 
-/// The letter of a type first met on `run` of a section, from the layer of the run's first face.
-fn section_letter(p: &DrawingProject<'_>, run: &WallRun) -> char {
-    let [face, _] = &run.faces;
-    let layer = p.entity(face.from.entity_id).and_then(|e| p.layers().iter().find(|l| l.id == e.layer_id));
-    match layer.map(|l| l.name.as_str()) {
-        Some(n) if starts_with_ci(n, "FLOOR") || starts_with_ci(n, "SLAB") => 'F',
-        Some(n) if starts_with_ci(n, "ROOF") => 'R',
-        _ => 'W',
+/// The letter of a type whose longest run in a section is `run`, from the layers of both the run's faces
+/// (LAMB T823; one may be the end of a wall standing on the floor): `F` when either is a floor's or
+/// a slab's, else `R` when either is a roof's, else `W`.
+pub(crate) fn section_letter(p: &DrawingProject<'_>, run: &WallRun) -> char {
+    let on = |prefix: &str| {
+        run.faces.iter().any(|face| {
+            let layer = p.entity(face.from.entity_id).and_then(|e| p.layers().iter().find(|l| l.id == e.layer_id));
+            layer.is_some_and(|l| starts_with_ci(&l.name, prefix))
+        })
+    };
+    if on("FLOOR") || on("SLAB") {
+        'F'
+    } else if on("ROOF") {
+        'R'
+    } else {
+        'W'
     }
 }
 
@@ -123,7 +132,7 @@ fn wall_types(d: &Drawing) -> Vec<WallType> {
         let Ok((runs, _)) = resolve_view_details(d, v.id()) else { continue };
         // Read only for a section where some type is first met.
         let mut section = None;
-        for (i, detail) in runs.iter().enumerate().filter_map(|(i, r)| Some((i, named(r)?))) {
+        for detail in runs.iter().filter_map(named) {
             let edge = matches!(detail_reference(d, detail), Ok(Some(r)) if r.corner.is_none());
             if !edge {
                 continue;
@@ -139,8 +148,13 @@ fn wall_types(d: &Drawing) -> Vec<WallType> {
                             (p, graph)
                         });
                     }
-                    let run = section.as_ref().and_then(|(p, graph)| Some((p, graph.runs.get(i)?)));
-                    found.push((detail, run.map_or('W', |(p, run)| section_letter(p, run)), vec![name]));
+                    // The type's longest run there: a short one can pair the ends of the walls above
+                    // and below a floor.
+                    let letter = section.as_ref().and_then(|(p, graph)| {
+                        let its = graph.runs.iter().zip(&runs).filter(|(_, r)| named(r) == Some(detail)).map(|(run, _)| run);
+                        Some(section_letter(p, its.max_by(|a, b| run_length(a).total_cmp(&run_length(b)))?))
+                    });
+                    found.push((detail, letter.unwrap_or('W'), vec![name]));
                 }
             }
         }
@@ -170,7 +184,8 @@ pub fn wall_type_rows(d: &Drawing) -> Vec<WallTypeRow> {
             .map(|l| if l.thickness.round() == 0.0 { l.layer.clone() } else { format!("{:.0} {}", l.thickness, l.layer) })
             .collect::<Vec<_>>()
             .join(" · ");
-        let thickness_mm = layers.iter().map(|l| l.offset + l.thickness).fold(0.0, f64::max).round();
+        let inner = layers.iter().map(|l| l.offset + l.thickness).fold(0.0, f64::max);
+        let thickness_mm = (inner - layers.iter().map(|l| l.offset).fold(0.0, f64::min)).round();
         rows.push(WallTypeRow { mark, detail, name: view.name().to_owned(), build_up, thickness_mm, repeats: repeats_text(d, detail), used_in });
     }
     rows
@@ -661,7 +676,7 @@ mod tests {
         assert_eq!(r["rows"][1]["repeats"], "STUD @ 406", "{r}");
         assert_eq!(
             body(&s)?,
-            [["W1", "D1", "CLAD · 150 GYP", "200", "", "Ground, Upper"], ["W2", "SD", "250 GYP", "300", "STUD @ 406", "A-A"],],
+            [["W1", "D1", "20 CLAD · 200 GYP", "220", "", "Ground, Upper"], ["W2", "SD", "300 GYP", "300", "STUD @ 406", "A-A"],],
             "{r}"
         );
         let n = undo_len(&s)?;
@@ -808,6 +823,39 @@ mod tests {
         assert!(crate::annotations::settled(&back)?, "the observer would change nothing after a round trip");
         s.execute("walltags", &json!({ "viewId": sec.0, "off": true }))?;
         assert!(hexagons(&s, sec)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_floor_between_the_walls_under_and_on_it_is_f_in_the_section_and_on_a604() -> R {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        crate::maintain::install(&mut s);
+        let plan = id(&s.execute("lambproject", &json!({}))?)?;
+        let fd = edge_detail_cut(&mut s, "FD", [20.0, 300.0], "vertical")?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let r =
+            s.execute("newsectionline", &json!({ "name": "A-A", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 0}, "cutTo": {"x": 5000, "y": 0} }))?;
+        let sec = id(&r)?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        let before = view_handles(&s)?;
+        let walls = [[0.0, 0.0, 200.0, 2700.0], [3800.0, 0.0, 4000.0, 2700.0], [0.0, 3000.0, 200.0, 5400.0], [3800.0, 3000.0, 4000.0, 5400.0]];
+        for (layer, rects) in [("WALL-EXT", &walls[..]), ("FLOOR", &[[0.0, 2700.0, 4000.0, 3000.0]][..])] {
+            s.execute("layer.new", &json!({ "name": layer, "current": true }))?;
+            for [x0, y0, x1, y1] in rects {
+                s.execute("pline", &json!({ "vertices": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "closed": true }))?;
+            }
+        }
+        let cut: Vec<String> = view_handles(&s)?.iter().filter(|h| !before.contains(h)).map(|h| format!("{:X}", h.0)).collect();
+        s.execute("setrole", &json!({ "handles": cut, "role": "cut" }))?;
+        s.execute("layer.new", &json!({ "name": "TAGS", "current": true }))?;
+        s.execute("detailtag", &json!({ "detailViewId": fd.0, "tip": {"x": 2000.0, "y": 3000.0}, "bubble": {"x": 2000.0, "y": 3600.0} }))?;
+        s.execute("walltags", &json!({ "viewId": sec.0 }))?;
+        let marks: Vec<String> = hexagons(&s, sec)?.into_iter().map(|h| h.2).collect();
+        assert!(!marks.is_empty() && marks.iter().all(|m| m == "F1"), "{marks:?}");
+        s.execute("walltypes", &json!({}))?;
+        assert_eq!(body(&s)?.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), ["F1"]);
         Ok(())
     }
 

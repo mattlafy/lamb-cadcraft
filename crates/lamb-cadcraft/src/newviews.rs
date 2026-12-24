@@ -6,7 +6,8 @@
 //!   cutHeightMm?}` (`np`, LAMB ▸ New View ▸ New Offset Plan): a new level and a placed plan on it, a
 //!   floor-to-floor distance above the from-plan's level or at an absolute floor elevation, with
 //!   the from-plan's transform; then edit the new plan. In `height` mode `fromViewId` may be
-//!   omitted: identity transform, level order one past the highest.
+//!   omitted: identity transform.
+//!   A new level's order goes by its floor elevation ([`order_at`]).
 //! - Interactive NEWPLAN (LAMB T507, the TS app's New Plan) is the same machine:
 //!   `New plan [Offset/Height/Floating/Site] <Offset>` from the edited placed plan, else the first placed
 //!   plan; `[Height/Floating/Site] <Height>` with none. Plans are placed by default; `Floating` asks a
@@ -61,7 +62,6 @@ struct PlanSpec {
     name: Option<String>,
     floor: f64,
     cut_height: Option<f64>,
-    order: f64,
     transform: Transform2D,
 }
 
@@ -72,6 +72,7 @@ fn create_level_and_plan(s: &mut Session, spec: PlanSpec) -> Result<Value> {
         Some(n) => (n.clone(), n),
         None => (default_level_name(doc.levels.len()), default_plan_name(&doc, spec.floor)),
     };
+    let order = order_at(&doc, spec.floor);
     let cut = spec.cut_height.unwrap_or(doc.defaults.default_cut_height_mm);
     let d = s.doc_mut()?;
     let level_id = Id(d.new_handle().0);
@@ -80,14 +81,25 @@ fn create_level_and_plan(s: &mut Session, spec: PlanSpec) -> Result<Value> {
     let view_id = create_view(d, plan).map_err(other)?;
     let mut doc = read_document(d).map_err(other)?;
     let floor_elevation = authored_field(spec.floor, view_id, Actor::User { user_id: "local".into() }, &now());
-    doc.levels.push(Level { id: level_id, name: level_name, order: spec.order, floor_elevation });
+    doc.levels.push(Level { id: level_id, name: level_name, order, floor_elevation });
     write_document(d, &doc).map_err(other)?;
     Ok(json!({ "viewId": view_id.0, "levelId": level_id.0 }))
 }
 
-/// One past the highest level `order`, 0 with no levels.
-fn next_order(doc: &LambDocument) -> f64 {
-    doc.levels.iter().map(|l| l.order).reduce(f64::max).map_or(0.0, |m| m + 1.0)
+/// The `order` of a new level at `floor` (LAMB T823): halfway between those of its neighbours by
+/// floor elevation (a level at `floor` is below it), one past the largest with none above, one
+/// before the smallest with none below, 0 with no levels.
+fn order_at(doc: &LambDocument, floor: f64) -> f64 {
+    let key = |l: &&Level| (l.floor_elevation.value, l.order);
+    let by_height = |a: &&Level, b: &&Level| key(a).0.total_cmp(&key(b).0).then(key(a).1.total_cmp(&key(b).1));
+    let below = doc.levels.iter().filter(|l| l.floor_elevation.value <= floor).max_by(by_height);
+    let above = doc.levels.iter().filter(|l| l.floor_elevation.value > floor).min_by(by_height);
+    let orders = doc.levels.iter().map(|l| l.order);
+    match (below, above) {
+        (Some(b), Some(a)) => (b.order + a.order) / 2.0,
+        (_, None) => orders.reduce(f64::max).map_or(0.0, |m| m + 1.0),
+        (None, _) => orders.reduce(f64::min).map_or(0.0, |m| m - 1.0),
+    }
 }
 
 fn default_level_name(levels: usize) -> String {
@@ -157,8 +169,8 @@ pub(crate) fn newoffsetplan(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "`mode` must be \"offset\" or \"height\""));
     }
     let from = p.get("fromViewId").filter(|v| !v.is_null());
-    let (from_floor, order, transform) = if from.is_none() && mode == Some("height") {
-        (0.0, next_order(&read_document(s.doc()?).map_err(other)?), IDENTITY_TRANSFORM)
+    let (from_floor, transform) = if from.is_none() && mode == Some("height") {
+        (0.0, IDENTITY_TRANSFORM)
     } else {
         let from = from.and_then(id_value).ok_or_else(|| bad(CMD, "`fromViewId` is required"))?;
         let doc = read_document(s.doc()?).map_err(other)?;
@@ -168,12 +180,12 @@ pub(crate) fn newoffsetplan(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(other("fromViewId must be a placed plan"));
         };
         let level = doc.levels.iter().find(|l| l.id == *level_id);
-        (level.map_or(0.0, |l| l.floor_elevation.value), level.map_or(0.0, |l| l.order) + 1.0, *transform)
+        (level.map_or(0.0, |l| l.floor_elevation.value), *transform)
     };
     let infer = crate::sweeps::infer_param(CMD, p)?;
     let floor = if mode == Some("offset") { from_floor + num(CMD, p, "floorToFloorMm")? } else { num(CMD, p, "floorElevationMm")? };
     let cut_height = opt_num(CMD, p, "cutHeightMm")?;
-    let r = create_level_and_plan(s, PlanSpec { name: opt_name(p), floor, cut_height, order, transform })?;
+    let r = create_level_and_plan(s, PlanSpec { name: opt_name(p), floor, cut_height, transform })?;
     if let Some(id) = r.get("viewId").and_then(Value::as_u64) {
         enter_space(s, Space::Block(view_block_name(Id(id))))?;
     }
@@ -197,7 +209,7 @@ pub(crate) fn newplanline(s: &mut Session, p: &Value) -> Result<Value> {
     match &vertical.placement {
         // A floating section, built backwards: a plan at the point's height, then the section on it.
         None => {
-            let spec = PlanSpec { name: opt_name(p), floor: local.y, cut_height, order: next_order(&doc), transform: IDENTITY_TRANSFORM };
+            let spec = PlanSpec { name: opt_name(p), floor: local.y, cut_height, transform: IDENTITY_TRANSFORM };
             let r = create_level_and_plan(s, spec)?;
             let plan = r.get("viewId").and_then(id_value).ok_or_else(|| other("no plan created"))?;
             let intent = if vertical.intent == VerticalIntent::Elevation { "elevation" } else { "section" };
@@ -216,19 +228,14 @@ pub(crate) fn newplanline(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(_) => {}
     }
-    let (through, order) = {
+    let through = {
         let proj = DrawingProject::new(s.doc()?).map_err(other)?;
         let view =
             proj.view(from).filter(|v| v.kind == ViewKind::Vertical).ok_or_else(|| other("fromVerticalViewId must be a section or elevation"))?;
         let host = view.host_view_id().and_then(|h| proj.view(h)).ok_or_else(|| other(format!("Vertical view {} has no host view", from.0)))?;
-        let through = plan_placement_through(&view, &host, local).map_err(other)?;
-        let host_order = match host.placement {
-            Some(Placement::Plan { level_id, .. }) => proj.level(*level_id).map_or(0.0, |l| l.order),
-            _ => 0.0,
-        };
-        (through, host_order + 1.0)
+        plan_placement_through(&view, &host, local).map_err(other)?
     };
-    let spec = PlanSpec { name: opt_name(p), floor: through.floor_elevation_mm, cut_height, order, transform: through.transform };
+    let spec = PlanSpec { name: opt_name(p), floor: through.floor_elevation_mm, cut_height, transform: through.transform };
     let r = create_level_and_plan(s, spec)?;
     if infer {
         crate::sweeps::infer_into(&r);
@@ -646,6 +653,25 @@ mod tests {
         assert_eq!(level.floor_elevation.value, 3000.0, "3000 above the ground plan's level");
         assert!(matches!(placement, Placement::Plan { transform, .. } if transform == MOVED), "the ground plan's transform");
         assert!(read_document(s.doc()?)?.views.iter().any(|v| v.id().0 == loose && v.placement().is_none()), "the floating plan is untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_level_s_order_goes_by_its_height() -> R {
+        let (mut s, ground) = project()?;
+        let order = |s: &mut Session, floor: f64| -> Res<f64> {
+            let r = s.execute("newoffsetplan", &json!({ "mode": "height", "fromViewId": ground.0, "floorElevationMm": floor }))?;
+            Ok(level_of(s, Id(r["viewId"].as_u64().ok_or("no id")?))?.0.order)
+        };
+        // Second floor, roof made from the ground plan, a loft between them, a basement.
+        assert_eq!(order(&mut s, 3000.0)?, 1.0);
+        assert_eq!(order(&mut s, 5440.0)?, 2.0);
+        assert_eq!(order(&mut s, 4200.0)?, 1.5);
+        assert_eq!(order(&mut s, -2700.0)?, -1.0);
+        // Plan Here, from a section on the ground plan.
+        let section = with_section(&mut s, ground)?;
+        let r = s.execute("newplanline", &json!({ "fromVerticalViewId": section.0, "localPoint": {"x": 4000, "y": 1500} }))?;
+        assert_eq!(level_of(&s, Id(r["viewId"].as_u64().ok_or("no id")?))?.0.order, 0.5);
         Ok(())
     }
 

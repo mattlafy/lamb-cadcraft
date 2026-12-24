@@ -1,5 +1,5 @@
-//! DETAILNOTES (LAMB T689): an edge detail's generated layer notes, one per layer of its build-up
-//! ([`crate::assembly::detail_layers`]) and one per repeat ([`crate::repeats::detail_repeats`]),
+//! DETAILNOTES (LAMB T689): an edge detail's generated layer notes, one per layer of its build-up, a
+//! layer met twice noted twice ([`crate::assembly::detail_layers`]), and one per repeat ([`crate::repeats::detail_repeats`]),
 //! each with a two-segment leader from the layer to a column of notes past one end of the
 //! reference line. `detailnotes {viewId?, off?}` (`dnote`) adds the detail to, or removes it from,
 //! the document's `detail_note_views`; [`crate::annotations`] writes each listed detail's [`notes`]
@@ -7,8 +7,8 @@
 //! detail does. Off by default: a drafter who writes their own notes is not given a second set.
 //!
 //! A layer's note reads `<thickness> <material>` (`13 Gypsum board`), the material being the CAD
-//! layer's description, or its name when the description is empty; a zero-thickness (one-band)
-//! layer's note is the material alone. A repeat reads `<material> @ <pitch>`, the material its
+//! layer's description, or its name when the description is empty; the note of a detail's
+//! only line is the material alone. A repeat reads `<material> @ <pitch>`, the material its
 //! first member's layer. Corner details get none.
 //!
 //! Layout, in the detail's frame ([`detail_frame`]): the label end `E` is whichever reference end
@@ -358,6 +358,30 @@ mod tests {
         s.start("detailnotes")?;
         s.input(Input::Keyword("Off".into()))?;
         assert!(read_document(s.doc()?)?.detail_note_views.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_partition_drawn_with_shared_lines_has_a_note_for_each_sheet_of_gypsum() -> R {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        let d = Id(s.execute("newdetail", &json!({ "name": "Partition" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": d.0 }))?;
+        let r = line(&mut s, [0.0, 0.0], [1000.0, 0.0])?;
+        s.execute("detailref", &json!({ "handle": format!("{:X}", r.0), "kind": "interior_face" }))?;
+        for (layer, y) in [("GYPSUM", 13.0), ("STUD", 102.0), ("GYPSUM", 115.0)] {
+            if !s.doc()?.layers.iter().any(|l| l.name == layer) {
+                s.execute("layer.new", &json!({ "name": layer }))?;
+            }
+            s.execute("layer.current", &json!({ "name": layer }))?;
+            line(&mut s, [0.0, y], [1000.0, y])?;
+        }
+        let got = notes(s.doc()?, d, 10.0);
+        let texts: Vec<&str> = got.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(texts, ["13 GYPSUM", "89 STUD", "13 GYPSUM"]);
+        let from: Vec<f64> = got.iter().filter_map(|n| n.leader.first()).map(|p| p.y).collect();
+        assert_eq!(from, [6.5, 57.5, 108.5]);
         Ok(())
     }
 
