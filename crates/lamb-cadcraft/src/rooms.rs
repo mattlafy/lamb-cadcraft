@@ -58,7 +58,7 @@ pub fn area_text(area_m2: Option<f64>) -> String {
 }
 
 /// The index of the smallest space containing `at`.
-fn space_at(sides: &WallSides, at: Point2) -> Option<usize> {
+pub(crate) fn space_at(sides: &WallSides, at: Point2) -> Option<usize> {
     (0..sides.spaces.len())
         .filter(|&i| space_contains(&sides.spaces[i], at))
         .min_by(|&a, &b| sides.spaces[a].area_mm2.total_cmp(&sides.spaces[b].area_mm2))
@@ -66,13 +66,19 @@ fn space_at(sides: &WallSides, at: Point2) -> Option<usize> {
 
 /// Every room's tag, in document order. An unreadable drawing has none.
 pub fn room_tags(d: &Drawing) -> Vec<RoomTag> {
-    let Ok(doc) = read_document(d) else { return Vec::new() };
-    if doc.rooms.is_empty() {
-        return Vec::new();
-    }
-    let Ok(p) = DrawingProject::new(d) else { return Vec::new() };
+    room_tags_and_sides(d).0
+}
+
+/// [`room_tags`], and the wall sides of each plan that has a room, worked out once per plan.
+pub(crate) fn room_tags_and_sides(d: &Drawing) -> (Vec<RoomTag>, Vec<(Id, WallSides)>) {
     let mut sides_of: Vec<(Id, WallSides)> = Vec::new();
-    doc.rooms
+    let Ok(doc) = read_document(d) else { return (Vec::new(), sides_of) };
+    if doc.rooms.is_empty() {
+        return (Vec::new(), sides_of);
+    }
+    let Ok(p) = DrawingProject::new(d) else { return (Vec::new(), sides_of) };
+    let tags = doc
+        .rooms
         .iter()
         .map(|r| {
             if !sides_of.iter().any(|(v, _)| *v == r.plan) {
@@ -82,7 +88,8 @@ pub fn room_tags(d: &Drawing) -> Vec<RoomTag> {
             let area_m2 = sides.and_then(|s| space_at(s, r.at).map(|i| inner_area_mm2(&s.spaces[i]) / 1e6));
             RoomTag { plan: r.plan, at: r.at, name: r.name.clone(), number: r.number.clone(), area_m2 }
         })
-        .collect()
+        .collect();
+    (tags, sides_of)
 }
 
 /// The 1-based ordinal of `plan`'s level, levels by floor elevation (then order); or why not.
