@@ -21,12 +21,15 @@
 //! sill z, Sill is sill z minus the floor. With no such section, or no such opening in it, they come
 //! from the jambs' links to an elevation (LAMB T722, [`jamb_extent`]): the vertical extent of the
 //! plan's jamb caps, the straight segments square to the bridge at its ends. One linked cap is
-//! enough; caps that disagree read nothing. An opening neither reads shows `—` in both; nothing is
+//! enough; caps that disagree read nothing, and an extent with no height is passed over (LAMB
+//! T822), so no row has a height of 0. An opening neither reads shows `—` in both; nothing is
 //! guessed from defaults, and blocks used as openings are not read.
 //!
 //! [`crate::annotations`] writes each [`plan_marks`] entry into the plan's annotation block, so the
 //! plan and the schedule agree, and each [`elevation_marks`] entry into its elevation's (LAMB T710).
-//! An elevation marks an opening whose plan `out` faces the viewer (within 45° of the reverse gaze),
+//! An elevation marks an opening of an exterior wall ([`lamb_core::derivation::wall_spaces::RunSides`]
+//! `exterior`, LAMB T822: one inside the house cannot be seen from outside, so neither is one in a
+//! wall standing apart inside a closed space) whose plan `out` faces the viewer (within 45° of the reverse gaze),
 //! whose midpoint projects onto the cut line (`0 ≤ u ≤ length`), and which is not hidden: another
 //! such opening on the same level within [`HIDE_U_MM`] in `u` and nearer the viewer hides it. The
 //! mark sits at the opening's centre, `floor + sill + height / 2`, when its row has both, else at
@@ -57,12 +60,13 @@ use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_ba
 use lamb_core::derivation::read::{EntityRef, ProjectRead};
 use lamb_core::derivation::resolve::{ProvenanceKind, VerticalExtent, resolve_cut_segment};
 use lamb_core::derivation::wall_junctions::{RunEnd, wall_graph};
-use lamb_core::derivation::wall_spaces::outside_on_left;
+use lamb_core::derivation::wall_spaces::{SideKind, boundary_points, outside_on_left};
 use lamb_core::derivation::walls::{RunCurve, WallRun, WallRunParams};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::point::{add2, cross2, dist2, dot2, lerp2, normalize2, sub2};
 use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
+use lamb_core::geometry::triangulate::point_in_loop;
 use lamb_core::model::{AnyView, DrawingLayer, Id, Placement, VerticalIntent};
 use serde_json::{Value, json};
 
@@ -140,6 +144,8 @@ pub(crate) struct Opening {
     pub(crate) wall_width: f64,
     pub(crate) mark: PlanMark,
     pub(crate) door: bool,
+    /// Either wall run it bridges is exterior and no closed space encloses them; only these show on elevations.
+    exterior: bool,
     /// The bridge's opening entities.
     pub(crate) ids: Arc<[Id]>,
     /// The index of its [`crate::schema::OpeningRecord`]; never set on a kept opening.
@@ -166,6 +172,12 @@ fn openings_of_plan(p: &DrawingProject<'_>, plan: Id) -> Vec<Opening> {
     for (bridge, b) in graph.bridges.iter().enumerate() {
         let Some(run) = graph.runs.get(b.a.0) else { continue };
         let outside_left = sides.runs.get(b.a.0).and_then(outside_on_left).unwrap_or(true);
+        let runs = [b.a.0, b.b.0].map(|r| sides.runs.get(r));
+        // A partition that only touches an unbroken wall face joins no wall: the outside is on both its
+        // sides, and the room it stands in encloses it.
+        let apart = runs.iter().flatten().all(|s| s.left == SideKind::Outside && s.right == SideKind::Outside);
+        let enclosed = apart && sides.spaces.iter().any(|s| point_in_loop(&boundary_points(s), lerp2(b.from, b.to, 0.5)));
+        let exterior = !enclosed && runs.iter().flatten().any(|s| s.exterior);
         let along = normalize2(sub2(b.to, b.from));
         let square = Point2 { x: -along.y, y: along.x };
         // `square` is on the run's left or its right; the mark takes the outside of the two.
@@ -176,7 +188,7 @@ fn openings_of_plan(p: &DrawingProject<'_>, plan: Id) -> Vec<Opening> {
         let door = name.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("DOOR"));
         let mark = PlanMark { plan, mark: String::new(), at: lerp2(b.from, b.to, 0.5), out };
         let ids = b.opening_entity_ids.as_slice().into();
-        found.push(Opening { bridge, level: None, from: b.from, to: b.to, wall_width: run.width, mark, door, ids, record: None });
+        found.push(Opening { bridge, level: None, from: b.from, to: b.to, wall_width: run.width, mark, door, exterior, ids, record: None });
     }
     found
 }
@@ -412,7 +424,8 @@ fn opening_clusters(p: &DrawingProject<'_>, view: Id, layers: &[String]) -> Vec<
 /// T722). A cap is a straight segment of any entity of the opening's plan, within
 /// `TOLERANCE.grouping_mm` of either end of the bridge (a point on the wall's centreline) and square
 /// to it within `TOLERANCE.angle_deg`. `None` when no cap has one authored or proposed extent, or
-/// when two differ by more than `TOLERANCE.height_agreement_mm`. `lines` are the plan's ([`plan_lines`]).
+/// when two differ by more than `TOLERANCE.height_agreement_mm`. An extent whose top is not above its
+/// bottom by more than `TOLERANCE.coincidence_mm` (a cap linked to a level line) is passed over. `lines` are the plan's ([`plan_lines`]).
 fn jamb_extent(p: &DrawingProject<'_>, lines: &[(EntityRef<'_>, Vec<ResolvedSegment>)], o: &Opening) -> Option<VerticalExtent> {
     let along = normalize2(sub2(o.to, o.from));
     let square = TOLERANCE.angle_deg.to_radians().sin();
@@ -436,7 +449,7 @@ fn jamb_extent(p: &DrawingProject<'_>, lines: &[(EntityRef<'_>, Vec<ResolvedSegm
             if !matches!(span.provenance, ProvenanceKind::Authored | ProvenanceKind::Proposed) {
                 continue;
             }
-            let Some(extent) = span.extent else { continue };
+            let Some(extent) = span.extent.filter(|x| x.top - x.bottom > TOLERANCE.coincidence_mm) else { continue };
             match &read {
                 Some(first) => {
                     let agree = |a: f64, b: f64| (a - b).abs() <= TOLERANCE.height_agreement_mm;
@@ -557,10 +570,11 @@ fn marks_on_elevations(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<Elevati
     }
     let levels = &doc.levels;
     let rows = rows_of(p, found);
-    // Each opening in global XY: (row index, level, global midpoint, global out, z, floor).
+    // Each exterior opening in global XY: (row index, level, global midpoint, global out, z, floor).
     let placed: Vec<(usize, usize, Point2, Point2, f64, f64)> = found
         .iter()
         .enumerate()
+        .filter(|(_, o)| o.exterior)
         .filter_map(|(i, o)| {
             let level = o.level?;
             let floor = levels.get(level)?.floor_elevation.value;
@@ -759,7 +773,7 @@ pub(crate) fn openingschedule_machine(_s: &Session) -> Result<Box<dyn Interactiv
 pub(crate) mod tests {
     use super::*;
     use crate::annotations::tests::mark_texts;
-    use crate::schema::annotation_block_name;
+    use crate::schema::{annotation_block_name, read_document};
     use cadcraft_engine::cmd::file::{IoHooks, set_io};
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -1288,6 +1302,48 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The room of `s`'s edited `plan` schedules D01 and W01, and of the two only W01, in its south
+    /// wall, is marked on an elevation.
+    fn only_the_window_faces_out(s: &mut Session, plan: Id) -> R {
+        // The door's undecided outside is one of the two, so one of these elevations faces it.
+        let south = elevation(s, plan, "South", (-500.0, -1000.0), (5500.0, -1000.0))?;
+        elevation(s, plan, "North", (5500.0, 5000.0), (-500.0, 5000.0))?;
+        assert_eq!(rows(s)?.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), ["D01", "W01"], "both are scheduled");
+        assert_eq!(mark_texts(s, plan)?.len(), 2, "both are marked on the plan");
+        assert_eq!(elevation_marks(s.doc()?).iter().map(|m| (m.view, m.mark.as_str())).collect::<Vec<_>>(), [(south, "W01")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_partitions_door_is_marked_on_no_elevation() -> R {
+        let (mut s, plan) = project()?;
+        layer(&mut s, "WALL")?;
+        for vertices in [
+            json!([[2000, 0], [0, 0], [0, 4000], [5000, 4000], [5000, 0], [3000, 0]]),
+            json!([[2000, 200], [200, 200], [200, 2000], [1000, 2000]]),
+            json!([[1900, 2000], [4800, 2000], [4800, 200], [3000, 200]]),
+            json!([[1000, 2100], [200, 2100], [200, 3800], [4800, 3800], [4800, 2100], [1900, 2100]]),
+        ] {
+            s.execute("pline", &json!({ "vertices": vertices }))?;
+        }
+        opening(&mut s, "WINDOW", (2000.0, 100.0), (3000.0, 100.0))?;
+        opening(&mut s, "DOOR", (1000.0, 2050.0), (1900.0, 2050.0))?;
+        only_the_window_faces_out(&mut s, plan)
+    }
+
+    #[test]
+    fn a_door_in_a_partition_between_unbroken_wall_faces_is_marked_on_no_elevation() -> R {
+        let (mut s, plan) = window_south()?;
+        layer(&mut s, "WALL-INT")?;
+        for (x0, x1) in [(200.0, 1000.0), (1900.0, 4800.0)] {
+            for y in [2000.0, 2100.0] {
+                s.execute("line", &json!({ "points": [[x0, y], [x1, y]] }))?;
+            }
+        }
+        opening(&mut s, "DOOR", (1000.0, 2050.0), (1900.0, 2050.0))?;
+        only_the_window_faces_out(&mut s, plan)
+    }
+
     /// `window_south` cut at 1200 with WALL-EXT caps closing both jambs, and a South elevation
     /// (u = x + 500) with a WALL-EXT line at each `(plan x, sill, head)`. The plan edited.
     fn jambs_in_elevation(jambs: &[(f64, f64, f64)]) -> T<(Session, Id, Id)> {
@@ -1339,6 +1395,47 @@ pub(crate) mod tests {
         let (s, _, south) = jambs_in_elevation(&[(2000.0, 900.0, 2100.0), (3000.0, 1000.0, 2100.0)])?;
         assert_eq!(height_and_sill(&s)?, pair(NONE, NONE));
         assert_eq!(mark_texts(&s, south)?, [("W01".to_owned(), 3000.0, UNREAD_MARK_Z_MM)]);
+        Ok(())
+    }
+
+    /// Draws a level line at the plan's cut height in elevation `south`, 200 either side of the jamb at
+    /// plan `x`, which links to its cap. The plan edited.
+    fn link_flat(s: &mut Session, plan: Id, south: Id, x: f64) -> R {
+        s.execute("editview", &json!({ "viewId": south.0 }))?;
+        layer(s, "WALL-EXT")?;
+        let ends = {
+            let p = DrawingProject::new(s.doc()?)?;
+            let v = p.view(south).ok_or("no elevation")?;
+            [x + 300.0, x + 700.0].map(|u| vertical_uz_to_local(&v, Uz { u, z: 1200.0 })).map(|q| [q.x, q.y])
+        };
+        let links = read_document(s.doc()?)?.links.len();
+        s.execute("line", &json!({ "points": ends }))?;
+        assert_eq!(read_document(s.doc()?)?.links.len(), links + 1);
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_jamb_linked_to_a_level_line_reads_nothing_and_setcheck_lists_it() -> R {
+        let (mut s, plan, south) = jambs_in_elevation(&[])?;
+        link_flat(&mut s, plan, south, 2000.0)?;
+        assert_eq!(height_and_sill(&s)?, pair(NONE, NONE));
+        assert_eq!(mark_texts(&s, south)?, [("W01".to_owned(), 3000.0, UNREAD_MARK_Z_MM)]);
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(body(&s)?.iter().map(|r| (r[4].clone(), r[5].clone())).collect::<Vec<_>>(), [pair(NONE, NONE)]);
+        let r = s.execute("openingschedule", &json!({}))?;
+        assert_eq!((&r["rows"][0]["height"], &r["rows"][0]["sill"]), (&Value::Null, &Value::Null));
+        let r = s.execute("setcheck", &json!({}))?;
+        let listed = r["findings"].as_array().ok_or("no findings")?.iter().filter(|f| f["kind"] == "openingSize").count();
+        assert_eq!(listed, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_level_line_on_one_jamb_does_not_disagree_with_the_other_jambs_height() -> R {
+        let (mut s, plan, south) = jambs_in_elevation(&[(3000.0, 0.0, 2100.0)])?;
+        link_flat(&mut s, plan, south, 2000.0)?;
+        assert_eq!(height_and_sill(&s)?, pair("2100", "0"));
         Ok(())
     }
 
