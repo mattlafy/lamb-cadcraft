@@ -14,7 +14,7 @@
 //! ([`crate::sheetset`]), created without viewports when absent) at paper point `at`, placed and
 //! replaced as [`crate::schedule`]'s opening schedule is, continuing on `A611`, … when long. Build-up is each layer's whole-mm thickness
 //! then its name, `·`-separated from the reference face (`13 GYP · 140 STUD`; a zero-thickness layer
-//! shows its name alone, and a layer met twice is listed twice); Thickness the distance across the
+//! shows its name alone, a layer met twice is listed twice, and an undrawn cavity reads `25 cavity`); Thickness the distance across the
 //! layers and the reference; Repeats `STUD @ 406` per repeat (its
 //! first member's layer and pitch length); Used in the views' names in document order. One undo
 //! step; no wall types is refused, nothing changed. Returns `{layout, handle, rows: [{mark, detail,
@@ -179,11 +179,7 @@ pub fn wall_type_rows(d: &Drawing) -> Vec<WallTypeRow> {
     for WallType { detail, mark, used_in } in wall_types(d) {
         let Ok(layers) = detail_layers(d, detail) else { continue };
         let Some(view) = doc.views.iter().find(|v| v.id() == detail) else { continue };
-        let build_up = layers
-            .iter()
-            .map(|l| if l.thickness.round() == 0.0 { l.layer.clone() } else { format!("{:.0} {}", l.thickness, l.layer) })
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let build_up = layers.iter().map(|l| l.text(&l.layer)).collect::<Vec<_>>().join(" · ");
         let inner = layers.iter().map(|l| l.offset + l.thickness).fold(0.0, f64::max);
         let thickness_mm = (inner - layers.iter().map(|l| l.offset).fold(0.0, f64::min)).round();
         rows.push(WallTypeRow { mark, detail, name: view.name().to_owned(), build_up, thickness_mm, repeats: repeats_text(d, detail), used_in });
@@ -661,6 +657,20 @@ mod tests {
         assert_eq!((p.message.as_str(), p.default.as_deref()), ("Wall tags", Some("On")));
         s.input(Input::Enter)?;
         assert_eq!(hexagons(&s, plan)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn an_undrawn_cavity_is_listed_and_leaves_the_thickness() -> R {
+        let (mut s, _, [d1, _], _) = two_types(5000.0)?;
+        let first = |s: &Session| -> T<(Id, String, f64)> {
+            Ok(wall_type_rows(s.doc()?).into_iter().next().map(|r| (r.detail, r.build_up, r.thickness_mm)).ok_or("no row")?)
+        };
+        assert_eq!(first(&s)?, (d1, "200 GYP".to_owned(), 200.0));
+        s.execute("editview", &json!({ "viewId": d1.0 }))?;
+        s.execute("layer.new", &json!({ "name": "CLAD", "current": true }))?;
+        line(&mut s, [0.0, 25.0], [1000.0, 25.0])?;
+        assert_eq!(first(&s)?, (d1, "25 CLAD · 25 cavity · 150 GYP".to_owned(), 200.0));
         Ok(())
     }
 

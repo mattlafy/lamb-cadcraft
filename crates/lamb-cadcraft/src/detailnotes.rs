@@ -8,7 +8,7 @@
 //!
 //! A layer's note reads `<thickness> <material>` (`13 Gypsum board`), the material being the CAD
 //! layer's description, or its name when the description is empty; the note of a detail's
-//! only line is the material alone. A repeat reads `<material> @ <pitch>`, the material its
+//! only line is the material alone, and an undrawn cavity's `25 cavity`. A repeat reads `<material> @ <pitch>`, the material its
 //! first member's layer. Corner details get none.
 //!
 //! Layout, in the detail's frame ([`detail_frame`]): the label end `E` is whichever reference end
@@ -75,14 +75,7 @@ pub fn notes(d: &Drawing, detail: Id, scale: f64) -> Vec<Note> {
     let Ok(lines) = detail_lines(d, detail, &r.handles()) else { return Vec::new() };
     let Ok(f) = detail_frame((r.from, r.to), &lines) else { return Vec::new() };
     let Ok(layers) = detail_layers(d, detail) else { return Vec::new() };
-    let mut rows: Vec<(f64, String)> = layers
-        .iter()
-        .map(|l| {
-            let m = material(d, &l.layer);
-            let text = if l.thickness.round() == 0.0 { m } else { format!("{:.0} {m}", l.thickness) };
-            (l.offset + l.thickness / 2.0, text)
-        })
-        .collect();
+    let mut rows: Vec<(f64, String)> = layers.iter().map(|l| (l.offset + l.thickness / 2.0, l.text(&material(d, &l.layer)))).collect();
     for rep in detail_repeats(d, detail).unwrap_or_default() {
         let Some(e) = rep.members.first().and_then(|h| d.entity(*h)) else { continue };
         let Some(c) = centroid(e) else { continue };
@@ -382,6 +375,27 @@ mod tests {
         assert_eq!(texts, ["13 GYPSUM", "89 STUD", "13 GYPSUM"]);
         let from: Vec<f64> = got.iter().filter_map(|n| n.leader.first()).map(|p| p.y).collect();
         assert_eq!(from, [6.5, 57.5, 108.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_undrawn_cavity_is_noted_once_with_its_leader_in_the_gap() -> R {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        let d = Id(s.execute("newdetail", &json!({ "name": "Brick" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": d.0 }))?;
+        let r = line(&mut s, [0.0, 0.0], [1000.0, 0.0])?;
+        s.execute("detailref", &json!({ "handle": format!("{:X}", r.0), "kind": "exterior_face" }))?;
+        for (layer, ys) in [("BRICK", &[90.0][..]), ("SHEATHING", &[115.0, 126.0]), ("STUD", &[266.0]), ("GYPSUM", &[279.0])] {
+            s.execute("layer.new", &json!({ "name": layer, "current": true }))?;
+            for y in ys {
+                line(&mut s, [0.0, *y], [1000.0, *y])?;
+            }
+        }
+        let got: Vec<(String, f64)> = notes(s.doc()?, d, 10.0).into_iter().filter_map(|n| Some((n.text, n.leader.first()?.y))).collect();
+        let want = [("90 BRICK", 45.0), ("25 cavity", 102.5), ("11 SHEATHING", 120.5), ("140 STUD", 196.0), ("13 GYPSUM", 272.5)];
+        assert_eq!(got, want.map(|(t, y)| (t.to_owned(), y)));
         Ok(())
     }
 
