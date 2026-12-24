@@ -17,6 +17,8 @@
 //! - `sheetset {pdf?}` (`sset`): every placed plan, elevation and section on no sheet yet on its own
 //!   sheet (`A1nn`, `A2nn`, `A3nn`), the unplaced assigned details on `A5nn`, tabs in set order,
 //!   optionally plotted to one PDF — see [`crate::sheetset`].
+//! - `setcheck {}` (`scheck`): what is missing or wrong in the sheet set, a line each, changing
+//!   nothing — see [`crate::setcheck`].
 //! - `sheetorder {layout, step?, before?, after?}` (`sord`): moves a sheet in plot order, by one LAMB
 //!   sheet or next to a named layout — see [`crate::sheetset`].
 //! - `enlargedsheet {viewId, from, to, scale?, show?}` (`esheet`): a chosen area of a plan, section or
@@ -978,6 +980,12 @@ pub fn commands() -> Vec<CommandSpec> {
             .also(ALSO_INSERT_SHEETS)
             .interactive(crate::detailsheets::detailsheets_machine),
         CommandSpec::new("sheetset", "Sheet Set", crate::sheetset::sheetset).alias(&["sset"]).params("{pdf?}").menu(MENU_SHEETS).also(ALSO_SHEET_SET),
+        CommandSpec::new("setcheck", "Check Sheet Set", crate::setcheck::setcheck)
+            .alias(&["scheck"])
+            .params("{} → {findings: [{kind, sheet?, viewId?, text}], reviewIssues, message}")
+            .noundo()
+            .menu(MENU_SHEETS)
+            .also(ALSO_SHEET_SET),
         CommandSpec::new("sheetorder", "Sheet Order", crate::sheetset::sheetorder)
             .alias(&["sord"])
             .params("{layout, step?, before?, after?} → {order, message}")
@@ -1397,7 +1405,7 @@ mod tests {
             ("Details", &["detailtag", "detailtags", "detailref", "repeat", "detailflip", "detailsave", "detaillibrary"]),
             ("Walls & Framing", &["assemblyplan", "assemblyview", "wallrun", "wallfit", "wallconflicts", "studgrid", "studmove", "resolve"]),
             ("Line Roles", &["setrole", "layerrole", "accept"]),
-            ("Sheets", &["detailsheets", "sheetset", "sheetorder", "enlargedsheet", "sheetsize", "titleblock", "issue"]),
+            ("Sheets", &["detailsheets", "sheetset", "setcheck", "sheetorder", "enlargedsheet", "sheetsize", "titleblock", "issue"]),
             (
                 "Schedules & Notes",
                 &[
@@ -1450,7 +1458,7 @@ mod tests {
             }
         }
         // One-shot commands with no prompts; everything else on the menu prompts.
-        let one_shot = ["lambproject", "panelock", "ucsalign", "ghosthide", "ghostshow", "detailtags", "sheetset", "layerfills"];
+        let one_shot = ["lambproject", "panelock", "ucsalign", "ghosthide", "ghostshow", "detailtags", "sheetset", "setcheck", "layerfills"];
         for (sub, ids) in groups {
             for id in ids.iter().filter(|id| !one_shot.contains(id)) {
                 let c = command_specs().iter().find(|c| c.id == *id).ok_or(*id)?;

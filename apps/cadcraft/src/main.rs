@@ -1258,7 +1258,7 @@ mod tests {
         };
         let all = items(tree(&app));
         let table: &[(&[&str], &[&str])] = &[
-            (&["File", "Sheet Set"], &["sheetset", "sheetorder", "issue"]),
+            (&["File", "Sheet Set"], &["sheetset", "setcheck", "sheetorder", "issue"]),
             (
                 &["Insert", "Views"],
                 &[

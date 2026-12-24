@@ -96,6 +96,7 @@ pub mod schema;
 pub mod script_cli;
 mod sectionrooms;
 pub mod session_cli;
+mod setcheck;
 mod sheetlinks;
 pub mod sheets;
 pub mod sheetset;

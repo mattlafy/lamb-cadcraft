@@ -57,6 +57,11 @@ fn issues(s: &Session) -> Result<Vec<Issue>> {
     Ok(list)
 }
 
+/// How many entries RESOLVE lists.
+pub(crate) fn issue_count(s: &Session) -> Result<usize> {
+    Ok(issues(s)?.len())
+}
+
 /// One issue per place a view and the 3D sliced at its cut plane disagree.
 fn view_mismatch_issues(dp: &DrawingProject<'_>) -> Result<Vec<Issue>> {
     let synthesis = synthesize(dp).map_err(other)?;

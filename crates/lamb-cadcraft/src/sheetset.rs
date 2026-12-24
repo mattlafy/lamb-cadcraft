@@ -67,6 +67,8 @@
 //! and paper space are not stamped. A stamp is not revisited: an entity whose role changes later
 //! keeps its weight until it is set back to ByLayer.
 //!
+//! With `pdf` the message ends with how many things [`crate::setcheck`] (LAMB T805) finds, when any.
+//!
 //! SHEETSIZE (LAMB T633): `sheetsize {paper}` (`ssize`) sets the one project setting new sheets
 //! take their paper from ([`crate::sheets::sheet_page`]), in one undo step, and returns
 //! `{paper, widthMm, heightMm, message}` with the landscape sheet size. Existing sheets are never
@@ -90,10 +92,11 @@
 //! straight after the sheet showing the view, its framing sheet for `assembly`, and after any
 //! enlargements of that view already there; with no such sheet, at the end of the set.
 
-use cadcraft_doc::{Drawing, EntityKind, Handle, Lineweight, LwPolyline, MONOCHROME_CTB, Space};
+use cadcraft_doc::{Drawing, EntityKind, Handle, Lineweight, LwPolyline, MONOCHROME_CTB, Space, Table};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
-use cadcraft_geom::{Bounds2, PolyVertex, Vec2};
+use cadcraft_geom::{Bounds2, PolyVertex, Vec2, Vec3};
 use lamb_core::derivation::read::ProjectRead;
+use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::entities::LineRole;
 use lamb_core::model::{AnyView, Id, VerticalIntent};
@@ -212,7 +215,7 @@ fn order_tabs(d: &mut Drawing, known: &[String]) {
 }
 
 /// The set sheets in tab order.
-fn set_sheets(d: &Drawing) -> Vec<String> {
+pub(crate) fn set_sheets(d: &Drawing) -> Vec<String> {
     let mut ls: Vec<_> = d.layouts.iter().filter(|l| is_set_name(&l.name)).collect();
     ls.sort_by_key(|l| l.tab_order);
     ls.into_iter().map(|l| l.name.clone()).collect()
@@ -226,6 +229,16 @@ fn refresh_list(d: &mut Drawing, known: &[String]) -> Result<Option<Refreshed>> 
     }
     bom::ensure_sheet_layout(d, LIST_SHEET)?;
     order_tabs(d, known);
+    let Some(want) = list_table(d, Point2 { x: 0.0, y: 0.0 })? else { return Ok(None) };
+    bom::refresh_table(d, LIST_SHEET, LIST_TITLE, None, &|at| Table { insert: Vec3::new(at.x, at.y, 0.0), ..want.clone() })
+}
+
+/// The Drawing List of the set sheets as they stand, its top-left corner at `at` (paper mm); `None`
+/// with no sheet but its own to list.
+pub(crate) fn list_table(d: &Drawing, at: Point2) -> Result<Option<Table>> {
+    if set_sheets(d).iter().all(|n| n == LIST_SHEET) {
+        return Ok(None);
+    }
     let issues = read_document(d).map_err(other)?.sheet_info.map(|i| i.issues).unwrap_or_default();
     // A sheet's Rev is the latest issue its own title strip lists, so the two always agree.
     let rev = |n: &str| {
@@ -239,9 +252,7 @@ fn refresh_list(d: &mut Drawing, known: &[String]) -> Result<Option<Refreshed>> 
             vec![n, t, r]
         })
         .collect();
-    bom::refresh_table(d, LIST_SHEET, LIST_TITLE, None, &|at| {
-        bom::schedule_table(LIST_TITLE, &["Sheet", "Title", "Rev"], &LIST_COL_WIDTHS, &rows, at)
-    })
+    Ok(Some(bom::schedule_table(LIST_TITLE, &["Sheet", "Title", "Rev"], &LIST_COL_WIDTHS, &rows, at)))
 }
 
 /// Every set sheet in tab order, with its title.
@@ -385,19 +396,32 @@ fn stamp_lineweights(d: &mut Drawing) -> Result<usize> {
 
 /// The unaccepted AI lines in the views the set sheets show.
 fn proposed_lines(d: &Drawing) -> Result<usize> {
-    let mut views: Vec<Id> = Vec::new();
+    Ok(proposed_by_view(d)?.into_iter().map(|(_, _, n)| n).sum())
+}
+
+/// Each view the set sheets show, with the first sheet that does, in tab order, and how many
+/// unaccepted AI lines it has.
+pub(crate) fn proposed_by_view(d: &Drawing) -> Result<Vec<(String, Id, usize)>> {
+    let mut views: Vec<(String, Id)> = Vec::new();
     for name in set_sheets(d) {
-        for e in d.space(&Space::Paper(name)).into_iter().flat_map(|store| store.iter()) {
+        for e in d.space(&Space::Paper(name.clone())).into_iter().flat_map(|store| store.iter()) {
             if matches!(e.kind, EntityKind::Viewport(_))
                 && let Some(v) = read_entity_data(&e.common).ok().and_then(|x| x.view_id)
-                && !views.contains(&v)
+                && !views.iter().any(|(_, seen)| *seen == v)
             {
-                views.push(v);
+                views.push((name.clone(), v));
             }
         }
     }
     let project = DrawingProject::new(d).map_err(other)?;
-    Ok(views.into_iter().map(|v| project.entities(v).filter(|e| e.ai_origin.is_some_and(|o| !o.accepted)).count()).sum())
+    let proposed = |v: Id| project.entities(v).filter(|e| e.ai_origin.is_some_and(|o| !o.accepted)).count();
+    Ok(views
+        .into_iter()
+        .map(|(sheet, v)| {
+            let n = proposed(v);
+            (sheet, v, n)
+        })
+        .collect())
 }
 
 /// Refits every viewport on a set sheet that has outgrown its window, in sheet name order. Returns
@@ -583,7 +607,12 @@ pub(crate) fn sheetset(s: &mut Session, p: &Value) -> Result<Value> {
             1 => "; 1 proposed AI line plots as drawn: accept or erase it".to_owned(),
             n => format!("; {n} proposed AI lines plot as drawn: accept or erase them"),
         };
-        out["message"] = json!(format!("{message} Plotted {pages} sheet{} to {path}{warning}.", if pages == 1 { "" } else { "s" }));
+        let to_check = match crate::setcheck::findings(s.doc()?)?.len() {
+            0 => String::new(),
+            1 => " 1 thing to check: SETCHECK".to_owned(),
+            n => format!(" {n} things to check: SETCHECK"),
+        };
+        out["message"] = json!(format!("{message} Plotted {pages} sheet{} to {path}{warning}.{to_check}", if pages == 1 { "" } else { "s" }));
         out["proposedLines"] = json!(proposed);
         out["pdf"] = r;
         out["pdf"]["links"] = json!(n_links);
@@ -1886,7 +1915,13 @@ pub(crate) mod tests {
         } else {
             format!("; {n} proposed AI lines plot as drawn: accept or erase them.")
         };
-        assert!(r["message"].as_str().ok_or("no message")?.ends_with(&plural), "{r}");
+        assert!(r["message"].as_str().ok_or("no message")?.contains(&plural), "{r}");
+
+        // The plot counts what SETCHECK lists; a run without one says nothing of it.
+        let n = s.execute("setcheck", &json!({}))?["findings"].as_array().ok_or("no findings")?.len();
+        assert!(n > 1 && r["message"].as_str().is_some_and(|m| m.ends_with(&format!(". {n} things to check: SETCHECK"))), "{n}: {r}");
+        let quiet = s.execute("sheetset", &json!({}))?;
+        assert!(!quiet["message"].as_str().ok_or("no message")?.contains("SETCHECK"), "{quiet}");
 
         let hexes: Vec<String> = lines.iter().map(|h| h.hex()).collect();
         s.execute("accept", &json!({ "handles": hexes }))?;
