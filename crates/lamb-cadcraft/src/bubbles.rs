@@ -29,17 +29,19 @@
 use std::sync::Arc;
 
 use cadcraft_doc::{
-    Attrib, AttribModes, Block, Circle, Common, Drawing, Entity, EntityKind, Group, HAlign, Handle, Insert, Line, LwPolyline, Space, Text, VAlign,
+    Attrib, AttribModes, Block, Circle, Common, Drawing, Entity, EntityKind, Group, HAlign, Handle, Insert, Line, Lineweight, LwPolyline, Space,
+    Text, VAlign,
 };
 use cadcraft_engine::Session;
 use cadcraft_fonts::TextFont;
 use cadcraft_geom::Vec3;
 use lamb_core::geometry::tolerance::TOLERANCE;
-use lamb_core::model::{AnyView, Id};
+use lamb_core::model::{AnyView, Id, LineRole};
 
 use crate::annotations::{circle_width_factor, fits_inside, text_font};
 use crate::schema::{read_document, read_entity_data, view_block_name};
 use crate::sheets::{sheet_refs, view_scale};
+use crate::sheetset::role_lineweight;
 
 /// The scale the bubble's lengths are the values at.
 const BASE_SCALE: f64 = 50.0;
@@ -177,14 +179,32 @@ fn matches(e: &Entity, i: &Insert, w: &Wanted) -> bool {
         && i.attribs.iter().all(|a| a.modes.lock_position)
 }
 
-/// The block definition: a circle and a horizontal line across it, on layer `0`.
+/// The lineweight of the bubble's circle and line: SHEETSET's for annotation (LAMB T832).
+fn bubble_weight() -> Lineweight {
+    role_lineweight(LineRole::Annotation).unwrap_or(Lineweight::ByLayer)
+}
+
+/// Whether `d`'s bubble block is an old drawing's, with an entity that has no lineweight.
+fn block_unweighted(d: &Drawing) -> bool {
+    d.block(BUBBLE_BLOCK).is_some_and(|b| b.entities.iter().any(|e| e.common.lineweight == Lineweight::ByLayer))
+}
+
+/// The block definition: a circle and a horizontal line across it, on layer `0`, in
+/// [`bubble_weight`]. An existing one only has its ByLayer entities given that weight.
 fn ensure_block(d: &mut Drawing) -> Result<(), String> {
-    if d.block(BUBBLE_BLOCK).is_some() {
+    if let Some(block) = d.blocks.get_mut(BUBBLE_BLOCK) {
+        let unweighted: Vec<Handle> = block.entities.iter().filter(|e| e.common.lineweight == Lineweight::ByLayer).map(|e| e.handle).collect();
+        if !unweighted.is_empty() {
+            let entities = &mut Arc::make_mut(block).entities;
+            for h in unweighted {
+                entities.modify(h, |e| e.common.lineweight = bubble_weight());
+            }
+        }
         return Ok(());
     }
     d.blocks.insert(BUBBLE_BLOCK.into(), Arc::new(Block::new(BUBBLE_BLOCK)));
     let space = Space::Block(BUBBLE_BLOCK.into());
-    let common = || Common { layer: "0".into(), ..Common::default() };
+    let common = || Common { layer: "0".into(), lineweight: bubble_weight(), ..Common::default() };
     let r = BUBBLE_RADIUS_MM;
     d.add(&space, common(), EntityKind::Circle(Circle { center: Vec3::ZERO, radius: r })).map_err(|e| e.to_string())?;
     d.add(&space, common(), EntityKind::Line(Line { a: Vec3::new(-r, 0.0, 0.0), b: Vec3::new(r, 0.0, 0.0) })).map_err(|e| e.to_string())?;
@@ -234,11 +254,13 @@ struct Plan {
     blocks: Vec<BlockPlan>,
     pairs: Vec<(usize, Handle, Bubble)>,
     groups_dirty: bool,
+    /// The bubble block is an old drawing's ([`block_unweighted`]).
+    unweighted: bool,
 }
 
 impl Plan {
     fn is_empty(&self) -> bool {
-        !self.groups_dirty && self.blocks.iter().all(BlockPlan::is_empty)
+        !self.groups_dirty && !self.unweighted && self.blocks.iter().all(BlockPlan::is_empty)
     }
 }
 
@@ -280,7 +302,7 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
     let sheet_of = |id: Id| refs.iter().find(|(v, _, _)| *v == id).map_or_else(String::new, |(_, n, l)| format!("{n}/{l}"));
     let font = text_font(d);
     let grouped = |h: Handle| d.groups.iter().any(|g| is_tag_group(g) && g.members.contains(&h));
-    let mut out = Plan::default();
+    let mut out = Plan { unweighted: block_unweighted(d), ..Plan::default() };
     // Each plan and section view block is reconciled on its own.
     for v in doc.views.iter().filter(|v| matches!(v, AnyView::Plan(_) | AnyView::Vertical(_))) {
         let block_name = view_block_name(v.id());
@@ -378,7 +400,7 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
 }
 
 fn apply(d: &mut Drawing, plan: &Plan) -> Result<(), String> {
-    if plan.blocks.iter().any(|b| !b.add.is_empty()) {
+    if plan.unweighted || plan.blocks.iter().any(|b| !b.add.is_empty()) {
         ensure_block(d)?;
     }
     let mut added: Vec<Vec<Handle>> = Vec::new();
@@ -582,6 +604,25 @@ mod tests {
         crate::schema::write_document(d, &doc)?;
         s.execute("line", &json!({ "points": [[9000, 9100], [9500, 9100]] }))?;
         assert!(bubbles(&s, plan)?.iter().all(|b| b.3 == "?"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_bubble_has_annotations_weight_and_an_old_drawings_block_takes_it_once() -> R {
+        let (mut s, _plan, detail) = room()?;
+        tag(&mut s, detail, (2500.0, 0.0))?;
+        let weights = |s: &Session| -> T<Vec<Lineweight>> {
+            Ok(s.doc()?.block(BUBBLE_BLOCK).ok_or("no block")?.entities.iter().map(|e| e.common.lineweight).collect())
+        };
+        assert_eq!(weights(&s)?, [Lineweight::Mm100(18); 2]);
+        let d = s.doc_mut()?;
+        let old = Arc::make_mut(d.blocks.get_mut(BUBBLE_BLOCK).ok_or("no block")?);
+        for h in old.entities.handles() {
+            old.entities.modify(h, |e| e.common.lineweight = Lineweight::ByLayer);
+        }
+        s.execute("line", &json!({ "points": [[100, 9000], [200, 9000]] }))?;
+        assert_eq!(weights(&s)?, [Lineweight::Mm100(18); 2]);
+        assert!(plan_for(s.doc()?)?.is_empty(), "settled");
         Ok(())
     }
 

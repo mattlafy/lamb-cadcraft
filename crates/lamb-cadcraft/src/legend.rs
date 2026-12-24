@@ -147,11 +147,14 @@ fn shifted(i: &Item, dx: f64, dy: f64) -> Item {
     match i {
         Item::Line(a, b) => Item::Line(m(a), m(b)),
         Item::CenterLine(a, b) => Item::CenterLine(m(a), m(b)),
+        Item::Outline(a, b) => Item::Outline(m(a), m(b)),
         Item::Text(at, s, h) => Item::Text(m(at), s.clone(), *h),
+        Item::GridText(at, s, h) => Item::GridText(m(at), s.clone(), *h),
         Item::Narrow(at, s, h, factor) => Item::Narrow(m(at), s.clone(), *h, *factor),
         Item::Label(at, s, h) => Item::Label(m(at), s.clone(), *h),
         Item::Dim(a, b, r, l, sc, n) => Item::Dim(m(a), m(b), *r, m(l), *sc, n.as_ref().map(m)),
         Item::Circle(c, r) => Item::Circle(m(c), *r),
+        Item::GridCircle(c, r) => Item::GridCircle(m(c), *r),
     }
 }
 
@@ -234,7 +237,11 @@ pub(crate) fn refresh_legend(d: &mut Drawing) -> Result<Option<Refreshed>> {
     let same = d.block(LEGEND_BLOCK).is_some_and(|b| {
         b.entities.len() == want.len()
             && b.entities.iter().zip(&want).all(|(e, (c, w))| {
-                e.common.layer == "0" && e.common.linetype.eq_ignore_ascii_case(&c.linetype) && e.common.ltscale == c.ltscale && e.kind == *w
+                e.common.layer == "0"
+                    && e.common.lineweight == c.lineweight
+                    && e.common.linetype.eq_ignore_ascii_case(&c.linetype)
+                    && e.common.ltscale == c.ltscale
+                    && e.kind == *w
             })
     });
     if same && existing.is_some() {
@@ -297,6 +304,7 @@ pub(crate) fn legend_rows(d: &Drawing) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::assembly::tests::room_with;
+    use cadcraft_doc::Lineweight;
     use cadcraft_engine::Session;
     use lamb_core::model::Id;
     use serde_json::json;
@@ -471,6 +479,22 @@ mod tests {
         assert_eq!(center.len(), 2, "the grid sample line and its bubble stem");
         assert!(center.iter().all(|e| matches!(e.kind, EntityKind::Line(_)) && e.common.ltscale == crate::annotations::GRID_LTSCALE));
         assert!(s.doc()?.linetype(crate::annotations::GRID_LINETYPE).is_some());
+        let count = |s: &Session, n: u16| -> T<usize> {
+            let b = s.doc()?.block(LEGEND_BLOCK).ok_or("no block")?;
+            Ok(b.entities.iter().filter(|e| e.common.lineweight == Lineweight::Mm100(n)).count())
+        };
+        assert_eq!(count(&s, 13)?, 4, "the grid sample: its line, stem, circle and name");
+        let marks = count(&s, 18)?;
+        assert!(marks > 0, "the other samples");
+        // A legend of an old drawing: rebuilt by the next SHEETSET.
+        let d = s.doc_mut()?;
+        let mut old = (**d.blocks.get(LEGEND_BLOCK).ok_or("no block")?).clone();
+        for h in old.entities.handles() {
+            old.entities.modify(h, |e| e.common.lineweight = Lineweight::ByLayer);
+        }
+        d.blocks.insert(LEGEND_BLOCK.into(), Arc::new(old));
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!((count(&s, 13)?, count(&s, 18)?), (4, marks));
         Ok(())
     }
 }

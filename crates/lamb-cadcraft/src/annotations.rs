@@ -27,6 +27,9 @@
 //! A placed section names each room it cuts, above that room's floor ([`crate::sectionrooms`], LAMB T802).
 //! A site plan ([`crate::schema::LambDocument::is_site_plan`], LAMB T813) gets the building's outline, in
 //! global X and Y ([`site_outline`]), and the box of each enlarged area, and nothing else.
+//! Every generated entity carries the lineweight SHEETSET gives a drawn line of its role ([`common_of`],
+//! LAMB T832): a grid's line, stem and bubble a datum's, a site plan's outline none, and all else an
+//! annotation's. In a view whose layer has a lineweight chosen they are ByLayer and take that one.
 //! Every building grid ([`named_grids`], LAMB T703) a placed plan, section or elevation shows gets
 //! its name in a bubble ([`grid_bubble`]) at both ends in a plan and at the top in a vertical view;
 //! a grid drawn in another view also gets its line, a section's clipped to the view block's
@@ -57,8 +60,8 @@
 use std::sync::Arc;
 
 use cadcraft_doc::{
-    Block, BlockBoundsCache, Circle, Common, DimKind, DimStyle, Dimension, Drawing, Entity, EntityKind, HAlign, Insert, Line, Space, Text, VAlign,
-    extent_bounds_cached,
+    Block, BlockBoundsCache, Circle, Common, DimKind, DimStyle, Dimension, Drawing, Entity, EntityKind, HAlign, Insert, Line, Lineweight, Space,
+    Text, VAlign, extent_bounds_cached,
 };
 use cadcraft_engine::Session;
 use cadcraft_fonts::{TextFont, text_width};
@@ -84,6 +87,7 @@ use crate::rooms::{RoomTag, area_text, room_tags_and_sides};
 use crate::schedule::{ElevationMark, PlanMark, marks};
 use crate::schema::{annotation_block_name, read_entity_data, view_block_name};
 use crate::sheets::{enlarged_windows, sheet_refs, view_scale};
+use crate::sheetset::role_lineweight;
 use crate::walltypes::{WallTag, wall_tags};
 
 /// The scale every length constant below is the value at.
@@ -160,6 +164,13 @@ pub(crate) enum Item {
     Dim(Vec3, Vec3, f64, Vec3, f64, Option<Vec3>),
     /// A circle: its centre and radius.
     Circle(Vec3, f64),
+    /// A grid bubble's circle: a [`Item::Circle`] of a datum's weight.
+    GridCircle(Vec3, f64),
+    /// A grid bubble's name: a [`Item::Text`] of a datum's weight.
+    GridText(Vec3, String, f64),
+    /// A building outline's side on a site plan: an [`Item::Line`] of the drawing, not a mark, so
+    /// it has no annotation weight.
+    Outline(Vec3, Vec3),
 }
 
 /// What a length constant is multiplied by at 1:`scale`.
@@ -321,12 +332,12 @@ pub(crate) fn item_bounds(font: &TextFont, i: &Item) -> Bounds2 {
         points(&[v(at.x + start * w, at.y - 0.5 * h), v(at.x + (start + 1.0) * w, at.y + 0.5 * h)])
     };
     match i {
-        Item::Line(a, b) | Item::CenterLine(a, b) => points(&[*a, *b]),
-        Item::Text(at, s, h) => text(at, s, *h, 1.0, -0.5),
+        Item::Line(a, b) | Item::CenterLine(a, b) | Item::Outline(a, b) => points(&[*a, *b]),
+        Item::Text(at, s, h) | Item::GridText(at, s, h) => text(at, s, *h, 1.0, -0.5),
         Item::Narrow(at, s, h, factor) => text(at, s, *h, *factor, -0.5),
         Item::Label(at, s, h) => text(at, s, *h, 1.0, 0.0),
         Item::Dim(a, b, _, line_at, _, _) => points(&[*a, *b, *line_at]),
-        Item::Circle(c, r) => points(&[v(c.x - r, c.y - r), v(c.x + r, c.y + r)]),
+        Item::Circle(c, r) | Item::GridCircle(c, r) => points(&[v(c.x - r, c.y - r), v(c.x + r, c.y + r)]),
     }
 }
 
@@ -336,7 +347,7 @@ pub(crate) fn grid_bubble(end: Vec3, out: (f64, f64), name: &str, f: f64) -> Vec
     let (r, gap) = (GRID_BUBBLE_MM * f, GRID_GAP_MM * f);
     let edge = v(end.x + out.0 * gap, end.y + out.1 * gap);
     let c = v(end.x + out.0 * (gap + r), end.y + out.1 * (gap + r));
-    vec![Item::CenterLine(v(end.x, end.y), edge), Item::Circle(c, r), Item::Text(c, name.to_owned(), 0.8 * r)]
+    vec![Item::CenterLine(v(end.x, end.y), edge), Item::GridCircle(c, r), Item::GridText(c, name.to_owned(), 0.8 * r)]
 }
 
 /// One grid line a placed view shows, in view-local coordinates: `own` when it is one of the
@@ -506,7 +517,7 @@ fn site_outline(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Result<Vec<It
             let mut out = Vec::new();
             for f in outside_loops(sides) {
                 let at = f.iter().map(|&p| plan_local_to_global_xy(&view, p).map(|q| self::v(q.x, q.y))).collect::<Result<Vec<_>, _>>()?;
-                out.extend(at.iter().zip(at.iter().cycle().skip(1)).filter(|(a, b)| !near(**a, **b)).map(|(a, b)| Item::Line(*a, *b)));
+                out.extend(at.iter().zip(at.iter().cycle().skip(1)).filter(|(a, b)| !near(**a, **b)).map(|(a, b)| Item::Outline(*a, *b)));
             }
             return Ok(out);
         }
@@ -691,9 +702,9 @@ fn shape_of(font: &TextFont, items: &[Item]) -> Shape {
     let mut out = Shape::default();
     for i in items {
         match i {
-            Item::Line(a, b) | Item::CenterLine(a, b) => out.lines.push((a.xy(), b.xy())),
-            Item::Text(..) | Item::Narrow(..) | Item::Label(..) => out.boxes.extend(Turned::upright(&item_bounds(font, i))),
-            Item::Circle(c, r) => out.boxes.push(Turned::circle(c.xy(), *r)),
+            Item::Line(a, b) | Item::CenterLine(a, b) | Item::Outline(a, b) => out.lines.push((a.xy(), b.xy())),
+            Item::Text(..) | Item::Narrow(..) | Item::Label(..) | Item::GridText(..) => out.boxes.extend(Turned::upright(&item_bounds(font, i))),
+            Item::Circle(c, r) | Item::GridCircle(c, r) => out.boxes.push(Turned::circle(c.xy(), *r)),
             Item::Dim(..) => {}
         }
     }
@@ -1121,11 +1132,29 @@ fn text(at: Vec3, value: &str, height: f64, halign: HAlign) -> Text {
     }
 }
 
-/// The common properties item `i` is written with: layer `0`, and a grid line's linetype and scale.
+/// The lineweight of item `i`: the one SHEETSET gives a drawn line of its role ([`role_lineweight`]).
+fn weight_of(i: &Item) -> Lineweight {
+    let role = match i {
+        Item::CenterLine(..) | Item::GridCircle(..) | Item::GridText(..) => LineRole::Datum,
+        Item::Outline(..) => LineRole::Seen,
+        Item::Line(..) | Item::Text(..) | Item::Narrow(..) | Item::Label(..) | Item::Dim(..) | Item::Circle(..) => LineRole::Annotation,
+    };
+    role_lineweight(role).unwrap_or(Lineweight::ByLayer)
+}
+
+/// Whether the drafter chose a lineweight for `view`'s own layer, the layer its annotation block is
+/// inserted on: its generated entities are then ByLayer.
+fn weight_chosen(d: &Drawing, view: Id) -> bool {
+    d.layer(&view_block_name(view)).is_some_and(|l| l.lineweight != Lineweight::Default)
+}
+
+/// The common properties item `i` is written with: layer `0`, its lineweight, and a grid line's
+/// linetype and scale.
 pub(crate) fn common_of(i: &Item) -> Common {
+    let common = Common { layer: LAYER.into(), lineweight: weight_of(i), ..Common::default() };
     match i {
-        Item::CenterLine(..) => Common { layer: LAYER.into(), linetype: GRID_LINETYPE.into(), ltscale: GRID_LTSCALE, ..Common::default() },
-        _ => Common { layer: LAYER.into(), ..Common::default() },
+        Item::CenterLine(..) => Common { linetype: GRID_LINETYPE.into(), ltscale: GRID_LTSCALE, ..common },
+        _ => common,
     }
 }
 
@@ -1154,14 +1183,14 @@ fn current_dim_style(d: &Drawing) -> String {
 /// [`entity_of`], a dimension taking style `dim_style`.
 fn entity_in(i: &Item, dim_style: &str) -> EntityKind {
     match i {
-        Item::Line(a, b) | Item::CenterLine(a, b) => EntityKind::Line(Line { a: *a, b: *b }),
-        Item::Text(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Center)),
+        Item::Line(a, b) | Item::CenterLine(a, b) | Item::Outline(a, b) => EntityKind::Line(Line { a: *a, b: *b }),
+        Item::Text(at, s, h) | Item::GridText(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Center)),
         Item::Narrow(at, s, h, factor) => EntityKind::Text(Text { width_factor: *factor, ..text(*at, s, *h, HAlign::Center) }),
         Item::Label(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Left)),
         Item::Dim(a, b, rotation, line_at, scale, number) => {
             EntityKind::Dimension(rotated_dim(*a, *b, *rotation, *line_at, *scale, dim_style, *number))
         }
-        Item::Circle(center, radius) => EntityKind::Circle(Circle { center: *center, radius: *radius }),
+        Item::Circle(center, radius) | Item::GridCircle(center, radius) => EntityKind::Circle(Circle { center: *center, radius: *radius }),
     }
 }
 
@@ -1227,20 +1256,22 @@ fn is_grid_linetype(e: &Entity) -> bool {
     e.common.linetype.eq_ignore_ascii_case(GRID_LINETYPE)
 }
 
-/// `true` when `block` holds exactly `want`, in order: each on layer `0`, LINE ends, TEXT
+/// `true` when `block` holds exactly `want`, in order: each on layer `0` with its own lineweight
+/// ([`common_of`]), or ByLayer when the view's layer has one (`chosen`), LINE ends, TEXT
 /// alignment points and DIMENSION points within [`TOLERANCE`]`.coincidence_mm`, the same text
 /// strings, heights and width factors, and every dimension at the wanted rotation and line with measured text,
 /// style `dim_style`, the wanted DIMSCALE, no decimals and its number where wanted.
-fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
+fn block_matches(block: &Block, want: &[Item], dim_style: &str, chosen: bool) -> bool {
     block.entities.len() == want.len()
         && block.entities.iter().zip(want).all(|(e, w)| {
             e.common.layer == LAYER
+                && e.common.lineweight == if chosen { Lineweight::ByLayer } else { weight_of(w) }
                 && match (&e.kind, w) {
-                    (EntityKind::Line(l), Item::Line(a, b)) => !is_grid_linetype(e) && near(l.a, *a) && near(l.b, *b),
+                    (EntityKind::Line(l), Item::Line(a, b) | Item::Outline(a, b)) => !is_grid_linetype(e) && near(l.a, *a) && near(l.b, *b),
                     (EntityKind::Line(l), Item::CenterLine(a, b)) => {
                         is_grid_linetype(e) && same_size(e.common.ltscale, GRID_LTSCALE) && near(l.a, *a) && near(l.b, *b)
                     }
-                    (EntityKind::Text(t), Item::Text(at, s, h)) => {
+                    (EntityKind::Text(t), Item::Text(at, s, h) | Item::GridText(at, s, h)) => {
                         t.halign == HAlign::Center
                             && near(t.align_pt.unwrap_or(t.insert), *at)
                             && t.value == *s
@@ -1269,7 +1300,7 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
                             && dm.user_text_pos == number.is_some()
                             && number.is_none_or(|n| near(dm.text_mid, n))
                     }
-                    (EntityKind::Circle(c), Item::Circle(at, r)) => near(c.center, *at) && same_size(c.radius, *r),
+                    (EntityKind::Circle(c), Item::Circle(at, r) | Item::GridCircle(at, r)) => near(c.center, *at) && same_size(c.radius, *r),
                     _ => false,
                 }
         })
@@ -1306,8 +1337,13 @@ fn replace_block(d: &mut Drawing, plan: Id, items: &[Item]) -> Result<(), String
     let space = Space::Block(name);
     ensure_grid_linetype(d, items.iter());
     let dim_style = current_dim_style(d);
+    let chosen = weight_chosen(d, plan);
     for i in items {
-        d.add(&space, common_of(i), entity_in(i, &dim_style)).map_err(|e| e.to_string())?;
+        let mut common = common_of(i);
+        if chosen {
+            common.lineweight = Lineweight::ByLayer;
+        }
+        d.add(&space, common, entity_in(i, &dim_style)).map_err(|e| e.to_string())?;
     }
     ensure_insert(d, plan);
     Ok(())
@@ -1333,7 +1369,7 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Id, Vec<Item>)>, String> {
             wanted(&dp, p, &sheet_of, &marks, &elevation, (&rooms, &sides), &tags)?
         };
         let changed = match d.block(&annotation_block_name(p)) {
-            Some(b) => !block_matches(b, &want, &dim_style),
+            Some(b) => !block_matches(b, &want, &dim_style, weight_chosen(d, p)),
             None => !want.is_empty(),
         };
         if changed {
@@ -1428,8 +1464,12 @@ pub(crate) mod tests {
                 if e.common.layer != LAYER {
                     return Err("not on layer 0".into());
                 }
+                let datum = Some(e.common.lineweight) == role_lineweight(LineRole::Datum);
                 match &e.kind {
                     EntityKind::Line(l) if is_grid_linetype(e) => Ok(Item::CenterLine(l.a, l.b)),
+                    EntityKind::Line(l) if e.common.lineweight == Lineweight::ByLayer => Ok(Item::Outline(l.a, l.b)),
+                    EntityKind::Circle(c) if datum => Ok(Item::GridCircle(c.center, c.radius)),
+                    EntityKind::Text(t) if datum => Ok(Item::GridText(t.align_pt.unwrap_or(t.insert), t.value.clone(), t.height)),
                     EntityKind::Line(l) => Ok(Item::Line(l.a, l.b)),
                     EntityKind::Circle(c) => Ok(Item::Circle(c.center, c.radius)),
                     EntityKind::Text(t) if t.halign == HAlign::Left => Ok(Item::Label(t.align_pt.unwrap_or(t.insert), t.value.clone(), t.height)),
@@ -1667,7 +1707,7 @@ pub(crate) mod tests {
     }
     /// [`fixture`] plus `Level 2` at 3000 and a 4000-wide rectangle drawn in the section from
     /// (0,0); returns (session, plan, section, level 1, level 2).
-    fn levelled() -> T<(Session, Id, Id, Id, Id)> {
+    pub(crate) fn levelled() -> T<(Session, Id, Id, Id, Id)> {
         let (mut s, plan, sec) = fixture()?;
         let l1 = read_document(s.doc()?)?.levels.first().ok_or("no level")?.id;
         let l2 =
@@ -2590,7 +2630,7 @@ pub(crate) mod tests {
         let it = items(s, view)?;
         let mut out = Vec::new();
         for w in it.windows(2) {
-            if let [Item::Circle(c, r), Item::Text(at, name, h)] = w {
+            if let [Item::GridCircle(c, r), Item::GridText(at, name, h)] = w {
                 assert!(near(*c, *at) && (h - 0.8 * r).abs() < 1e-9, "{w:?}");
                 out.push((*c, *r, name.clone()));
             }
@@ -2749,11 +2789,59 @@ pub(crate) mod tests {
     }
 
     /// Each closed loop of `site`'s annotation as (min x, min y, max x, max y, area in m²), to the mm.
+    #[test]
+    fn an_old_drawings_blocks_take_their_weights_once_and_a_views_chosen_weight_stands() -> R {
+        let (mut s, plan, upper, sec, _ns) = gridded()?;
+        let weights = |s: &Session, view: Id| -> T<Vec<Lineweight>> {
+            Ok(block_of(s, view).ok_or("no block")?.entities.iter().map(|e| e.common.lineweight).collect())
+        };
+        let nudge = |s: &mut Session| s.execute("line", &json!({ "points": [[100, 300], [200, 300]] })).map(|_| ());
+        let views = [plan, upper, sec];
+        let want: Vec<_> = views.iter().map(|v| weights(&s, *v)).collect::<T<_>>()?;
+        for (w, view) in want.iter().zip(views) {
+            assert!(w.contains(&Lineweight::Mm100(13)), "{view:?}: {w:?}");
+            assert!(w.iter().all(|w| matches!(w, Lineweight::Mm100(13 | 18))), "{view:?}: {w:?}");
+        }
+        assert!(want[0].contains(&Lineweight::Mm100(18)) && want[2].contains(&Lineweight::Mm100(18)), "{want:?}");
+        // The blocks as they were once written.
+        let d = s.doc_mut()?;
+        for view in views {
+            let name = annotation_block_name(view);
+            let mut old = (**d.blocks.get(&name).ok_or("no block")?).clone();
+            for h in old.entities.handles() {
+                old.entities.modify(h, |e| e.common.lineweight = Lineweight::ByLayer);
+            }
+            d.blocks.insert(name, Arc::new(old));
+        }
+        assert!(!settled(s.doc()?)?);
+        nudge(&mut s)?;
+        assert_eq!(views.iter().map(|v| weights(&s, *v)).collect::<T<Vec<_>>>()?, want);
+        let before = block_of(&s, plan).ok_or("no block")?;
+        nudge(&mut s)?;
+        assert!(Arc::ptr_eq(&before, &block_of(&s, plan).ok_or("no block")?), "a second command rewrites nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "a round trip changes nothing");
+
+        let layer = |s: &mut Session, w: Lineweight| -> R {
+            s.doc_mut()?.layer_mut(&view_block_name(plan)).ok_or("no layer")?.lineweight = w;
+            Ok(())
+        };
+        layer(&mut s, Lineweight::Mm100(35))?;
+        nudge(&mut s)?;
+        assert!(weights(&s, plan)?.iter().all(|w| *w == Lineweight::ByLayer), "the layer's weight stands");
+        assert_eq!(weights(&s, sec)?, want[2], "another view keeps its own");
+        assert!(settled(s.doc()?)?);
+        layer(&mut s, Lineweight::Default)?;
+        nudge(&mut s)?;
+        assert_eq!(weights(&s, plan)?, want[0]);
+        Ok(())
+    }
+
     fn outline_of(s: &Session, site: Id) -> T<Vec<([i64; 4], f64)>> {
         let mut loops: Vec<Vec<Vec3>> = Vec::new();
         let mut open = false;
         for i in block_of(s, site).map_or(Ok(Vec::new()), |_| items(s, site))? {
-            let Item::Line(a, b) = i else { return Err(format!("not a line: {i:?}").into()) };
+            let Item::Outline(a, b) = i else { return Err(format!("not a line: {i:?}").into()) };
             if !open {
                 loops.push(vec![a]);
             }
@@ -2799,7 +2887,7 @@ pub(crate) mod tests {
         assert!(read_document(s.doc()?)?.is_site_plan(site));
         // (x, y) in the plan is (10000 − y, 20000 + x) in the project.
         assert_eq!(outline_of(&s, site)?, [([3000, 20000, 10000, 26000], 28.0)]);
-        let corners: Vec<Vec3> = items(&s, site)?.iter().filter_map(|i| if let Item::Line(a, _) = i { Some(*a) } else { None }).collect();
+        let corners: Vec<Vec3> = items(&s, site)?.iter().filter_map(|i| if let Item::Outline(a, _) = i { Some(*a) } else { None }).collect();
         for [x, y] in outer {
             assert!(corners.iter().any(|c| close(*c, 10000.0 - y, 20000.0 + x)), "({x}, {y}) in {corners:?}");
         }
@@ -2908,7 +2996,7 @@ pub(crate) mod tests {
     }
 
     /// Every kind of plan dimension and the wall type tags on, on `plan`.
-    fn everything_on(s: &mut Session, plan: Id) -> R {
+    pub(crate) fn everything_on(s: &mut Session, plan: Id) -> R {
         for p in [json!({}), json!({ "interior": true }), json!({ "locate": true }), json!({ "grid": true })] {
             let mut p = p;
             p["view"] = json!(plan.0);
@@ -2920,7 +3008,7 @@ pub(crate) mod tests {
 
     /// `tools/print-review.mjs`'s ground floor with all that p03 shows: the walls, openings and grids of
     /// `autodim`'s house, the stair and a door's swing, three rooms, four detail tags, four elevation and two section lines.
-    fn dressed_house() -> T<(Session, Id)> {
+    pub(crate) fn dressed_house() -> T<(Session, Id)> {
         let (mut s, plan) = crate::autodim::tests::house()?;
         let id = |r: &Value| r["viewId"].as_u64().map(Id).ok_or("no id");
         s.execute("layer.new", &json!({ "name": "STAIR", "current": true }))?;

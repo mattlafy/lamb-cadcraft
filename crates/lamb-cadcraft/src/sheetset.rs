@@ -67,8 +67,9 @@
 //! stamped on the entity, since one layer holds different roles in different views, and stays
 //! visible in DXF, DWG and Properties. Only an entity that is ByLayer on a layer whose lineweight is
 //! `Default` takes one (layer `0` plots through the view's own layer, so that layer decides): a
-//! weight chosen on the entity or the layer stands. Details, assembly blocks, generated annotation
-//! and paper space are not stamped. A stamp is not revisited: an entity whose role changes later
+//! weight chosen on the entity or the layer stands. Generated annotation has
+//! the weight of its role from the same table when it is written ([`crate::annotations`], LAMB T832).
+//! Details, assembly blocks and paper space are not stamped. A stamp is not revisited: an entity whose role changes later
 //! keeps its weight until it is set back to ByLayer.
 //!
 //! With `pdf` the message ends with how many things [`crate::setcheck`] (LAMB T805) finds, when any.
@@ -370,8 +371,8 @@ fn update_for_plotting(d: &mut Drawing) -> Result<usize> {
     Ok(updated.len())
 }
 
-/// The lineweight a view line plots at for its role; `None` keeps the default.
-fn role_lineweight(role: LineRole) -> Option<Lineweight> {
+/// The lineweight a view line, drawn or generated, plots at for its role; `None` keeps the default.
+pub(crate) fn role_lineweight(role: LineRole) -> Option<Lineweight> {
     match role {
         LineRole::Cut => Some(Lineweight::Mm100(50)),
         LineRole::Annotation => Some(Lineweight::Mm100(18)),
@@ -2135,6 +2136,95 @@ pub(crate) mod tests {
             [w] => Ok(*w),
             found => Err(format!("{layout}: a line {length} long plots as {found:?}").into()),
         }
+    }
+
+    /// The widths `layout` plots with along the segment `a`–`b` of its LAMB viewport (model mm),
+    /// in monochrome: of every straight stroke that lies on it, a dash or a dimension line's part included.
+    fn widths_along(d: &Drawing, layout: &str, a: Vec3, b: Vec3) -> T<Vec<f32>> {
+        let table = cadcraft_doc::plot_style_table(d, MONOCHROME_CTB).ok_or("no table")?;
+        let opts = cadcraft_render::Options { lineweights: true, plot_style_table: Some(std::sync::Arc::new(table)), ..Default::default() };
+        let space = Space::Paper(layout.into());
+        let list = cadcraft_render::build_plot(d, &space, &opts);
+        let port = d.space(&space).ok_or("no sheet")?.iter().find_map(|e| match &e.kind {
+            EntityKind::Viewport(v) if read_entity_data(&e.common).is_ok_and(|x| x.view_id.is_some()) => Some(v.clone()),
+            _ => None,
+        });
+        let port = port.ok_or("no viewport")?;
+        let n = crate::sheets::viewport_scale(&port);
+        let paper = |p: Vec3| ((p.x - port.view_center.x) / n + port.center.x, (p.y - port.view_center.y) / n + port.center.y);
+        let ((ax, ay), (bx, by)) = (paper(a), paper(b));
+        let len = (bx - ax).hypot(by - ay);
+        let on = |x: f64, y: f64| {
+            let (along, off) = (((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / len, ((x - ax) * (by - ay) - (y - ay) * (bx - ax)) / len);
+            off.abs() < 1e-3 && (-1e-3..=len + 1e-3).contains(&along)
+        };
+        let mut out: Vec<f32> = Vec::new();
+        for p in list.prims.iter().filter(|p| matches!(p.kind, cadcraft_render::Kind::Polyline) && p.len >= 2) {
+            let v = &list.verts[p.start as usize..(p.start + p.len) as usize];
+            if v.windows(2).any(|e| e.iter().all(|q| on(q.x, q.y))) && !out.contains(&p.lw) {
+                out.push(p.lw);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The annotation block of `view`: its LINEs, and each dimension's line, as (what, from, to).
+    fn generated_lines(d: &Drawing, view: Id) -> T<Vec<(&'static str, Vec3, Vec3)>> {
+        let block = d.block(&annotation_block_name(view)).ok_or("no annotation block")?;
+        let line = |e: &cadcraft_doc::Entity| match &e.kind {
+            EntityKind::Line(l) if e.common.linetype.eq_ignore_ascii_case(crate::annotations::GRID_LINETYPE) => Some(("grid", l.a, l.b)),
+            EntityKind::Line(l) => Some(("mark", l.a, l.b)),
+            EntityKind::Dimension(dm) => {
+                let cadcraft_doc::DimKind::Linear { rotation, .. } = &dm.kind else { return None };
+                let (c, s) = (rotation.cos(), rotation.sin());
+                let foot = |p: Vec3| {
+                    let t = (p.x - dm.defpt.x) * c + (p.y - dm.defpt.y) * s;
+                    Vec3::new(dm.defpt.x + t * c, dm.defpt.y + t * s, 0.0)
+                };
+                Some(("dimension", foot(dm.p13), foot(dm.p14)))
+            }
+            _ => None,
+        };
+        Ok(block.entities.iter().filter_map(|e| line(e)).collect())
+    }
+
+    #[test]
+    fn generated_marks_plot_lighter_than_what_is_drawn_unless_the_views_layer_has_a_weight() -> R {
+        let (mut s, plan) = crate::annotations::tests::dressed_house()?;
+        crate::annotations::tests::everything_on(&mut s, plan)?;
+        s.execute("editview", &json!({}))?;
+        s.execute("sheetset", &json!({}))?;
+        let d = s.doc()?;
+        let sheet_of = |d: &Drawing, v: Id| -> T<String> { Ok(view_sheet_ref(d, v).ok_or("no sheet")?.1) };
+        let sheet = sheet_of(d, plan)?;
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        assert_eq!(widths_along(d, &sheet, at(1500.0, 6100.0), at(5070.0, 6100.0))?, [0.25], "the stair, a seen line");
+        assert_eq!(widths_along(d, &sheet, at(3000.0, 183.0), at(5400.0, 183.0))?, [0.5], "a cut wall's face");
+        let check = |d: &Drawing, view: Id, want: &dyn Fn(&str) -> f32| -> T<Vec<&'static str>> {
+            let sheet = sheet_of(d, view)?;
+            let mut seen = Vec::new();
+            for (what, a, b) in generated_lines(d, view)? {
+                let got = widths_along(d, &sheet, a, b)?;
+                assert!(got.contains(&want(what)), "{what} {a:?} {b:?} on {sheet}: {got:?}");
+                seen.push(what);
+            }
+            Ok(seen)
+        };
+        let light = |what: &str| if what == "grid" { 0.13 } else { 0.18 };
+        let on_plan = check(d, plan, &light)?;
+        for what in ["mark", "dimension", "grid"] {
+            assert!(on_plan.contains(&what), "{what}: {on_plan:?}");
+        }
+
+        s.execute("layer.set", &json!({ "name": view_block_name(plan), "lineweight": 0.35 }))?;
+        check(s.doc()?, plan, &|_| 0.35)?;
+
+        let (mut s, _, section, ..) = crate::annotations::tests::levelled()?;
+        s.execute("editview", &json!({}))?;
+        s.execute("sheetset", &json!({}))?;
+        let on_section = check(s.doc()?, section, &light)?;
+        assert!(on_section.contains(&"mark") && on_section.contains(&"dimension"), "the level lines and heights: {on_section:?}");
+        Ok(())
     }
 
     /// The widths (hundredths of a mm) a sheet's PDF strokes with.
