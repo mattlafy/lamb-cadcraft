@@ -1,15 +1,24 @@
 //! AUTODIM: a plan's generated exterior dimension strings (LAMB T641), an automatic first try at
 //! dimensioning it. `autodim {view?, off?}` (`adim`) adds the placed plan to, or removes it from, the
-//! document's `auto_dim_plans`; [`crate::annotations`] writes each listed plan's [`strings`] into its
+//! document's `auto_dim_plans`; [`crate::annotations`] writes each listed plan's [`plan_dims`] into its
 //! annotation block, so they regenerate with the walls after every command, plot on the view's
 //! sheets, and are never in the view block, derivation or LAMBSAVE. SHEETSET does not turn them on: a
 //! plan with hand dimensions must not gain a second set unasked.
 //!
 //! Exterior straight runs only: a run whose outside is undecided, an arc run and an interior run get
 //! none. Exterior faces that are collinear with the same outside and contiguous through a junction
-//! or an opening bridge form one wall line. Its stations are its runs' exterior face ends; a run's
-//! end at a corner (a junction with no collinear partner) is the face's own drawn end, because a
-//! run stops where its two faces stop overlapping, short of the outside corner.
+//! or an opening bridge form one wall line. Its stations are its corners, ends and opening jambs; a
+//! run's end at a corner (a junction with no collinear partner) is the face's own drawn end, because
+//! a run stops where its two faces stop overlapping, short of the outside corner. Two runs that meet
+//! at a junction on one line give no station there, since a partition is set out inside, unless
+//! another arm of the junction is an exterior run (a wing).
+//!
+//! Each length is given once (LAMB T829). Of parallel wall lines whose overall dimensions have the
+//! same two ends, only the one facing up, else left, gives it. A grid dimension is left out when the
+//! plan's exterior strings already give it: an overall with a wall overall's ends, or a bay with the
+//! ends of a wall overall or of an opening string's span on the grid string's side. Two clear
+//! dimensions between the same two face lines are given once, and with clear dimensions on, a
+//! partition one of them ends on is not located again.
 //!
 //! Interior clear dimensions (LAMB T686) are a separate opt-in, `autodim {interior: true}`, kept in
 //! `auto_dim_interior_plans`: [`interior`] gives each enclosed space its clear width and depth, inner
@@ -27,7 +36,8 @@
 //! centreline of every run of the group crossing it. Each end continues to the inner face of the
 //! nearest parallel exterior wall crossing the chain beyond it, or stops at the outermost centreline
 //! when there is none; chains repeat until every run is covered, and a chain of one station gives no
-//! dimension. Arc runs never take part.
+//! dimension. Arc runs never take part. While the plan's clear dimensions are on, only partitions
+//! none of them ends on take part.
 //!
 //! Grid dimensions (LAMB T705) are a fourth opt-in, `autodim {grid: true}`, kept in
 //! `auto_dim_grid_plans`: [`grid`] gives every family of parallel grid lines the plan shows (its own
@@ -55,7 +65,7 @@
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use lamb_core::derivation::projection::{Uz, vertical_uz_to_local};
 use lamb_core::derivation::read::ProjectRead;
-use lamb_core::derivation::wall_junctions::{RunEnd, WallGraph};
+use lamb_core::derivation::wall_junctions::{JunctionArm, RunEnd, WallGraph};
 use lamb_core::derivation::wall_spaces::{WallSides, outside_on_left};
 use lamb_core::derivation::walls::{RunCurve, RunFace};
 use lamb_core::geometry::Point2;
@@ -148,12 +158,69 @@ fn root(parent: &[usize], i: usize) -> usize {
     r
 }
 
-/// `view`'s generated dimensions with their offsets multiplied by `factor`: per wall line, in the
-/// order of its first run, the inner string (between consecutive stations) and, when the line has
-/// more than two stations, the outer string (first to last).
-pub(crate) fn strings(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<DimSpan> {
-    let (graph, sides) = graph_and_sides(p, view);
-    let faces: Vec<Option<ExteriorFace>> = (0..graph.runs.len()).map(|i| exterior_face(p, &graph, &sides, i)).collect();
+/// Whether two dimensions give the same length: parallel, with the same two ends along their
+/// direction, wherever their dimension lines stand.
+fn same_length(a: &DimSpan, b: &DimSpan) -> bool {
+    let d = Point2 { x: a.rotation.cos(), y: a.rotation.sin() };
+    let ends = |s: &DimSpan| {
+        let (x, y) = (dot2(s.a, d), dot2(s.b, d));
+        (x.min(y), x.max(y))
+    };
+    let ((a0, a1), (b0, b1)) = (ends(a), ends(b));
+    (a.rotation - b.rotation).sin().abs() <= TOLERANCE.angle_deg.to_radians().sin()
+        && (a0 - b0).abs() <= TOLERANCE.coincidence_mm
+        && (a1 - b1).abs() <= TOLERANCE.coincidence_mm
+}
+
+/// A placed plan `view`'s generated dimensions of every kind it has on, each with its kind, their
+/// offsets multiplied by `factor`: exterior strings, clear, locating, then grid dimensions.
+pub(crate) fn plan_dims(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<(Kind, DimSpan)> {
+    let doc = p.document();
+    let exterior = doc.auto_dim_plans.contains(&view);
+    let inside = doc.auto_dim_interior_plans.contains(&view);
+    let locating = doc.auto_dim_locate_plans.contains(&view);
+    let mut out: Vec<(Kind, DimSpan)> = Vec::new();
+    let (mut walls, mut clear) = (Vec::new(), Vec::new());
+    if exterior || inside || locating {
+        let (graph, sides) = graph_and_sides(p, view);
+        if exterior {
+            walls = strings(p, &graph, &sides, factor);
+            out.extend(walls.iter().map(|w| (Kind::Exterior, w.span)));
+        }
+        if inside {
+            clear = interior(&sides);
+            let mut given: Vec<DimSpan> = Vec::new();
+            for c in &clear {
+                if !given.iter().any(|g| same_length(g, c)) {
+                    given.push(*c);
+                }
+            }
+            out.extend(given.into_iter().map(|c| (Kind::Interior, c)));
+        }
+        if locating {
+            out.extend(locate(&graph, &sides, &clear).into_iter().map(|c| (Kind::Locate, c)));
+        }
+    }
+    if doc.auto_dim_grid_plans.contains(&view) {
+        out.extend(grid(p, view, factor, &walls).into_iter().map(|c| (Kind::Grid, c)));
+    }
+    out
+}
+
+/// One dimension of a wall line's strings.
+struct WallSpan {
+    span: DimSpan,
+    /// The line's whole length, rather than one span of its openings string.
+    overall: bool,
+    /// The wall line's outward direction.
+    out: Point2,
+}
+
+/// A plan's exterior strings with their offsets multiplied by `factor`: per wall line, in the order
+/// of its first run, the openings string (between consecutive stations) when it has more than two
+/// stations, and the overall (first to last) unless a parallel line gives the same one.
+fn strings(p: &DrawingProject<'_>, graph: &WallGraph, sides: &WallSides, factor: f64) -> Vec<WallSpan> {
+    let faces: Vec<Option<ExteriorFace>> = (0..graph.runs.len()).map(|i| exterior_face(p, graph, sides, i)).collect();
     let face = |i: usize| faces.get(i).and_then(Option::as_ref);
     let pair = |a: usize, b: usize| a != b && face(a).zip(face(b)).is_some_and(|(x, y)| collinear(x, y));
 
@@ -176,8 +243,18 @@ pub(crate) fn strings(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<DimS
         !joins.iter().any(|(a, b)| *a == (i, end) || *b == (i, end))
             && graph.junctions.iter().any(|j| j.arms.iter().any(|a| a.run == i && a.end == end))
     };
+    // Whether the line runs on past this end, with no wing standing there.
+    let runs_on = |i: usize, end: RunEnd| {
+        graph.junctions.iter().any(|j| {
+            j.arms.iter().any(|a| a.run == i && a.end == end)
+                && j.arms.iter().enumerate().any(|(n, y)| {
+                    let wing = |(k, x): (usize, &JunctionArm)| k != n && x.run != i && sides.runs.get(x.run).is_some_and(|r| r.exterior);
+                    pair(i, y.run) && !j.arms.iter().enumerate().any(wing)
+                })
+        })
+    };
 
-    let mut out = Vec::new();
+    let mut out: Vec<WallSpan> = Vec::new();
     let mut lines_done: Vec<usize> = Vec::new();
     for (first, f0) in faces.iter().enumerate() {
         let Some(f0) = f0 else { continue };
@@ -199,19 +276,39 @@ pub(crate) fn strings(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<DimS
             let length = dist2(f.start, f.end);
             let s0 = if cornered(i, RunEnd::Start) { f.drawn_lo.min(0.0) } else { 0.0 };
             let s1 = if cornered(i, RunEnd::End) { f.drawn_hi.max(length) } else { length };
-            stations.extend([s0, s1].map(|s| dot2(sub2(add2(f.start, scale2(f.dir, s)), origin), dir)));
+            let ends = [(s0, RunEnd::Start), (s1, RunEnd::End)].into_iter().filter(|(_, end)| !runs_on(i, *end));
+            stations.extend(ends.map(|(s, _)| dot2(sub2(add2(f.start, scale2(f.dir, s)), origin), dir)));
         }
         stations.sort_by(f64::total_cmp);
         stations.dedup_by(|b, a| *b - *a <= TOLERANCE.coincidence_mm);
         let place = |s: f64| add2(origin, scale2(dir, s));
         let span =
             |a: f64, b: f64, off: f64| DimSpan { a: place(a), b: place(b), rotation: heading, line_at: add2(place(b), scale2(f0.out, off * factor)) };
-        out.extend(stations.windows(2).filter_map(|w| Some(span(*w.first()?, *w.get(1)?, INNER_STRING_MM))));
-        if let (true, Some(a), Some(b)) = (stations.len() > 2, stations.first(), stations.last()) {
-            out.push(span(*a, *b, OUTER_STRING_MM));
+        let wall = |span: DimSpan, overall: bool| WallSpan { span, overall, out: f0.out };
+        let openings = stations.len() > 2;
+        if openings {
+            out.extend(stations.windows(2).filter_map(|w| Some(wall(span(*w.first()?, *w.get(1)?, INNER_STRING_MM), false))));
+        }
+        if let (true, Some(a), Some(b)) = (stations.len() > 1, stations.first(), stations.last()) {
+            out.push(wall(span(*a, *b, if openings { OUTER_STRING_MM } else { INNER_STRING_MM }), true));
         }
     }
-    out
+    // Of the lines with one overall between them, the one facing up gives it, else left, else the
+    // furthest out, else the first.
+    let before = |x: &WallSpan, y: &WallSpan| {
+        let apart = |d: f64| if d.abs() <= 1e-6 { 0.0 } else { d };
+        let further = apart(dot2(x.out, sub2(x.span.a, y.span.a)));
+        apart(x.out.y - y.out.y).total_cmp(&0.0).then(apart(y.out.x - x.out.x).total_cmp(&0.0)).then(further.total_cmp(&0.0))
+    };
+    let again: Vec<bool> = out
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let beaten = |(j, y): (usize, &WallSpan)| j != i && y.overall && same_length(&x.span, &y.span) && before(y, x).then(i.cmp(&j)).is_gt();
+            x.overall && out.iter().enumerate().any(beaten)
+        })
+        .collect();
+    out.into_iter().zip(again).filter(|(_, again)| !again).map(|(w, _)| w).collect()
 }
 
 /// A straight inner face of a space: its start, unit direction and length; the space is on its left.
@@ -231,10 +328,9 @@ struct Pairing {
     b: Point2,
 }
 
-/// `view`'s generated interior clear dimensions: per enclosed space, in order, its clear width and
-/// depth between facing inner faces (see the module doc).
-pub(crate) fn interior(p: &DrawingProject<'_>, view: Id) -> Vec<DimSpan> {
-    let (_, sides) = graph_and_sides(p, view);
+/// A plan's interior clear dimensions: per enclosed space, in order, its clear width and depth
+/// between facing inner faces (see the module doc), those of equal rooms side by side included.
+fn interior(sides: &WallSides) -> Vec<DimSpan> {
     let sin_tol = TOLERANCE.angle_deg.to_radians().sin();
     let tol = TOLERANCE.coincidence_mm;
     let left_of = |d: Point2| Point2 { x: -d.y, y: d.x };
@@ -304,6 +400,8 @@ pub(crate) fn interior(p: &DrawingProject<'_>, view: Id) -> Vec<DimSpan> {
 
 /// A straight run's centreline, for [`locate`].
 struct Centreline {
+    /// The run's index in the wall graph.
+    run: usize,
     from: Point2,
     to: Point2,
     dir: Point2,
@@ -311,22 +409,71 @@ struct Centreline {
     exterior: bool,
 }
 
-/// `view`'s generated locating dimensions: per direction group of straight interior runs, chains
-/// through their centrelines out to the bounding exterior walls' inner faces (see the module doc).
-pub(crate) fn locate(p: &DrawingProject<'_>, view: Id) -> Vec<DimSpan> {
-    let (graph, sides) = graph_and_sides(p, view);
+/// Which of `lines` a clear dimension sets out: it ends on either face of the wall the run belongs
+/// to, runs in one line through junctions and openings being one wall.
+fn set_out(graph: &WallGraph, lines: &[Centreline], clear: &[DimSpan]) -> Vec<bool> {
+    let tol = TOLERANCE.coincidence_mm;
+    let sin_tol = TOLERANCE.angle_deg.to_radians().sin();
+    let index = |run: usize| lines.iter().position(|l| l.run == run);
+    let joined = graph
+        .junctions
+        .iter()
+        .flat_map(|j| j.arms.iter().enumerate().flat_map(|(n, x)| j.arms.iter().skip(n + 1).map(|y| (x.run, y.run))))
+        .chain(graph.bridges.iter().map(|b| (b.a.0, b.b.0)));
+    let mut parent: Vec<usize> = (0..lines.len()).collect();
+    for (a, b) in joined {
+        let (Some(a), Some(b)) = (index(a), index(b)) else { continue };
+        let one_line = lines
+            .get(a)
+            .zip(lines.get(b))
+            .is_some_and(|(x, y)| cross2(x.dir, y.dir).abs() <= sin_tol && cross2(x.dir, sub2(y.from, x.from)).abs() <= tol);
+        if one_line {
+            let (ra, rb) = (root(&parent, a), root(&parent, b));
+            if let Some(slot) = parent.get_mut(ra) {
+                *slot = rb;
+            }
+        }
+    }
+    let wall = |i: usize| lines.iter().enumerate().filter(|(j, _)| root(&parent, *j) == root(&parent, i)).map(|(_, l)| l).collect::<Vec<_>>();
+    (0..lines.len())
+        .map(|i| {
+            let wall = wall(i);
+            wall.iter().any(|l| {
+                let along = |q: Point2| dot2(sub2(q, l.from), l.dir);
+                let (lo, hi) = wall
+                    .iter()
+                    .flat_map(|m| [m.from, m.to])
+                    .map(along)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)));
+                clear.iter().any(|c| {
+                    let across = Point2 { x: c.rotation.cos(), y: c.rotation.sin() };
+                    dot2(across, l.dir).abs() <= sin_tol
+                        && [c.a, c.b].iter().any(|q| {
+                            (cross2(l.dir, sub2(*q, l.from)).abs() - l.width / 2.0).abs() <= tol && (lo - l.width..=hi + l.width).contains(&along(*q))
+                        })
+                })
+            })
+        })
+        .collect()
+}
+
+/// A plan's locating dimensions: per direction group of straight interior runs that `clear`, the
+/// clear dimensions given, doesn't set out, chains through their centrelines out to the bounding
+/// exterior walls' inner faces (see the module doc).
+fn locate(graph: &WallGraph, sides: &WallSides, clear: &[DimSpan]) -> Vec<DimSpan> {
     let tol = TOLERANCE.coincidence_mm;
     let sin_tol = TOLERANCE.angle_deg.to_radians().sin();
     let lines: Vec<Centreline> = graph
         .runs
         .iter()
         .zip(&sides.runs)
-        .filter_map(|(r, side)| {
+        .enumerate()
+        .filter_map(|(run, (r, side))| {
             let RunCurve::Line { from, to } = r.centreline else { return None };
             if dist2(from, to) <= tol {
                 return None;
             }
-            Some(Centreline { from, to, dir: normalize2(sub2(to, from)), width: r.width, exterior: side.exterior })
+            Some(Centreline { run, from, to, dir: normalize2(sub2(to, from)), width: r.width, exterior: side.exterior })
         })
         .collect();
     let upright = |mut heading: f64| {
@@ -339,7 +486,8 @@ pub(crate) fn locate(p: &DrawingProject<'_>, view: Id) -> Vec<DimSpan> {
     };
     // Interior runs by direction, in the order of their first run.
     let mut groups: Vec<(Point2, Vec<&Centreline>)> = Vec::new();
-    for l in lines.iter().filter(|l| !l.exterior) {
+    let done = set_out(graph, &lines, clear);
+    for (l, _) in lines.iter().zip(&done).filter(|(l, done)| !l.exterior && !**done) {
         match groups.iter_mut().find(|g| cross2(g.0, l.dir).abs() <= sin_tol) {
             Some(g) => g.1.push(l),
             None => {
@@ -413,8 +561,8 @@ type GridMemberLine = (Point2, Point2, [Point2; 2]);
 
 /// `view`'s generated grid dimensions with their offsets multiplied by `factor`: per family of
 /// parallel grid lines, in the order of its first line, the chain and then (three or more grids)
-/// the overall dimension (see the module doc).
-pub(crate) fn grid(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<DimSpan> {
+/// the overall dimension (see the module doc), less what `walls`, the plan's exterior strings, give.
+fn grid(p: &DrawingProject<'_>, view: Id, factor: f64, walls: &[WallSpan]) -> Vec<DimSpan> {
     let lines = crate::annotations::grid_lines(p.drawing(), p, view, factor).unwrap_or_default();
     let tol = TOLERANCE.coincidence_mm;
     let sin_tol = TOLERANCE.angle_deg.to_radians().sin();
@@ -470,15 +618,18 @@ pub(crate) fn grid(p: &DrawingProject<'_>, view: Id, factor: f64) -> Vec<DimSpan
         if chain.len() < 2 {
             continue;
         }
+        let side = if numbered { d } else { scale2(d, -1.0) };
+        let given = |s: &DimSpan| walls.iter().any(|w| w.overall && same_length(&w.span, s));
+        let given_here = |s: &DimSpan| walls.iter().any(|w| !w.overall && dot2(w.out, side) > 0.0 && same_length(&w.span, s));
         out.extend(chain.windows(2).filter_map(|w| {
             let (a, b) = (w.first()?.1, w.get(1)?.1);
-            Some(DimSpan { a, b, rotation, line_at: a })
+            Some(DimSpan { a, b, rotation, line_at: a }).filter(|s| !given(s) && !given_here(s))
         }));
         if chain.len() > 2 {
             let toward = GRID_OVERALL_GAP_MM * factor;
             let overall = stations(if numbered { t - toward } else { t + toward });
             if let (Some(a), Some(b)) = (overall.first(), overall.last()) {
-                out.push(DimSpan { a: a.1, b: b.1, rotation, line_at: a.1 });
+                out.extend(Some(DimSpan { a: a.1, b: b.1, rotation, line_at: a.1 }).filter(|s| !given(s)));
             }
         }
     }
@@ -551,8 +702,8 @@ enum Target {
 }
 
 /// Which of AUTODIM's four independent kinds a call turns on or off.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
     Exterior,
     Interior,
     Locate,
@@ -584,7 +735,8 @@ fn check_plan(s: &Session, view: Id, kind: Kind) -> std::result::Result<Target, 
 /// on, or off with `off: true`; with `interior: true` the same for its interior clear dimensions
 /// instead, with `locate: true` for its locating dimensions, with `grid: true` for its grid
 /// dimensions, the four independent (any two of `interior`, `locate` and `grid` together refuse).
-/// `view` defaults to the edited view. Returns `{view, dimensions, interior, locate, grid, message}`, `dimensions` counting what the plan now has of that kind. A plan already in
+/// `view` defaults to the edited view. Returns `{view, dimensions, interior, locate, grid, message}`, `dimensions` counting what the
+/// plan now has of that kind, which can be none when its other kinds give those lengths. A plan already in
 /// that state records no undo step.
 pub fn autodim(s: &mut Session, p: &Value) -> Result<Value> {
     let view = match p.get("view") {
@@ -643,10 +795,7 @@ pub fn autodim(s: &mut Session, p: &Value) -> Result<Value> {
         match kind {
             Kind::Exterior if target == Target::Elevation => elevation(s.doc()?, &dp, view, 1.0).len(),
             Kind::Exterior if target == Target::Section => section(s.doc()?, &dp, view, 1.0).len(),
-            Kind::Exterior => strings(&dp, view, 1.0).len(),
-            Kind::Interior => interior(&dp, view).len(),
-            Kind::Locate => locate(&dp, view).len(),
-            Kind::Grid => grid(&dp, view, 1.0).len(),
+            _ => plan_dims(&dp, view, 1.0).iter().filter(|(k, _)| *k == kind).count(),
         }
     };
     let message = match (kind, off) {
@@ -807,23 +956,15 @@ mod tests {
     }
 
     #[test]
-    fn a_room_gets_four_single_strings_each_outside_its_wall_measuring_its_exterior_face() -> R {
+    fn a_room_gets_its_length_at_the_top_and_its_width_at_the_left_measuring_its_exterior_faces() -> R {
         let (mut s, plan) = room()?;
         assert!(dims(&s, plan)?.is_empty(), "nothing changes without AUTODIM");
         let n = undo_len(&s)?;
         let r = s.execute("autodim", &json!({}))?;
         assert_eq!(undo_len(&s)?, n + 1, "one undo step");
-        assert_eq!((r["view"].as_u64(), r["dimensions"].as_u64()), (Some(plan.0), Some(4)));
-        assert_eq!(r["message"], "4 generated dimensions");
-        assert_eq!(
-            summary(&s, plan)?,
-            [
-                (3000, [0, 0], [0, 3000], [-800, 3000]),
-                (3000, [4000, 0], [4000, 3000], [4800, 3000]),
-                (4000, [0, 0], [4000, 0], [4000, -800]),
-                (4000, [0, 3000], [4000, 3000], [4000, 3800]),
-            ]
-        );
+        assert_eq!((r["view"].as_u64(), r["dimensions"].as_u64()), (Some(plan.0), Some(2)));
+        assert_eq!(r["message"], "2 generated dimensions");
+        assert_eq!(summary(&s, plan)?, [(3000, [0, 0], [0, 3000], [-800, 3000]), (4000, [0, 3000], [4000, 3000], [4000, 3800])]);
         s.undo()?;
         assert!(dims(&s, plan)?.is_empty() && read_document(s.doc()?)?.auto_dim_plans.is_empty(), "undo removes both");
         Ok(())
@@ -842,21 +983,17 @@ mod tests {
     }
 
     #[test]
-    fn a_window_gap_gets_three_dimensions_summing_to_the_outer_string_on_the_outside() -> R {
+    fn a_window_gap_gets_three_dimensions_on_the_outside_summing_to_the_overall_opposite() -> R {
         let (mut s, plan) = window_room()?;
         s.execute("autodim", &json!({ "view": plan.0 }))?;
         let got = summary(&s, plan)?;
         let south: Vec<_> = got.iter().filter(|d| d.1[1] == 0 && d.2[1] == 0).cloned().collect();
         assert_eq!(
             south,
-            [
-                (1000, [1500, 0], [2500, 0], [2500, -800]),
-                (1500, [0, 0], [1500, 0], [1500, -800]),
-                (1500, [2500, 0], [4000, 0], [4000, -800]),
-                (4000, [0, 0], [4000, 0], [4000, -1400]),
-            ]
+            [(1000, [1500, 0], [2500, 0], [2500, -800]), (1500, [0, 0], [1500, 0], [1500, -800]), (1500, [2500, 0], [4000, 0], [4000, -800]),]
         );
-        assert_eq!(got.len(), 4 + 3, "the other three walls are single strings: {got:?}");
+        assert!(got.contains(&(4000, [0, 3000], [4000, 3000], [4000, 3800])), "{got:?}");
+        assert_eq!(got.len(), 3 + 2, "one overall each way: {got:?}");
         Ok(())
     }
 
@@ -869,8 +1006,8 @@ mod tests {
         s.execute("stretch", &json!({ "window": [[3500, -100], [4100, 3100]], "delta": [500, 0] }))?;
         assert_eq!(undo_len(&s)?, n + 1);
         let got = summary(&s, plan)?;
-        assert_eq!(got.iter().filter(|d| d.0 == 4500).count(), 2, "{got:?}");
-        assert!(got.iter().any(|d| d.1 == [4500, 0] && d.3 == [5300, 3000]), "the east string moved: {got:?}");
+        assert_eq!(got.iter().filter(|d| d.0 == 4500).count(), 1, "{got:?}");
+        assert!(got.iter().any(|d| d.2 == [4500, 3000] && d.3 == [4500, 3800]), "the overall grew: {got:?}");
         s.undo()?;
         assert_eq!(summary(&s, plan)?, before);
         Ok(())
@@ -922,7 +1059,7 @@ mod tests {
         let before = links(&s)?;
         s.execute("autodim", &json!({ "view": plan.0 }))?;
         assert_eq!(in_view(&s)?, n, "not one in the view block");
-        assert_eq!(dims(&s, plan)?.len(), 7);
+        assert_eq!(dims(&s, plan)?.len(), 5);
         assert_eq!(links(&s)?, before);
         let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
         assert!(crate::annotations::settled(&back)?, "the observer would change nothing after a round trip");
@@ -956,7 +1093,7 @@ mod tests {
         s.execute("line", &json!({ "points": [[0, 500], [40000, 500]] }))?;
         s.execute("vpview", &json!({ "handle": hex, "viewId": plan.0 }))?;
         let got = summary(&s, plan)?;
-        assert!(got.iter().any(|d| d.1 == [0, 0] && d.2 == [4000, 0] && d.3 == [4000, -1600]), "800 mm at 1:50 is 1600 at 1:100: {got:?}");
+        assert!(got.iter().any(|d| d.1 == [0, 3000] && d.2 == [4000, 3000] && d.3 == [4000, 4600]), "800 mm at 1:50 is 1600 at 1:100: {got:?}");
         Ok(())
     }
 
@@ -1011,7 +1148,7 @@ mod tests {
         s.execute("autodim", &json!({ "view": plan.0, "interior": true }))?;
         assert_eq!(undo_len(&s)?, n + 1, "a repeat is no undo step");
         s.execute("autodim", &json!({ "view": plan.0 }))?;
-        assert_eq!(dims(&s, plan)?.len(), 2 + 4, "both kinds together");
+        assert_eq!(dims(&s, plan)?.len(), 2 + 2, "both kinds together");
         s.execute("autodim", &json!({ "view": plan.0, "off": true }))?;
         assert_eq!(interior_measured(&s, plan)?, [2600, 3600], "exterior off leaves interior");
         let n = undo_len(&s)?;
@@ -1042,8 +1179,8 @@ mod tests {
         s.execute("pline", &json!({ "vertices": [[200, 200], [2000, 200], [2000, 2800], [200, 2800]], "closed": true }))?;
         s.execute("pline", &json!({ "vertices": [[2100, 200], [3800, 200], [3800, 2800], [2100, 2800]], "closed": true }))?;
         let r = s.execute("autodim", &json!({ "view": plan.0, "interior": true }))?;
-        assert_eq!(r["dimensions"].as_u64(), Some(4), "{r}");
-        assert_eq!(interior_measured(&s, plan)?, [1700, 1800, 2600, 2600]);
+        assert_eq!(r["dimensions"].as_u64(), Some(3), "{r}");
+        assert_eq!(interior_measured(&s, plan)?, [1700, 1800, 2600], "the depth they share once");
 
         // A D-shaped room: the arc never pairs, the north and south walls still do.
         let (mut s, plan) = placed()?;
@@ -1104,7 +1241,7 @@ mod tests {
         assert!(s.running.is_some(), "re-asks");
         s.input(Input::Enter)?;
         assert!(s.running.is_none());
-        assert_eq!(dims(&s, plan)?.len(), 4);
+        assert_eq!(dims(&s, plan)?.len(), 2);
         s.start("adim")?;
         s.input(Input::Keyword("Off".into()))?;
         assert!(dims(&s, plan)?.is_empty());
@@ -1261,6 +1398,223 @@ mod tests {
         assert!(s.running.is_none());
         assert_eq!(dims(&s, plan)?.len(), 3);
         assert_eq!(read_document(s.doc()?)?.auto_dim_locate_plans, [plan]);
+        Ok(())
+    }
+
+    /// A rectangle, `[x0, y0, x1, y1]`.
+    type Rect = [f64; 4];
+
+    /// Draws the outline of a union of `walls` (layer index, rectangle) less `holes`, as lines on
+    /// `layers`, as `tools/print-review.mjs` draws its plans.
+    fn outline(s: &mut Session, layers: &[&str], walls: &[(usize, Rect)], holes: &[Rect]) -> R {
+        let cuts = |i: usize| {
+            let mut c: Vec<f64> = walls.iter().map(|w| &w.1).chain(holes).flat_map(|r| [r[i], r[i + 2]]).collect();
+            c.sort_by(f64::total_cmp);
+            c.dedup();
+            c
+        };
+        let cell = |x: f64, y: f64| {
+            let inside = |r: &Rect| x > r[0] && x < r[2] && y > r[1] && y < r[3];
+            if holes.iter().any(inside) { None } else { walls.iter().find(|w| inside(&w.1)).map(|w| w.0) }
+        };
+        let mut lines: Vec<(usize, [[f64; 2]; 2])> = Vec::new();
+        for along_x in [true, false] {
+            let (us, vs) = if along_x { (cuts(0), cuts(1)) } else { (cuts(1), cuts(0)) };
+            let at = |u: f64, v: f64| if along_x { [u, v] } else { [v, u] };
+            for v in &vs {
+                let mut open: Option<((usize, bool), f64)> = None;
+                for (k, u) in us.iter().enumerate() {
+                    let side = |off: f64| {
+                        us.get(k + 1).and_then(|n| {
+                            let [x, y] = at((u + n) / 2.0, v + off);
+                            cell(x, y)
+                        })
+                    };
+                    let key = match (side(-1.0), side(1.0)) {
+                        (Some(below), None) => Some((below, true)),
+                        (None, Some(above)) => Some((above, false)),
+                        _ => None,
+                    };
+                    if key != open.map(|o| o.0) {
+                        if let Some(((layer, _), from)) = open {
+                            lines.push((layer, [at(from, *v), at(*u, *v)]));
+                        }
+                        open = key.map(|k| (k, *u));
+                    }
+                }
+            }
+        }
+        for (i, layer) in layers.iter().enumerate() {
+            if *layer == "WALL-EXT" {
+                s.execute("layer.current", &json!({ "name": layer }))?;
+            } else {
+                s.execute("layer.new", &json!({ "name": layer, "current": true }))?;
+            }
+            for (_, points) in lines.iter().filter(|l| l.0 == i) {
+                s.execute("line", &json!({ "points": points }))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ground floor of `tools/print-review.mjs`'s house: 9600 × 7200, 183 outside walls, two 115
+    /// partitions, its doors and windows, and grids at x 0, 5400 and 9600 and y 0 and 7200.
+    fn house() -> T<(Session, Id)> {
+        let (mut s, plan) = placed()?;
+        let walls = [
+            (0, [0.0, 0.0, 9600.0, 183.0]),
+            (0, [0.0, 7017.0, 9600.0, 7200.0]),
+            (0, [0.0, 0.0, 183.0, 7200.0]),
+            (0, [9417.0, 0.0, 9600.0, 7200.0]),
+            (1, [5400.0, 183.0, 5515.0, 7017.0]),
+            (1, [5515.0, 3500.0, 9417.0, 3615.0]),
+        ];
+        let openings = [
+            [1200.0, 0.0, 3000.0, 183.0],
+            [7900.0, 0.0, 9100.0, 183.0],
+            [6600.0, 7017.0, 8400.0, 7200.0],
+            [0.0, 2400.0, 183.0, 4200.0],
+            [9417.0, 1200.0, 9600.0, 2400.0],
+            [6300.0, 0.0, 7215.0, 183.0],
+            [9417.0, 4800.0, 9600.0, 5700.0],
+            [5400.0, 4500.0, 5515.0, 5400.0],
+            [5400.0, 1500.0, 5515.0, 2300.0],
+        ];
+        outline(&mut s, &["WALL-EXT", "WALL-INT"], &walls, &openings)?;
+        s.execute("layer.new", &json!({ "name": "WINDOW", "current": true }))?;
+        for [x0, y0, x1, y1] in openings {
+            let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let points = if x1 - x0 > y1 - y0 { [[x0, my], [x1, my]] } else { [[mx, y0], [mx, y1]] };
+            s.execute("line", &json!({ "points": points }))?;
+        }
+        s.execute("layer.new", &json!({ "name": "GRID", "current": true }))?;
+        s.execute("layerrole", &json!({ "layer": "GRID", "role": "datum" }))?;
+        for x in [0, 5400, 9600] {
+            s.execute("line", &json!({ "points": [[x, -1800], [x, 8200]] }))?;
+        }
+        for y in [0, 7200] {
+            s.execute("line", &json!({ "points": [[-1800, y], [10600, y]] }))?;
+        }
+        Ok((s, plan))
+    }
+
+    /// The lengths, in order along the wall, of the dimensions measured on the line `axis` = `at`
+    /// (0 is x, 1 is y).
+    fn along(got: &[Summary], axis: usize, at: i64) -> Vec<i64> {
+        let mut on: Vec<_> = got.iter().filter(|d| d.1[axis] == at && d.2[axis] == at).map(|d| (d.1[1 - axis].min(d.2[1 - axis]), d.0)).collect();
+        on.sort();
+        on.into_iter().map(|d| d.1).collect()
+    }
+
+    #[test]
+    fn a_house_with_every_kind_on_is_given_each_length_once() -> R {
+        let (mut s, plan) = house()?;
+        for p in [json!({}), json!({ "interior": true }), json!({ "locate": true }), json!({ "grid": true })] {
+            s.execute("autodim", &p)?;
+        }
+        let got = summary(&s, plan)?;
+        assert_eq!(along(&got, 1, 0), [1200, 1800, 3300, 915, 685, 1200, 500], "bottom");
+        assert_eq!(along(&got, 1, 7200), [6600, 9600, 1800, 1200], "top and the overall");
+        assert_eq!(along(&got, 0, 0), [2400, 7200, 1800, 3000], "left and the overall");
+        assert_eq!(along(&got, 0, 9600), [1200, 1200, 2400, 900, 1500], "right");
+        let grids: Vec<i64> = got.iter().filter(|d| d.1[1] > 7200 && d.2[1] > 7200).map(|d| d.0).collect();
+        assert_eq!(grids, [4200, 5400]);
+        let within = |q: [i64; 2]| (183..=9417).contains(&q[0]) && (183..=7017).contains(&q[1]);
+        let inside: Vec<i64> = got.iter().filter(|d| within(d.1) && within(d.2)).map(|d| d.0).collect();
+        assert_eq!(inside, [3317, 3402, 3902, 5217, 6834]);
+        assert_eq!(got.len(), 7 + 3 + 3 + 5 + 2 + 2 + 5, "no other: {got:?}");
+        let r = s.execute("autodim", &json!({ "locate": true }))?;
+        assert_eq!((r["dimensions"].as_u64(), r["message"].as_str()), (Some(0), Some("0 locating dimensions")));
+        Ok(())
+    }
+
+    #[test]
+    fn each_kind_alone_gives_its_own_lengths() -> R {
+        let (mut s, plan) = house()?;
+        let mut alone = |p: Value| -> T<Vec<i64>> {
+            s.execute("autodim", &p)?;
+            let got = summary(&s, plan)?.into_iter().map(|d| d.0).collect();
+            let mut off = p;
+            off["off"] = json!(true);
+            s.execute("autodim", &off)?;
+            Ok(got)
+        };
+        assert_eq!(alone(json!({ "grid": true }))?, [4200, 5400, 7200, 9600], "every grid length without the exterior strings");
+        assert_eq!(alone(json!({ "interior": true }))?, [3317, 3402, 3902, 5217, 6834]);
+        assert_eq!(alone(json!({}))?.len(), 7 + 3 + 3 + 5 + 2);
+        // To the partitions' centrelines, x 5457.5 and y 3557.5, from the walls each chain crosses.
+        let located = alone(json!({ "locate": true }))?;
+        assert_eq!(located, [3375, 3960, 3960, 3960, 3960, 5275, 5275]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wings_junction_keeps_its_station_and_a_partitions_gives_none() -> R {
+        // The middle wall on the interior wall layer, then on the exterior one.
+        for (middle, want) in [(1, vec![4000]), (0, vec![100, 1950, 1950, 4000])] {
+            let (mut s, plan) = placed()?;
+            let walls = [
+                (0, [0.0, 0.0, 4000.0, 200.0]),
+                (0, [0.0, 2800.0, 4000.0, 3000.0]),
+                (0, [0.0, 0.0, 200.0, 3000.0]),
+                (0, [3800.0, 0.0, 4000.0, 3000.0]),
+                (middle, [1950.0, 200.0, 2050.0, 2800.0]),
+            ];
+            outline(&mut s, &["WALL-EXT", "WALL-INT"], &walls, &[])?;
+            s.execute("autodim", &json!({}))?;
+            let mut got = along(&summary(&s, plan)?, 1, 3000);
+            got.sort();
+            assert_eq!(got, want);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn walls_of_different_lengths_keep_both_overalls() -> R {
+        let (mut s, plan) = placed()?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [6000, 0], [6000, 2500], [3500, 2500], [3500, 6000], [0, 6000]], "closed": true }))?;
+        s.execute("pline", &json!({ "vertices": [[200, 200], [5800, 200], [5800, 2300], [3300, 2300], [3300, 5800], [200, 5800]], "closed": true }))?;
+        s.execute("autodim", &json!({}))?;
+        assert_eq!(summary(&s, plan)?.iter().map(|d| d.0).collect::<Vec<_>>(), [2500, 2500, 3500, 3500, 6000, 6000]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_grid_off_the_corners_keeps_its_dimensions_beside_the_exterior_strings() -> R {
+        let (mut s, plan) = room()?;
+        s.execute("layer.new", &json!({ "name": "GRID", "current": true }))?;
+        s.execute("layerrole", &json!({ "layer": "GRID", "role": "datum" }))?;
+        for x in [100, 2000, 3900] {
+            s.execute("line", &json!({ "points": [[x, -1000], [x, 4000]] }))?;
+        }
+        s.execute("autodim", &json!({}))?;
+        s.execute("autodim", &json!({ "grid": true }))?;
+        assert_eq!(summary(&s, plan)?.iter().map(|d| d.0).collect::<Vec<_>>(), [1900, 1900, 3000, 3800, 4000]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_partition_no_clear_dimension_ends_on_is_still_located() -> R {
+        // Both partitions bound a room: the clear widths set them out.
+        let (mut s, plan) = partitioned()?;
+        s.execute("autodim", &json!({ "interior": true }))?;
+        let r = s.execute("autodim", &json!({ "locate": true }))?;
+        assert_eq!(r["message"], "0 locating dimensions");
+        assert_eq!(interior_measured(&s, plan)?, [1750, 1750, 1900, 3600]);
+
+        // A stub standing in one room bounds none.
+        let (mut s, plan) = placed()?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [6000, 0], [6000, 4000], [0, 4000]], "closed": true }))?;
+        s.execute("layer.new", &json!({ "name": "WALL-INT", "current": true }))?;
+        s.execute(
+            "pline",
+            &json!({ "vertices": [[200, 200], [1950, 200], [1950, 1500], [2050, 1500], [2050, 200], [5800, 200], [5800, 3800], [200, 3800]], "closed": true }),
+        )?;
+        s.execute("autodim", &json!({ "interior": true }))?;
+        assert_eq!(interior_measured(&s, plan)?, [3600, 5600]);
+        let r = s.execute("autodim", &json!({ "locate": true }))?;
+        assert_eq!(r["dimensions"].as_u64(), Some(2), "{r}");
+        assert_eq!(interior_measured(&s, plan)?, [1800, 3600, 3800, 5600]);
         Ok(())
     }
 

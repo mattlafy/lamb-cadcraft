@@ -558,22 +558,8 @@ fn wanted(
     for r in rooms.iter().filter(|r| r.plan == plan) {
         out.extend(room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height));
     }
-    if dp.document().auto_dim_plans.contains(&plan) {
-        let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::strings(dp, plan, f).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
-    }
-    if dp.document().auto_dim_interior_plans.contains(&plan) {
-        let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::interior(dp, plan).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
-    }
-    if dp.document().auto_dim_locate_plans.contains(&plan) {
-        let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::locate(dp, plan).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
-    }
-    if dp.document().auto_dim_grid_plans.contains(&plan) {
-        let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
-        out.extend(crate::autodim::grid(dp, plan, f).into_iter().map(|d| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
-    }
+    let at = |p: lamb_core::geometry::Point2| v(p.x, p.y);
+    out.extend(crate::autodim::plan_dims(dp, plan, f).into_iter().map(|(_, d)| Item::Dim(at(d.a), at(d.b), d.rotation, at(d.line_at), scale)));
     out.extend(grid_items(d, dp, plan, false, f)?);
     out.extend(enlarged_boxes(d, id, scale));
     Ok(out)
@@ -752,10 +738,11 @@ fn overall_line_pt(b: Vec3, scale: f64) -> Vec3 {
 
 /// A linear dimension from `a` to `b` at `rotation` and 1:`scale`, as DIMLINEAR draws one: `defpt`
 /// the point `line_at` on the dimension line, measured text, style `style` with DIMSCALE overridden
-/// to `scale`, never associative.
+/// to `scale` and DIMDEC to 0 (whole millimetres), never associative.
 fn rotated_dim(a: Vec3, b: Vec3, rotation: f64, line_at: Vec3, scale: f64, style: &str) -> Dimension {
     let mut overrides = serde_json::Map::new();
     overrides.insert("scale".to_owned(), serde_json::json!(scale));
+    overrides.insert("decimals".to_owned(), serde_json::json!(0));
     Dimension {
         kind: DimKind::Linear { rotation },
         defpt: line_at,
@@ -800,7 +787,7 @@ fn is_grid_linetype(e: &Entity) -> bool {
 /// `true` when `block` holds exactly `want`, in order: each on layer `0`, LINE ends, TEXT
 /// alignment points and DIMENSION points within [`TOLERANCE`]`.coincidence_mm`, the same text
 /// strings, heights and width factors, and every dimension at the wanted rotation and line with measured text,
-/// style `dim_style` and the wanted DIMSCALE.
+/// style `dim_style`, the wanted DIMSCALE and no decimals.
 fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
     block.entities.len() == want.len()
         && block.entities.iter().zip(want).all(|(e, w)| {
@@ -828,12 +815,14 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str) -> bool {
                         t.halign == HAlign::Left && near(t.align_pt.unwrap_or(t.insert), *at) && t.value == *s && same_size(t.height, *h)
                     }
                     (EntityKind::Dimension(dm), Item::Dim(a, b, rotation, line_at, scale)) => {
+                        let set = DimStyle::default().with_overrides(&dm.overrides);
                         same_dim_line(dm, *rotation, *line_at)
                             && near(dm.p13, *a)
                             && near(dm.p14, *b)
                             && dm.text.is_empty()
                             && dm.style.eq_ignore_ascii_case(dim_style)
-                            && same_size(DimStyle::default().with_overrides(&dm.overrides).scale, *scale)
+                            && same_size(set.scale, *scale)
+                            && set.decimals == 0
                     }
                     (EntityKind::Circle(c), Item::Circle(at, r)) => near(c.center, *at) && same_size(c.radius, *r),
                     _ => false,
@@ -1570,7 +1559,7 @@ pub(crate) mod tests {
         s.execute("autodim", &json!({ "view": plan.0 }))?;
         let stands = |s: &Session, want: f64| -> R {
             let hs = number_heights(s, plan)?;
-            assert!(hs.len() >= 2 && hs.iter().all(|h| (h - want).abs() < 0.15 * want), "{want}: {hs:?}");
+            assert!(!hs.is_empty() && hs.iter().all(|h| (h - want).abs() < 0.15 * want), "{want}: {hs:?}");
             Ok(())
         };
         stands(&s, 150.0)?;
@@ -1604,6 +1593,55 @@ pub(crate) mod tests {
         s.doc_mut()?.header.set_str("DIMSTYLE", "Standard");
         s.execute("line", &json!({ "points": [[100, 600], [200, 600]] }))?;
         assert_eq!(styles(&s)?, ["Standard"]);
+        Ok(())
+    }
+
+    /// The number each generated dimension of `view` prints.
+    fn numbers(s: &Session, view: Id) -> T<Vec<String>> {
+        let d = s.doc()?;
+        Ok(dims_of(s, view)?.iter().map(|dm| cadcraft_render::dimension_in(d, dm).value).collect())
+    }
+
+    #[test]
+    fn generated_dimensions_print_whole_millimetres_and_an_old_drawings_are_rebuilt_once() -> R {
+        let (mut s, plan, _sec) = fixture()?;
+        wall_loops(
+            &mut s,
+            &[&[[0.0, 0.0], [5274.5, 0.0], [5274.5, 3000.0], [0.0, 3000.0]], &[[200.0, 200.0], [5074.5, 200.0], [5074.5, 2800.0], [200.0, 2800.0]]],
+        )?;
+        s.execute("autodim", &json!({ "view": plan.0 }))?;
+        let got = numbers(&s, plan)?;
+        assert!(got.iter().any(|n| n == "5275" || n == "5274") && got.iter().any(|n| n == "3000"), "{got:?}");
+        assert!(dims_of(&s, plan)?.iter().any(|dm| measured(&s, dm).is_ok_and(|m| (m - 5274.5).abs() < 1e-6)), "the measured value is kept");
+
+        // As an earlier version saved them.
+        let name = annotation_block_name(plan);
+        let d = s.doc_mut()?;
+        let kinds: Vec<EntityKind> = d.blocks.get(&name).ok_or("no block")?.entities.iter().map(|e| e.kind.clone()).collect();
+        d.blocks.insert(name.clone(), Arc::new(Block::new(&name)));
+        for mut kind in kinds {
+            if let EntityKind::Dimension(dm) = &mut kind {
+                dm.overrides.remove("decimals");
+            }
+            d.add(&Space::Block(name.clone()), Common { layer: LAYER.into(), ..Common::default() }, kind)?;
+        }
+        assert!(numbers(&s, plan)?.iter().any(|n| n.contains("5274.5") || n.contains("5274,5")), "{:?}", numbers(&s, plan)?);
+        assert!(!settled(s.doc()?)?);
+        s.execute("line", &json!({ "points": [[100, 9500], [200, 9500]] }))?;
+        assert_eq!(numbers(&s, plan)?, got);
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "the observer would change nothing after a round trip");
+        Ok(())
+    }
+
+    #[test]
+    fn a_sections_heights_print_no_decimals() -> R {
+        let (mut s, _plan, sec, _l1, _l2) = levelled()?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        s.execute("line", &json!({ "points": [[0, 0], [0, 7519.51]] }))?;
+        let got = numbers(&s, sec)?;
+        assert!(got.len() == 3 && got.iter().all(|n| n.chars().all(|c| c.is_ascii_digit())), "{got:?}");
+        assert!(got.iter().any(|n| n == "7520"), "{got:?}");
         Ok(())
     }
 
