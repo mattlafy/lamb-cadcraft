@@ -65,12 +65,12 @@
 //! - `roomschedule {layout?, at?}` (`rsch`): the room schedule, by level then number with a total,
 //!   as a table on layout `A603` — see [`crate::rooms`].
 //! - `walltypes {layout?, at?}` (`wtype`): the wall-type legend — each edge detail on a wall, marked
-//!   `W1`…, with its build-up, thickness and repeats — as a table on layout `A604` — see
+//!   `W1`… (`F1`… a floor, `R1`… a roof), with its build-up, thickness and repeats — as a table on layout `A604` — see
 //!   [`crate::walltypes`].
 //! - `floorareas {layout?, at?}` (`farea`): each level's gross and inside floor area with a total, as
 //!   a table on layout `A605` — see [`crate::floorareas`].
-//! - `walltags {viewId?, off?}` (`wtag`): tags each wall of a placed plan with its wall type mark in a
-//!   hexagon, generated into its annotation block — see [`crate::walltypes`].
+//! - `walltags {viewId?, off?}` (`wtag`): tags each wall, floor and roof of a placed plan or section
+//!   with its type mark in a hexagon, generated into its annotation block — see [`crate::walltypes`].
 //! - `gridname {viewId?, entityId, segmentIndex, name}` / `{grid, name}` (`gn`, LAMB ▸ Levels & Cuts
 //!   ▸ Grid Name): names one building grid, and every bubble on every view and sheet reads it; `""`
 //!   returns it to automatic naming — see [`crate::gridname`].

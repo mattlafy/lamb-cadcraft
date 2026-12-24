@@ -3,9 +3,11 @@
 //!
 //! A wall type is an edge detail (a detail whose reference is one face line, not a corner) that
 //! resolves onto at least one wall run of a plan or section view ([`resolve_view_details`]); corner,
-//! opening and end details are not wall types. Marks are `W1`, `W2`, … in the order the types are
-//! first met: views in document order, runs in graph order. A detail whose build-up cannot be read
-//! ([`detail_layers`]) is skipped.
+//! opening and end details are not wall types. A type first met on a section's run whose first face is
+//! on a layer starting `FLOOR` or `SLAB` is marked `F`, `ROOF` `R`, and every other type `W` (LAMB
+//! T810); each letter counts from 1 in the order its types are first met — views in document order,
+//! runs in graph order — and the table lists W, then F, then R. A detail whose build-up cannot be
+//! read ([`detail_layers`]) is skipped.
 //!
 //! `walltypes {layout?, at?}` (`wtype`): the `Wall Types` table (`Mark | Detail | Build-up |
 //! Thickness | Repeats | Used in`) on layout `layout` (default `A604`, its sheet in the set
@@ -17,19 +19,20 @@
 //! step; no wall types is refused, nothing changed. Returns `{layout, handle, rows: [{mark, detail,
 //! buildUp, thicknessMm, repeats, usedIn}], message}`.
 //!
-//! `walltags {viewId?, off?}` (`wtag`, LAMB T690) adds the placed plan to, or removes it from,
-//! `wall_tag_plans` (refused for anything but a placed plan); [`crate::annotations`] writes each
-//! listed plan's [`wall_tags`] into its annotation block: per run whose resolved detail is a wall
+//! `walltags {viewId?, off?}` (`wtag`, LAMB T690) adds the placed plan or section to, or removes it from,
+//! `wall_tag_plans` (refused for any other view); [`crate::annotations`] writes each
+//! listed view's [`wall_tags`] into its annotation block: per run whose resolved detail is a wall
 //! type, its mark in a hexagon on the run's inside face at its midpoint, none on a run shorter than
-//! [`MIN_TAGGED_RUN_MM`] at 1:50. A plan already in that state records no undo step. Returns
+//! [`MIN_TAGGED_RUN_MM`] at 1:50. A view already in that state records no undo step. Returns
 //! `{viewId, tags, message}`.
 
 use cadcraft_doc::{Drawing, Table};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use lamb_core::geometry::Point2;
-use lamb_core::model::{AnyView, Id};
+use lamb_core::model::{AnyView, Id, VerticalIntent};
 use serde_json::{Value, json};
 
+use lamb_core::derivation::read::ProjectRead;
 use lamb_core::derivation::wall_spaces::outside_on_left;
 use lamb_core::derivation::walls::{RunCurve, WallRun};
 use lamb_core::geometry::point::{normalize2, sub2};
@@ -40,11 +43,11 @@ use crate::bom::{self, Refreshed};
 use crate::commands::{bad, edited_view, id_value, name_input, other};
 use crate::detailref::detail_reference;
 use crate::detailsheets::named;
-use crate::detailtags::{graph_and_sides, resolve_view_details};
+use crate::detailtags::{graph_and_sides, resolve_view_details, starts_with_ci};
 use crate::project::DrawingProject;
 use crate::repeats::detail_repeats;
 use crate::schedule::write_schedule;
-use crate::schema::{read_document, view_block_name, write_document};
+use crate::schema::{LambDocument, read_document, view_block_name, write_document};
 use crate::sheets::view_scale;
 
 pub const WALL_TYPES_TITLE: &str = "Wall Types";
@@ -85,41 +88,80 @@ fn repeats_text(d: &Drawing, detail: Id) -> String {
         .join(", ")
 }
 
-/// Every wall type in first-met order with the names of the views using it, a type whose build-up
-/// cannot be read left out: the one numbering the legend and the plan tags both read (index `i` is
-/// [`mark`]`(i)`). An unreadable drawing has none.
-fn wall_types(d: &Drawing) -> Vec<(Id, Vec<String>)> {
+/// The letters of the marks, in the order the table lists them: walls, floors and slabs, roofs.
+const LETTERS: [char; 3] = ['W', 'F', 'R'];
+
+/// The letter of a type first met on `run` of a section, from the layer of the run's first face.
+fn section_letter(p: &DrawingProject<'_>, run: &WallRun) -> char {
+    let [face, _] = &run.faces;
+    let layer = p.entity(face.from.entity_id).and_then(|e| p.layers().iter().find(|l| l.id == e.layer_id));
+    match layer.map(|l| l.name.as_str()) {
+        Some(n) if starts_with_ci(n, "FLOOR") || starts_with_ci(n, "SLAB") => 'F',
+        Some(n) if starts_with_ci(n, "ROOF") => 'R',
+        _ => 'W',
+    }
+}
+
+fn is_section(v: &AnyView) -> bool {
+    matches!(v, AnyView::Vertical(x) if x.intent == VerticalIntent::Section)
+}
+
+/// One wall type: its detail, its mark and the names of the views using it.
+struct WallType {
+    detail: Id,
+    mark: String,
+    used_in: Vec<String>,
+}
+
+/// Every wall type, W then F then R, each letter in first-met order, a type whose build-up cannot be
+/// read left out: the one numbering the legend and the tags both read. An unreadable drawing has none.
+fn wall_types(d: &Drawing) -> Vec<WallType> {
     let Ok(doc) = read_document(d) else { return Vec::new() };
-    let mut found: Vec<(Id, Vec<String>)> = Vec::new();
+    let mut found: Vec<(Id, char, Vec<String>)> = Vec::new();
     for v in doc.views.iter().filter(|v| matches!(v, AnyView::Plan(_) | AnyView::Vertical(_))) {
         let Ok((runs, _)) = resolve_view_details(d, v.id()) else { continue };
-        for detail in runs.iter().filter_map(named) {
+        // Read only for a section where some type is first met.
+        let mut section = None;
+        for (i, detail) in runs.iter().enumerate().filter_map(|(i, r)| Some((i, named(r)?))) {
             let edge = matches!(detail_reference(d, detail), Ok(Some(r)) if r.corner.is_none());
             if !edge {
                 continue;
             }
             let name = v.name().to_owned();
-            match found.iter_mut().find(|(id, _)| *id == detail) {
-                Some((_, views)) if !views.contains(&name) => views.push(name),
+            match found.iter_mut().find(|(id, ..)| *id == detail) {
+                Some((.., views)) if !views.contains(&name) => views.push(name),
                 Some(_) => {}
-                None => found.push((detail, vec![name])),
+                None => {
+                    if section.is_none() && is_section(v) {
+                        section = DrawingProject::new(d).ok().map(|p| {
+                            let graph = graph_and_sides(&p, v.id()).0;
+                            (p, graph)
+                        });
+                    }
+                    let run = section.as_ref().and_then(|(p, graph)| Some((p, graph.runs.get(i)?)));
+                    found.push((detail, run.map_or('W', |(p, run)| section_letter(p, run)), vec![name]));
+                }
             }
         }
     }
-    found.retain(|(detail, _)| detail_layers(d, *detail).is_ok());
-    found
+    found.retain(|(detail, ..)| detail_layers(d, *detail).is_ok());
+    let mut out = Vec::new();
+    for letter in LETTERS {
+        let of_letter = found.iter().filter(|(_, l, _)| *l == letter);
+        out.extend(of_letter.enumerate().map(|(i, (detail, _, views))| WallType {
+            detail: *detail,
+            mark: format!("{letter}{}", i + 1),
+            used_in: views.clone(),
+        }));
+    }
+    out
 }
 
-/// The mark of the `i`th wall type: `W1`, `W2`, …
-fn mark(i: usize) -> String {
-    format!("W{}", i + 1)
-}
-
-/// Every wall type, marked in first-met order. An unreadable drawing has none.
+/// Every wall type in [`wall_types`]' order. An unreadable drawing has none.
 pub fn wall_type_rows(d: &Drawing) -> Vec<WallTypeRow> {
     let Ok(doc) = read_document(d) else { return Vec::new() };
     let mut rows = Vec::new();
-    for (i, (detail, used_in)) in wall_types(d).into_iter().enumerate() {
+    for WallType { detail, mark, used_in } in wall_types(d) {
         let Ok(layers) = detail_layers(d, detail) else { continue };
         let Some(view) = doc.views.iter().find(|v| v.id() == detail) else { continue };
         let build_up = layers
@@ -128,20 +170,12 @@ pub fn wall_type_rows(d: &Drawing) -> Vec<WallTypeRow> {
             .collect::<Vec<_>>()
             .join(" · ");
         let thickness_mm = layers.iter().map(|l| l.offset + l.thickness).fold(0.0, f64::max).round();
-        rows.push(WallTypeRow {
-            mark: mark(i),
-            detail,
-            name: view.name().to_owned(),
-            build_up,
-            thickness_mm,
-            repeats: repeats_text(d, detail),
-            used_in,
-        });
+        rows.push(WallTypeRow { mark, detail, name: view.name().to_owned(), build_up, thickness_mm, repeats: repeats_text(d, detail), used_in });
     }
     rows
 }
 
-/// One wall type tag on a plan: its type's mark at a run's midpoint, `inward` the unit normal
+/// One wall type tag on a plan or section (`plan`): its type's mark at a run's midpoint, `inward` the unit normal
 /// toward the run's inside, `half_width` half the run's width.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallTag {
@@ -152,7 +186,7 @@ pub struct WallTag {
     pub half_width: f64,
 }
 
-/// A run shorter than this (× [`k`] of its plan's scale) gets no tag.
+/// A run shorter than this (× [`k`] of its view's scale) gets no tag.
 pub const MIN_TAGGED_RUN_MM: f64 = 1500.0;
 
 fn run_length(run: &WallRun) -> f64 {
@@ -175,7 +209,7 @@ fn left_at_mid(run: &WallRun) -> Point2 {
     Point2 { x: -dir.y, y: dir.x }
 }
 
-/// Every wall type tag of every placed plan in `wall_tag_plans`: one per run whose resolved edge
+/// Every wall type tag of every placed plan and section in `wall_tag_plans`: one per run whose resolved edge
 /// detail is a wall type and whose length is at least [`MIN_TAGGED_RUN_MM`] × k(scale), on its
 /// inside (an undecided run's left).
 pub fn wall_tags(d: &Drawing) -> Vec<WallTag> {
@@ -187,21 +221,21 @@ pub fn wall_tags(d: &Drawing) -> Vec<WallTag> {
     let types = wall_types(d);
     let mut out = Vec::new();
     for &plan in &doc.wall_tag_plans {
-        if !doc.views.iter().any(|v| matches!(v, AnyView::Plan(pv) if pv.id == plan && pv.placement.is_some())) {
+        if check_view(&doc, plan).is_err() {
             continue;
         }
         let Ok((details, _)) = resolve_view_details(d, plan) else { continue };
         let min = MIN_TAGGED_RUN_MM * k(view_scale(d, &doc, plan));
         let (graph, sides) = graph_and_sides(&p, plan);
         for (i, rd) in details.iter().enumerate() {
-            let Some(t) = named(rd).and_then(|id| types.iter().position(|(t, _)| *t == id)) else { continue };
+            let Some(t) = named(rd).and_then(|id| types.iter().find(|t| t.detail == id)) else { continue };
             let Some(run) = graph.runs.get(i).filter(|r| run_length(r) >= min) else { continue };
             let left = left_at_mid(run);
             let inward = match sides.runs.get(i).and_then(outside_on_left) {
                 Some(true) => Point2 { x: -left.x, y: -left.y },
                 _ => left,
             };
-            out.push(WallTag { plan, mark: mark(t), at: run_midpoint(run), inward, half_width: run.width / 2.0 });
+            out.push(WallTag { plan, mark: t.mark.clone(), at: run_midpoint(run), inward, half_width: run.width / 2.0 });
         }
     }
     out
@@ -269,21 +303,24 @@ pub(crate) fn walltypes_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
     Ok(Box::new(WallTypes))
 }
 
-/// A placed plan `view`'s name, or why it is not one.
-fn check_plan(d: &Drawing, view: Id) -> std::result::Result<String, String> {
-    let doc = read_document(d).map_err(|e| e.to_string())?;
+/// A placed plan or section `view`'s name, or why it is not one.
+fn check_view(doc: &LambDocument, view: Id) -> std::result::Result<String, String> {
     match doc.views.iter().find(|v| v.id() == view) {
         None => Err("No such view".into()),
         Some(AnyView::Plan(p)) if p.placement.is_some() => Ok(p.name.clone()),
         Some(AnyView::Plan(p)) => Err(format!("{} is floating: place it on a level before tagging its walls", p.name)),
-        Some(_) => Err("WALLTAGS tags plan views only".into()),
+        Some(v @ AnyView::Vertical(x)) if is_section(v) => match x.placement {
+            Some(_) => Ok(x.name.clone()),
+            None => Err(format!("{} is floating: place it (PLACEVIEW) before tagging its walls, floors and roofs", x.name)),
+        },
+        Some(_) => Err("WALLTAGS tags plans and sections only".into()),
     }
 }
 
 /// WALLTAGS `{viewId?, off?}`. See the module doc.
 pub(crate) fn walltags(s: &mut Session, p: &Value) -> Result<Value> {
     let view = match p.get("viewId") {
-        None | Some(Value::Null) => edited_view(s).ok_or_else(|| other("Edit a plan first (EDITVIEW), or give `viewId`"))?,
+        None | Some(Value::Null) => edited_view(s).ok_or_else(|| other("Edit a plan or section first (EDITVIEW), or give `viewId`"))?,
         Some(v) => id_value(v).ok_or_else(|| bad("walltags", "`viewId` must be a view id"))?,
     };
     let off = match p.get("off") {
@@ -291,8 +328,8 @@ pub(crate) fn walltags(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad("walltags", "`off` must be true or false")),
     };
-    let name = check_plan(s.doc()?, view).map_err(other)?;
     let mut doc = read_document(s.doc()?).map_err(|e| other(e.to_string()))?;
+    let name = check_view(&doc, view).map_err(other)?;
     let list = &mut doc.wall_tag_plans;
     if list.contains(&view) == off {
         list.retain(|v| *v != view);
@@ -311,7 +348,7 @@ pub(crate) fn walltags(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "viewId": view.0, "tags": n, "message": message }))
 }
 
-/// WALLTAGS' interactive form, on the edited plan: `Wall tags [On/Off] <On>:`.
+/// WALLTAGS' interactive form, on the edited plan or section: `Wall tags [On/Off] <On>:`.
 struct WallTagsM {
     view: Id,
 }
@@ -324,9 +361,13 @@ impl Interactive for WallTagsM {
         Prompt::new("Wall tags", Accept::TEXT).kw(&["On", "Off"]).options_only().default("On".to_owned())
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
-        s.echo("WALLTAGS: tags each wall of this plan with its wall type mark from the Wall Types legend, on screen and on its sheet.");
-        let edited = edited_view(s).ok_or_else(|| "WALLTAGS needs a plan: open one from the Views palette or with EDITVIEW.".to_owned());
-        match edited.and_then(|v| check_plan(s.doc().map_err(|e| e.to_string())?, v).map(|_| v)) {
+        s.echo("WALLTAGS: tags each wall, floor and roof of this plan or section with its type mark from the Wall Types legend, on screen and on its sheet.");
+        let edited = edited_view(s).ok_or_else(|| "WALLTAGS needs a plan or section: open one from the Views palette or with EDITVIEW.".to_owned());
+        let checked = edited.and_then(|v| {
+            let doc = read_document(s.doc().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            check_view(&doc, v).map(|_| v)
+        });
+        match checked {
             Ok(v) => {
                 self.view = v;
                 Ok(Step::Continue)
@@ -440,7 +481,12 @@ mod tests {
 
     /// An edge detail `name`: reference (0,0)–(1000,0), GYP bands at `bands`.
     fn edge_detail(s: &mut Session, name: &str, bands: [f64; 2]) -> T<Id> {
-        let d = id(&s.execute("newdetail", &json!({ "name": name }))?)?;
+        edge_detail_cut(s, name, bands, "plan")
+    }
+
+    /// [`edge_detail`] drawn in `cut` (`plan` or `vertical`).
+    fn edge_detail_cut(s: &mut Session, name: &str, bands: [f64; 2], cut: &str) -> T<Id> {
+        let d = id(&s.execute("newdetail", &json!({ "name": name, "cutDirection": cut }))?)?;
         s.execute("editview", &json!({ "viewId": d.0 }))?;
         s.execute("layer.current", &json!({ "name": "0" }))?;
         let r = line(s, [0.0, 0.0], [1000.0, 0.0])?;
@@ -663,6 +709,190 @@ mod tests {
         let (s, _, d1) = clad_room("exterior_face", "CLAD")?;
         let rows = wall_type_rows(s.doc()?);
         assert_eq!(rows.iter().map(|r| (r.detail, r.build_up.as_str(), r.thickness_mm)).collect::<Vec<_>>(), [(d1, "20 CLAD · 140 STUD", 160.0)]);
+        Ok(())
+    }
+
+    /// The handles in the edited view's own block: its annotation block, which the observers rewrite
+    /// in the same step, left out.
+    fn view_handles(s: &Session) -> T<Vec<Handle>> {
+        let view = edited_view(s).ok_or("no view edited")?;
+        Ok(s.doc()?.block(&view_block_name(view)).map_or_else(Vec::new, |b| b.entities.iter().map(|e| e.handle).collect()))
+    }
+
+    /// The line from `a` to `b` on the edited view's current layer, in the `cut` role.
+    fn cut_line(s: &mut Session, a: [f64; 2], b: [f64; 2]) -> R {
+        let before = view_handles(s)?;
+        line(s, a, b)?;
+        let h = view_handles(s)?.into_iter().find(|h| !before.contains(h)).ok_or("line not drawn")?;
+        s.execute("setrole", &json!({ "handles": [format!("{:X}", h.0)], "role": "cut" }))?;
+        Ok(())
+    }
+
+    /// A placed plan with nothing drawn and a section `A-A` holding, in drawing order, a roof on
+    /// `ROOF` (z 2700..3000), a floor on `FLOOR` (−300..0) and a wall on `WALL-EXT` (x 0..200) between
+    /// them, each tagged with its own edge detail `RD`, `FD` or `WD` on its outer face; observers
+    /// installed. Returns (session, plan, section, [WD, FD, RD], the floor tag's entities).
+    fn built_section() -> T<(Session, Id, Id, [Id; 3], Vec<Handle>)> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        crate::maintain::install(&mut s);
+        let plan = id(&s.execute("lambproject", &json!({}))?)?;
+        let wd = edge_detail_cut(&mut s, "WD", [50.0, 200.0], "vertical")?;
+        let fd = edge_detail_cut(&mut s, "FD", [20.0, 300.0], "vertical")?;
+        let rd = edge_detail_cut(&mut s, "RD", [30.0, 300.0], "vertical")?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let r =
+            s.execute("newsectionline", &json!({ "name": "A-A", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 0}, "cutTo": {"x": 5000, "y": 0} }))?;
+        let sec = id(&r)?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        let slab = |s: &mut Session, layer: &str, y: f64| -> R {
+            if s.execute("layer.new", &json!({ "name": layer, "current": true })).is_err() {
+                s.execute("layer.current", &json!({ "name": layer }))?;
+            }
+            cut_line(s, [0.0, y], [4000.0, y])?;
+            cut_line(s, [0.0, y + 300.0], [4000.0, y + 300.0])?;
+            Ok(())
+        };
+        slab(&mut s, "ROOF", 2700.0)?;
+        slab(&mut s, "FLOOR", -300.0)?;
+        s.execute("layer.new", &json!({ "name": "WALL-EXT", "current": true }))?;
+        cut_line(&mut s, [0.0, 0.0], [0.0, 2700.0])?;
+        cut_line(&mut s, [200.0, 0.0], [200.0, 2700.0])?;
+        s.execute("layer.new", &json!({ "name": "TAGS", "current": true }))?;
+        for (detail, tip, bubble) in [(rd, [2000.0, 3000.0], [2000.0, 4000.0]), (wd, [0.0, 1350.0], [-1000.0, 1350.0])] {
+            s.execute(
+                "detailtag",
+                &json!({ "detailViewId": detail.0, "tip": {"x": tip[0], "y": tip[1]}, "bubble": {"x": bubble[0], "y": bubble[1]} }),
+            )?;
+        }
+        let before = view_handles(&s)?;
+        s.execute("detailtag", &json!({ "detailViewId": fd.0, "tip": {"x": 2000.0, "y": -300.0}, "bubble": {"x": 2000.0, "y": -1300.0} }))?;
+        let floor_tag = view_handles(&s)?.into_iter().filter(|h| !before.contains(h)).collect();
+        Ok((s, plan, sec, [wd, fd, rd], floor_tag))
+    }
+
+    #[test]
+    fn a_section_tags_its_wall_floor_and_roof_with_their_own_letters() -> R {
+        let (mut s, _, sec, [wd, fd, rd], _) = built_section()?;
+        s.execute("sheetset", &json!({}))?;
+        let paper = crate::sheets::sheet_refs(s.doc()?, &[(sec, view_block_name(sec))]).first().map(|r| r.2.clone()).ok_or("no sheet")?;
+        let paper = cadcraft_doc::Space::Paper(paper);
+        let opts = cadcraft_render::Options::default();
+        let shown = |s: &Session| -> T<[usize; 2]> {
+            let d = s.doc()?;
+            let edited = crate::annotations::draw(d, &cadcraft_doc::Space::Block(view_block_name(sec)), &opts);
+            Ok([edited.prims.len(), cadcraft_render::build_plot(d, &paper, &opts).prims.len()])
+        };
+        let (n, before) = (undo_len(&s)?, shown(&s)?);
+        let r = s.execute("walltags", &json!({ "viewId": sec.0 }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert_eq!(r["message"], "3 wall tags on A-A.", "{r}");
+        let after = shown(&s)?;
+        assert!(after[0] > before[0] && after[1] > before[1], "on screen and on the sheet: {before:?} {after:?}");
+        // Each hexagon is beside the middle of its run, inside: half the width plus 400 × k.
+        let f = k(view_scale(s.doc()?, &read_document(s.doc()?)?, sec));
+        let off = 400.0 * f;
+        assert_eq!(
+            sorted(hexagons(&s, sec)?),
+            sorted(vec![tag((200.0 + off).round(), 1350.0, "W1"), tag(2000.0, off.round(), "F1"), tag(2000.0, (2700.0 - off).round(), "R1")]),
+        );
+        s.execute("walltypes", &json!({}))?;
+        assert_eq!(wall_type_rows(s.doc()?).iter().map(|r| r.detail).collect::<Vec<_>>(), [wd, fd, rd]);
+        let marks: Vec<[String; 2]> = body(&s)?.iter().map(|r| [r[0].clone(), r[1].clone()]).collect();
+        assert_eq!(marks, [["W1", "WD"], ["F1", "FD"], ["R1", "RD"]]);
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(read_document(&back)?.wall_tag_plans, [sec]);
+        assert!(crate::annotations::settled(&back)?, "the observer would change nothing after a round trip");
+        s.execute("walltags", &json!({ "viewId": sec.0, "off": true }))?;
+        assert!(hexagons(&s, sec)?.is_empty());
+        Ok(())
+    }
+
+    /// A detail belongs to plans or to sections, never both, so two sections share this one.
+    #[test]
+    fn a_detail_first_met_on_a_wall_is_w_on_another_sections_floor_too() -> R {
+        let (mut s, plan, sec, [wd, ..], _) = built_section()?;
+        let r = s.execute(
+            "newsectionline",
+            &json!({ "name": "B-B", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 1000}, "cutTo": {"x": 5000, "y": 1000} }),
+        )?;
+        let other = id(&r)?;
+        s.execute("editview", &json!({ "viewId": other.0 }))?;
+        s.execute("layer.current", &json!({ "name": "FLOOR" }))?;
+        cut_line(&mut s, [0.0, -200.0], [4000.0, -200.0])?;
+        cut_line(&mut s, [0.0, 0.0], [4000.0, 0.0])?;
+        s.execute("layer.current", &json!({ "name": "TAGS" }))?;
+        s.execute("detailtag", &json!({ "detailViewId": wd.0, "tip": {"x": 2000.0, "y": -200.0}, "bubble": {"x": 2000.0, "y": -1000.0} }))?;
+        for v in [sec, other] {
+            s.execute("walltags", &json!({ "viewId": v.0 }))?;
+        }
+        let marks = |v: Id| -> T<Vec<String>> {
+            let mut m: Vec<String> = hexagons(&s, v)?.into_iter().map(|h| h.2).collect();
+            m.sort();
+            Ok(m)
+        };
+        assert_eq!(marks(sec)?, ["F1", "R1", "W1"]);
+        assert_eq!(marks(other)?, ["W1"], "the floor keeps the wall's mark");
+        Ok(())
+    }
+
+    #[test]
+    fn a_detail_tag_moved_to_another_floor_takes_its_mark_along_in_one_step() -> R {
+        let (mut s, _, sec, _, floor_tag) = built_section()?;
+        s.execute("layer.current", &json!({ "name": "FLOOR" }))?;
+        for x in [6000.0, 12000.0] {
+            cut_line(&mut s, [x, -300.0], [x + 4000.0, -300.0])?;
+            cut_line(&mut s, [x, 0.0], [x + 4000.0, 0.0])?;
+        }
+        let fd2 = edge_detail_cut(&mut s, "FD2", [40.0, 300.0], "vertical")?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        s.execute("layer.current", &json!({ "name": "TAGS" }))?;
+        s.execute("detailtag", &json!({ "detailViewId": fd2.0, "tip": {"x": 7000.0, "y": -300.0}, "bubble": {"x": 7000.0, "y": -1300.0} }))?;
+        s.execute("walltags", &json!({ "viewId": sec.0 }))?;
+        let floors = |s: &Session| -> T<Vec<(f64, String)>> {
+            Ok(sorted(hexagons(s, sec)?).into_iter().filter(|h| h.2.starts_with('F')).map(|h| (h.0, h.2)).collect())
+        };
+        let before = floors(&s)?;
+        assert_eq!(before, [(2000.0, "F1".to_owned()), (8000.0, "F2".to_owned())]);
+        let n = undo_len(&s)?;
+        s.execute("erase", &json!({ "handles": floor_tag.iter().map(|h| format!("{:X}", h.0)).collect::<Vec<_>>() }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "the tag and the marks are one step");
+        let after = floors(&s)?;
+        assert!(after.contains(&(8000.0, "F1".to_owned())), "FD2 is the only floor type left: {after:?}");
+        s.undo()?;
+        assert_eq!(floors(&s)?, before);
+        // FD's tag goes to the third floor, so FD2's floor is met first.
+        let hs: Vec<String> = floor_tag.iter().map(|h| format!("{:X}", h.0)).collect();
+        let n = undo_len(&s)?;
+        s.execute("move", &json!({ "handles": hs, "delta": [12000, 0] }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "the move and its marks are one step");
+        assert_eq!(floors(&s)?, [(8000.0, "F1".to_owned()), (14000.0, "F2".to_owned())]);
+        Ok(())
+    }
+
+    #[test]
+    fn walltags_refuses_an_elevation_and_a_floating_section_with_no_undo_step() -> R {
+        let (mut s, plan, _, _, _) = built_section()?;
+        let r = s.execute(
+            "newelevationline",
+            &json!({ "name": "South", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": -2000}, "cutTo": {"x": 5000, "y": -2000} }),
+        )?;
+        let elevation = id(&r)?;
+        s.execute("editview", &json!({ "viewId": elevation.0 }))?;
+        let n = undo_len(&s)?;
+        let e = s.execute("walltags", &json!({})).err().ok_or("accepted")?.to_string();
+        assert!(e.contains("WALLTAGS tags plans and sections only"), "{e}");
+        assert_eq!(undo_len(&s)?, n);
+        assert!(read_document(s.doc()?)?.wall_tag_plans.is_empty());
+        let mut doc = read_document(s.doc()?)?;
+        for v in &mut doc.views {
+            if let AnyView::Vertical(x) = v {
+                x.placement = None;
+            }
+        }
+        let section = doc.views.iter().find(|v| is_section(v)).ok_or("no section")?.id();
+        assert!(check_view(&doc, section).is_err_and(|e| e.contains("A-A is floating: place it")));
         Ok(())
     }
 }

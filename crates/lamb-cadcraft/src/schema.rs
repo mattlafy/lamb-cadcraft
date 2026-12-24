@@ -124,7 +124,7 @@ pub struct LambDocument {
     /// ([`crate::autodim::section`], `autodim {view: <section>}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_dim_sections: Vec<Id>,
-    /// Plan views given wall type tags ([`crate::walltypes::wall_tags`], `walltags`).
+    /// Plan and section views given wall type tags ([`crate::walltypes::wall_tags`], `walltags`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wall_tag_plans: Vec<Id>,
     /// Plans made as site plans (`newplan {site: true}`). See [`LambDocument::is_site_plan`].

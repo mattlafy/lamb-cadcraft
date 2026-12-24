@@ -88,7 +88,7 @@ pub struct ViewTags {
     pub unattached: Vec<Handle>,
 }
 
-fn starts_with_ci(name: &str, prefix: &str) -> bool {
+pub(crate) fn starts_with_ci(name: &str, prefix: &str) -> bool {
     name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
