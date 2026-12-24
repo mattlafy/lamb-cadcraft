@@ -37,12 +37,12 @@ pub struct OpeningBridge {
     pub opening_entity_ids: Vec<Id>,
 }
 
-struct Cluster {
+pub(crate) struct Cluster {
     ids: Vec<Id>,
-    segments: Vec<ResolvedSegment>,
+    pub(crate) segments: Vec<ResolvedSegment>,
 }
 
-fn opening_clusters(p: &impl ProjectRead, view: Id, params: &WallRunParams) -> Vec<Cluster> {
+pub(crate) fn opening_clusters(p: &impl ProjectRead, view: Id, params: &WallRunParams) -> Vec<Cluster> {
     let mut ents: Vec<(Id, Vec<ResolvedSegment>)> = p
         .entities(view)
         .filter(|e| params.opening_layer_ids.iter().any(|id| id == e.layer_id))
@@ -88,7 +88,7 @@ fn opening_clusters(p: &impl ProjectRead, view: Id, params: &WallRunParams) -> V
 
 /// Distance between a cluster and an end cap: 0 where they cross, else the closest approach of
 /// cap endpoints to cluster segments and cluster segment endpoints to the cap.
-fn cluster_cap_distance(c: &Cluster, cap: &ResolvedSegment) -> f64 {
+pub(crate) fn cluster_cap_distance(c: &Cluster, cap: &ResolvedSegment) -> f64 {
     if c.segments.iter().any(|s| !intersect_segments(cap, s, 1e-9).is_empty()) {
         return 0.0;
     }
