@@ -249,6 +249,25 @@ fn lay_parts(d: &mut Drawing, home: &str, title: &str, whole: &Table, glued: Glu
     }
 }
 
+/// `t`'s cell text, title and header rows included.
+pub(crate) fn text_of(t: &Table) -> Vec<Vec<String>> {
+    t.cells.iter().map(|r| r.iter().map(|c| c.text.clone()).collect()).collect()
+}
+
+/// The text of the schedule `title` of sheet `home` with its parts joined into one table, `None`
+/// when no part of it stands. A part missing or there twice shows as rows missing or there twice.
+pub(crate) fn joined_text(d: &Drawing, home: &str, title: &str) -> Option<Vec<Vec<String>>> {
+    let mut out: Option<Vec<Vec<String>>> = None;
+    for h in held(d, home, title) {
+        let Some(EntityKind::Table(t)) = d.entity(h.handle).map(|e| &e.kind) else { continue };
+        match &mut out {
+            None => out = Some(text_of(t)),
+            Some(rows) => rows.extend(text_of(t).into_iter().skip(HEAD_ROWS)),
+        }
+    }
+    out
+}
+
 fn same_text(a: &Table, b: &Table) -> bool {
     a.cells.len() == b.cells.len() && a.cells.iter().zip(&b.cells).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.text == q.text))
 }
