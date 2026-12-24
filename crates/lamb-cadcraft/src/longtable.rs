@@ -498,6 +498,10 @@ mod tests {
                 at: Point2 { x: k as f64, y: 0.0 },
                 name: format!("Room {k}"),
                 number: format!("{}", 101 + k),
+                floor: String::new(),
+                walls: String::new(),
+                ceiling: String::new(),
+                height: String::new(),
             })
             .collect();
         write_document(d, &doc)?;

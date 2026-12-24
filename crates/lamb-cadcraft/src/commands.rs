@@ -51,6 +51,9 @@
 //!   the door or window at `at` in a placed plan — see [`crate::openingnote`].
 //! - `room {viewId?, at, name, number?}` (`rm`): names the space of a placed plan containing `at`; its
 //!   tag shows name, number and the area inside the inner faces — see [`crate::rooms`].
+//! - `roomfinish {viewId?, at?, rooms?, floor?, walls?, ceiling?, height?}` (`rfin`): the floor, wall and
+//!   ceiling finishes and ceiling height of the room at `at`, or of the plan's rooms numbered in
+//!   `rooms`, for the room schedule — see [`crate::roomfinish`].
 //! - `roomschedule {layout?, at?}` (`rsch`): the room schedule, by level then number with a total,
 //!   as a table on layout `A603` — see [`crate::rooms`].
 //! - `walltypes {layout?, at?}` (`wtype`): the wall-type legend — each edge detail on a wall, marked
@@ -1025,9 +1028,15 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_NOTES)
             .also(ALSO_DRAW_TEXT)
             .interactive(crate::rooms::room_machine),
+        CommandSpec::new("roomfinish", "Room Finishes", crate::roomfinish::roomfinish)
+            .alias(&["rfin"])
+            .params("{viewId?, at?, rooms?, floor?, walls?, ceiling?, height?} → {rooms: [{number, name, floor, walls, ceiling, height}], message}")
+            .menu(MENU_NOTES)
+            .also(ALSO_DRAW_TEXT)
+            .interactive(crate::roomfinish::roomfinish_machine),
         CommandSpec::new("roomschedule", "Room Schedule", crate::rooms::roomschedule)
             .alias(&["rsch"])
-            .params("{layout?, at?} → {layout, handle, rows: [{number, name, level, area_m2}], message}")
+            .params("{layout?, at?} → {layout, handle, rows: [{number, name, level, area_m2, floor, walls, ceiling, height}], message}")
             .menu(MENU_NOTES)
             .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::rooms::roomschedule_machine),
@@ -1380,6 +1389,7 @@ mod tests {
                     "openingschedule",
                     "openingnote",
                     "room",
+                    "roomfinish",
                     "roomschedule",
                     "walltypes",
                     "walltags",

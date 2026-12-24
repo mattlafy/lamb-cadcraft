@@ -24,7 +24,11 @@
 //! plan's rooms last, level `—`), then number (numerically where both parse, else as text), then a
 //! `Total` row summing the known areas. On `A603` a table too long for the sheet continues in further
 //! parts and sheets ([`crate::longtable`], LAMB T799), the `Total` never alone in one. One undo step; no rooms is refused, nothing changed. Returns
-//! `{layout, handle, rows: [{number, name, level, area_m2}], message}`.
+//! `{layout, handle, rows: [{number, name, level, area_m2, floor, walls, ceiling, height}], message}`.
+//!
+//! What ROOMFINISH typed ([`crate::roomfinish`], LAMB T801) follows the area as `Floor | Walls | Ceiling |
+//! Height`, each column only when some room has a value; a room without one, and the total, show a
+//! blank there.
 
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use lamb_core::derivation::wall_spaces::{WallSides, inner_area_mm2, space_contains};
@@ -39,6 +43,7 @@ use crate::commands::{bad, edited_view, id_value, name_input, other, point_param
 use crate::detailtags::graph_and_sides;
 use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
+use crate::roomfinish::{finishes, unset};
 use crate::schedule::write_schedule;
 use crate::schema::{LambDocument, RoomRecord, read_document, write_document};
 use cadcraft_doc::Drawing;
@@ -130,7 +135,7 @@ fn next_number(doc: &LambDocument, ordinal: usize, level: Id) -> String {
 
 /// What a pick at `at` in `plan` would do: the room already there (its index), and the default
 /// number for a new one. Refused for a non-plan, an unplaced plan or a point in no space.
-fn resolve(d: &Drawing, plan: Id, at: Point2) -> std::result::Result<(Option<usize>, String, f64), String> {
+pub(crate) fn resolve(d: &Drawing, plan: Id, at: Point2) -> std::result::Result<(Option<usize>, String, f64), String> {
     let doc = read_document(d).map_err(|e| e.to_string())?;
     let (ordinal, level) = level_ordinal(&doc, plan)?;
     let p = DrawingProject::new(d).map_err(|e| e.to_string())?;
@@ -178,7 +183,17 @@ pub(crate) fn room(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {
             let id = Id(d.new_handle().0);
-            let r = RoomRecord { id, plan, at, name, number: number.unwrap_or(default_number) };
+            let r = RoomRecord {
+                id,
+                plan,
+                at,
+                name,
+                number: number.unwrap_or(default_number),
+                floor: String::new(),
+                walls: String::new(),
+                ceiling: String::new(),
+                height: String::new(),
+            };
             let message = format!("Room {} {}: {}", r.number, r.name, area_text(Some(area)));
             let v = json!({ "id": id.0, "name": r.name, "number": r.number, "area_m2": area, "message": message });
             doc.rooms.push(r);
@@ -293,6 +308,9 @@ pub const ROOM_TITLE: &str = "Room Schedule";
 pub(crate) const DEFAULT_LAYOUT: &str = "A603";
 const HEADER: [&str; 4] = ["Number", "Name", "Level", "Area (m²)"];
 const COL_WIDTHS: [f64; 4] = [20.0, 50.0, 30.0, 25.0];
+/// The columns of [`RoomRow::finishes`], after the others.
+const FINISH_HEADER: [&str; 4] = ["Floor", "Walls", "Ceiling", "Height"];
+const FINISH_COL_WIDTHS: [f64; 4] = [40.0, 40.0, 40.0, 20.0];
 
 /// One room of the schedule; `area_m2` as [`RoomTag`]'s.
 #[derive(Clone, Debug, PartialEq)]
@@ -301,6 +319,8 @@ pub struct RoomRow {
     pub name: String,
     pub level: String,
     pub area_m2: Option<f64>,
+    /// Floor, walls, ceiling and ceiling height as typed, empty where not set.
+    pub finishes: [String; 4],
 }
 
 /// Room numbers in schedule order: numerically when both parse, else as text.
@@ -320,26 +340,42 @@ pub fn room_rows(d: &Drawing) -> Vec<RoomRow> {
     let Ok(doc) = read_document(d) else { return Vec::new() };
     let mut levels: Vec<_> = doc.levels.iter().collect();
     levels.sort_by(|a, b| a.floor_elevation.value.total_cmp(&b.floor_elevation.value).then(a.order.total_cmp(&b.order)));
+    // The tags are the document's rooms, in its order.
     let mut rows: Vec<(usize, RoomRow)> = tags
         .into_iter()
-        .map(|t| {
+        .zip(&doc.rooms)
+        .map(|(t, r)| {
             let at = level_of(&doc, t.plan).and_then(|id| levels.iter().position(|l| l.id == id));
             let level = at.and_then(|i| levels.get(i)).map_or_else(|| "—".to_owned(), |l| l.name.clone());
-            (at.unwrap_or(usize::MAX), RoomRow { number: t.number, name: t.name, level, area_m2: t.area_m2 })
+            (at.unwrap_or(usize::MAX), RoomRow { number: t.number, name: t.name, level, area_m2: t.area_m2, finishes: finishes(r) })
         })
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| by_number(&a.1.number, &b.1.number)));
     rows.into_iter().map(|(_, r)| r).collect()
 }
 
-/// The room schedule with its top-left corner at `at` (paper mm): a row per room, then the total.
+/// The room schedule with its top-left corner at `at` (paper mm): a row per room, then the total. A
+/// finish no room has gets no column.
 pub fn room_table(rows: &[RoomRow], at: Point2) -> Table {
     let area = |a: Option<f64>| a.map_or_else(|| "—".to_owned(), |a| format!("{a:.1}"));
     let mut cells: Vec<Vec<String>> = rows.iter().map(|r| vec![r.number.clone(), r.name.clone(), r.level.clone(), area(r.area_m2)]).collect();
     let known: Vec<f64> = rows.iter().filter_map(|r| r.area_m2).collect();
     let total = (!known.is_empty()).then(|| known.iter().sum::<f64>());
     cells.push(vec![String::new(), "Total".to_owned(), String::new(), area(total)]);
-    bom::schedule_table(ROOM_TITLE, &HEADER, &COL_WIDTHS, &cells, at)
+    let (mut header, mut widths) = (HEADER.to_vec(), COL_WIDTHS.to_vec());
+    for (k, (name, width)) in FINISH_HEADER.into_iter().zip(FINISH_COL_WIDTHS).enumerate() {
+        let typed = |r: &RoomRow| r.finishes.get(k).cloned().unwrap_or_default();
+        if rows.iter().all(|r| typed(r).is_empty()) {
+            continue;
+        }
+        header.push(name);
+        widths.push(width);
+        // One more row of cells than rooms: the total's is blank.
+        for (row, text) in cells.iter_mut().zip(rows.iter().map(typed).chain([String::new()])) {
+            row.push(text);
+        }
+    }
+    bom::schedule_table(ROOM_TITLE, &header, &widths, &cells, at)
 }
 
 /// Whether `row` of a room schedule is its total: every room has a level, if only `—`.
@@ -365,7 +401,14 @@ pub(crate) fn roomschedule(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (layout, handle) = write_schedule(s, "roomschedule", p, DEFAULT_LAYOUT, ROOM_TITLE, &|at| room_table(&rows, at), Some(is_total))?;
     let message = format!("{ROOM_TITLE} on \"{layout}\": {} room{}.", rows.len(), if rows.len() == 1 { "" } else { "s" });
-    let rows: Vec<Value> = rows.iter().map(|r| json!({ "number": r.number, "name": r.name, "level": r.level, "area_m2": r.area_m2 })).collect();
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let [floor, walls, ceiling, height] = r.finishes.each_ref().map(|t| unset(t));
+            json!({ "number": r.number, "name": r.name, "level": r.level, "area_m2": r.area_m2,
+                "floor": floor, "walls": walls, "ceiling": ceiling, "height": height })
+        })
+        .collect();
     Ok(json!({ "layout": layout, "handle": format!("{:X}", handle.0), "rows": rows, "message": message }))
 }
 
@@ -397,7 +440,7 @@ pub(crate) fn roomschedule_machine(_s: &Session) -> Result<Box<dyn Interactive>>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -447,7 +490,7 @@ mod tests {
             .collect())
     }
 
-    fn undo_len(s: &Session) -> T<usize> {
+    pub(crate) fn undo_len(s: &Session) -> T<usize> {
         Ok(s.state()?.undo.len())
     }
 
@@ -550,13 +593,13 @@ mod tests {
     }
 
     /// Every cell of the A603 table below its header row.
-    fn schedule_body(s: &Session) -> T<Vec<Vec<String>>> {
+    pub(crate) fn schedule_body(s: &Session) -> T<Vec<Vec<String>>> {
         let (_, t) = crate::schedule::titled_on(s.doc()?, DEFAULT_LAYOUT, ROOM_TITLE).ok_or("no schedule")?;
         Ok(t.cells[2..].iter().map(|r| r.iter().map(|c| c.text.clone()).collect()).collect())
     }
 
     /// Ground: 102 Bed (x 6000) named before 101 Living; `First` at 3000: 201 Study. Ground edited.
-    fn two_levels() -> T<(Session, Id)> {
+    pub(crate) fn two_levels() -> T<(Session, Id)> {
         let (mut s, plan) = project()?;
         walls(&mut s, 6000.0)?;
         s.execute("room", &json!({ "at": {"x": 8500, "y": 2000}, "name": "Bed", "number": "102" }))?;

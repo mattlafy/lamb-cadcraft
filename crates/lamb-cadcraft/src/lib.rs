@@ -86,6 +86,7 @@ mod relayer;
 pub mod repeats;
 mod resolvecmd;
 mod revertex;
+mod roomfinish;
 pub mod rooms;
 pub mod rounding;
 pub mod scene;
