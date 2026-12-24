@@ -435,11 +435,21 @@ fn edge_bands(
 /// the wall, or several merged ([`detail_layers`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailLayer {
+    /// The CAD layer; empty for a cavity (LAMB T830).
     pub layer: String,
     /// The layer's smaller offset, mm from the reference face.
     pub offset: f64,
     /// Across the wall, mm; 0 only in a detail whose lines all lie at one offset.
     pub thickness: f64,
+}
+
+impl DetailLayer {
+    /// `<whole mm> <name>`, or the name alone at zero thickness; a cavity's name is `cavity`,
+    /// whatever `name` is.
+    pub fn text(&self, name: &str) -> String {
+        let name = if self.layer.is_empty() { "cavity" } else { name };
+        if self.thickness.round() == 0.0 { name.to_owned() } else { format!("{:.0} {name}", self.thickness) }
+    }
 }
 
 /// The build-up of the edge detail `detail` (LAMB T688, T823), smallest offset first: the gaps
@@ -467,8 +477,11 @@ struct BandPosition {
 /// one layer: one with a line at both ends (of several, the one with
 /// fewest lines at the next positions either way), else that of the line closing it, the end farther from
 /// the reference (of several there, one without a line at the next position out, whose own gap that
-/// is). Neighbouring gaps on one layer merge where only that layer has a line between them. Bands
-/// all at one position are listed with thickness 0.
+/// is). Where every layer at the closing end goes on to the next position, that end is a near face
+/// and the gap before it is a cavity (LAMB T830), listed with an empty layer and never merged; but
+/// a gap as thick as the one beyond is another sheet of the closing layer, and a gap from a bare
+/// reference belongs to the closing layer. Neighbouring gaps on one layer merge where only that
+/// layer has a line between them. Bands all at one position are listed with thickness 0.
 fn band_layers(mut bands: Vec<Band>) -> Vec<DetailLayer> {
     bands.sort_by(|a, b| a.offset.total_cmp(&b.offset).then_with(|| a.layer.cmp(&b.layer)));
     let mut at: Vec<BandPosition> = Vec::new();
@@ -501,9 +514,13 @@ fn band_layers(mut bands: Vec<Band>) -> Vec<DetailLayer> {
     for (i, pair) in at.windows(2).enumerate() {
         let [a, b] = pair else { continue };
         // The end that closes the gap, and the position past it.
-        let (closing, next) = if a.offset + b.offset >= 0.0 { (b, at.get(i + 2)) } else { (a, i.checked_sub(1).and_then(|j| at.get(j))) };
+        let (near, closing, next) = if a.offset + b.offset >= 0.0 { (a, b, at.get(i + 2)) } else { (b, a, i.checked_sub(1).and_then(|j| at.get(j))) };
         let ends_here = |l: &&String| !next.is_some_and(|n| n.layers.contains(l));
-        let layer = owner(&at, i).or_else(|| closing.layers.iter().find(ends_here).or(closing.layers.first()).cloned());
+        let same_sheet = |n: &BandPosition| ((n.offset - closing.offset).abs() - (b.offset - a.offset)).abs() <= TOLERANCE.coincidence_mm;
+        let cavity = !near.layers.is_empty() && next.is_some_and(|n| !same_sheet(n));
+        let layer = owner(&at, i)
+            .or_else(|| closing.layers.iter().find(ends_here).cloned())
+            .or_else(|| if cavity { Some(String::new()) } else { closing.layers.first().cloned() });
         let Some(layer) = layer else { continue };
         match out.last_mut().filter(|l| l.layer == layer && a.layers == [layer.as_str()]) {
             Some(l) => l.thickness = b.offset - l.offset,
@@ -5422,6 +5439,34 @@ pub(crate) mod tests {
             layers_of(&[(-83.0, "GYPSUM"), (-70.0, "STUD"), (70.0, "STUD"), (83.0, "GYPSUM")]),
             expect(&[("GYPSUM", -83.0, 13.0), ("STUD", -70.0, 140.0), ("GYPSUM", 70.0, 13.0)])
         );
+    }
+
+    #[test]
+    fn an_undrawn_gap_before_a_layer_with_both_faces_is_a_cavity() {
+        let wall = [(90.0, "BRICK"), (115.0, "SHEATHING"), (126.0, "SHEATHING"), (266.0, "STUD"), (279.0, "GYPSUM")];
+        assert_eq!(
+            layers_of(&wall),
+            expect(&[("BRICK", 0.0, 90.0), ("", 90.0, 25.0), ("SHEATHING", 115.0, 11.0), ("STUD", 126.0, 140.0), ("GYPSUM", 266.0, 13.0)])
+        );
+        let outward = wall.map(|(o, l)| (-o, l));
+        assert_eq!(
+            layers_of(&outward),
+            expect(&[("GYPSUM", -279.0, 13.0), ("STUD", -266.0, 140.0), ("SHEATHING", -126.0, 11.0), ("", -115.0, 25.0), ("BRICK", -90.0, 90.0)])
+        );
+        // From the inside face the brick has both its lines.
+        assert_eq!(
+            layers_of(&[(13.0, "GYPSUM"), (153.0, "STUD"), (164.0, "SHEATHING"), (189.0, "BRICK"), (279.0, "BRICK")]),
+            expect(&[("GYPSUM", 0.0, 13.0), ("STUD", 13.0, 140.0), ("SHEATHING", 153.0, 11.0), ("", 164.0, 25.0), ("BRICK", 189.0, 90.0)])
+        );
+        // A cavity on a layer of its own reads by that layer's name.
+        assert_eq!(
+            layers_of(&[(90.0, "BRICK"), (115.0, "AIR"), (115.0, "SHEATHING"), (126.0, "SHEATHING")]),
+            expect(&[("BRICK", 0.0, 90.0), ("AIR", 90.0, 25.0), ("SHEATHING", 115.0, 11.0)])
+        );
+        // As thick as the gap beyond, it is another sheet of the same layer.
+        assert_eq!(layers_of(&[(140.0, "STUD"), (153.0, "GYPSUM"), (166.0, "GYPSUM")]), expect(&[("STUD", 0.0, 140.0), ("GYPSUM", 140.0, 26.0)]));
+        // From a bare reference it belongs to the layer that follows.
+        assert_eq!(layers_of(&[(50.0, "GYPSUM"), (200.0, "GYPSUM")]), expect(&[("GYPSUM", 0.0, 200.0)]));
     }
 
     #[test]
