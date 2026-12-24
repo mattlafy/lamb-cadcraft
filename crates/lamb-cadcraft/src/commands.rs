@@ -59,6 +59,9 @@
 //! - `gridname {viewId?, entityId, segmentIndex, name}` / `{grid, name}` (`gn`, LAMB ▸ Levels & Cuts
 //!   ▸ Grid Name): names one building grid, and every bubble on every view and sheet reads it; `""`
 //!   returns it to automatic naming — see [`crate::gridname`].
+//! - `heightmark {viewId?, at, kind?, remove?}` (`hmark`, LAMB ▸ Levels & Cuts ▸ Height or Slope Mark):
+//!   marks the height of a point on a section's or elevation's line, or the line's slope — see
+//!   [`crate::heightmarks`].
 //! - `vpview {handle, viewId | null}`: binds a layout viewport to a view — its `view_id`, every other
 //!   view's layer frozen in it, zoomed to the view; `null` unbinds it. One undo step; the
 //!   Properties palette's View row runs it ([`crate::props`]).
@@ -1120,6 +1123,13 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_LEVELS)
             .also(ALSO_LEVEL_LINES)
             .interactive(crate::gridname::gridname_machine),
+        CommandSpec::new("heightmark", "Height or Slope Mark", crate::heightmarks::heightmark)
+            .alias(&["hmark"])
+            .params("{viewId?, at:{x,y}, kind?: \"height\"|\"slope\", remove?: bool} → {id, message}")
+            .noundo()
+            .menu(MENU_LEVELS)
+            .also(ALSO_DIMENSION)
+            .interactive(crate::heightmarks::heightmark_machine),
         CommandSpec::new("refpane", "Reference Pane", crate::refpane::refpane)
             .params("{on?: bool, viewId?}")
             .noundo()
@@ -1262,6 +1272,8 @@ pub fn commands() -> Vec<CommandSpec> {
             .also(ALSO_LINKED_LINES)
             .interactive(crate::entitycmds::accept_machine),
         CommandSpec::new("link.apply", "Link", link).params("{a:{entityId, segmentIndex, segmentParam}, b:{…}}"),
+        CommandSpec::new("heightmark.apply", "Height or Slope Mark", crate::heightmarks::apply)
+            .params("{viewId?, at:{x,y}, kind?: \"height\"|\"slope\", remove?: bool, reach?: mm} → {id, message}"),
         CommandSpec::new("unlink.apply", "Unlink", unlink).params("{linkId}"),
         CommandSpec::new("lambopen", "Import TS-app Project", crate::lambopen::lambopen)
             .params("{path} → {views, entities, skipped: {kind: n}, droppedLinks, unknownLayers, document}")
@@ -1346,7 +1358,7 @@ mod tests {
                 ],
             ),
             ("View Setup", &["editview", "viewprops", "hideview", "unhideview", "placeview"]),
-            ("Levels & Cuts", &["level", "levelline", "cutline", "viewhole", "gridname"]),
+            ("Levels & Cuts", &["level", "levelline", "cutline", "viewhole", "gridname", "heightmark"]),
             ("Display", &["refpane", "underlay", "detailsnap", "panelock", "ucsalign", "ghosthide", "ghostshow"]),
             ("Links", &["link", "unlink", "showlinks"]),
             ("Details", &["detailtag", "detailtags", "detailref", "repeat", "detailflip", "detailsave", "detaillibrary"]),
