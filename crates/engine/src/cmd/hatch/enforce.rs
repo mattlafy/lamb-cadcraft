@@ -5,7 +5,8 @@
 //! - moved, reshaped or lifted without its boundary: it goes back to where it was;
 //! - its boundary taken apart, cut or joined: it is linked to the objects the command added or
 //!   changed that close it again ([`Pieces`], LAMB T779), and otherwise also to the objects already
-//!   there that do, such as the cutting edge of a TRIM ([`Lazy::close`], LAMB T798);
+//!   there that do, such as the cutting edge of a TRIM ([`Lazy::close`], LAMB T798), which also cuts
+//!   the islands it runs through ([`Lazy::cut_islands`], LAMB T808);
 //! - its boundary erased, or no longer closed, with nothing to take its place: it is deleted with it;
 //! - a new hatch (a copy, a paste, an exploded block) without its boundary: it is linked to the
 //!   objects that arrived with it where they trace its loops ([`Pieces::relink`]), and otherwise gets
@@ -247,6 +248,63 @@ impl<'a> Lazy<'a> {
         })
     }
 
+    /// Islands that cross an outer loop [`Lazy::close`] closed (`cut`: their places in `loops`) become
+    /// part of its edge (LAMB T808): hatches fill odd-even, so the part of an island past the edge
+    /// would be filled. All loops stay as they are when one of the outer loops can't be traced.
+    pub(super) fn cut_islands(&self, loops: &mut [Option<HatchLoop>], cut: &[usize]) {
+        let Some((outers, gone)) = self.without_islands(loops, cut) else { return };
+        for (i, l) in loops.iter_mut().enumerate() {
+            if gone.contains(&i) {
+                *l = None;
+            }
+        }
+        for (i, outer) in outers {
+            if let Some(l) = loops.get_mut(i) {
+                *l = Some(outer);
+            }
+        }
+    }
+
+    /// The outer loops `cut` that islands cross, traced round those, and the places of the islands.
+    fn without_islands(&self, loops: &[Option<HatchLoop>], cut: &[usize]) -> Option<(Vec<(usize, HatchLoop)>, HashSet<usize>)> {
+        let (mut outers, mut gone) = (Vec::new(), HashSet::new());
+        let pieces = self.get();
+        for &at in cut {
+            let Some(l) = loops.get(at).and_then(Option::as_ref) else { continue };
+            let bounds = Bounds2::from_points(outline_of(&l.vertices, 1e-3));
+            let tol = outline_tol(bounds);
+            let outline = outline_of(&l.vertices, tol);
+            let eps = 1e-4 * (1.0 + bounds.width() + bounds.height());
+            let (mut islands, mut with) = (Vec::new(), Vec::new());
+            for (i, island) in loops.iter().enumerate().filter_map(|(i, l)| l.as_ref().map(|l| (i, l))) {
+                if island.outer || island.sources.is_empty() {
+                    continue;
+                }
+                let ring = outline_of(&island.vertices, tol);
+                if !Bounds2::from_points(ring.iter().copied()).intersects(&bounds) {
+                    continue;
+                }
+                pieces.spend(ring.len().saturating_mul(outline.len()).saturating_mul(4))?;
+                if crosses(&ring, &outline, eps) {
+                    islands.push(ring);
+                    with.extend(&island.sources);
+                    gone.insert(i);
+                }
+            }
+            if islands.is_empty() {
+                continue;
+            }
+            let mut seen: HashSet<Handle> = l.sources.iter().copied().collect();
+            with.retain(|s| seen.insert(*s));
+            if seen.len() > MAX_SOURCES {
+                return None;
+            }
+            let open = Open { d: self.after, l, outline, eps, gap: gap_tolerance(self.after), own: l.sources.clone(), pieces, within: None };
+            outers.push((at, open.round(&islands, &with)?));
+        }
+        Some((outers, gone))
+    }
+
     /// The objects in `b` that can close a loop and that the command left as they were, in the space
     /// of `handle`; `None` when more than [`MAX_SOURCES`] objects are there. Read from the index of
     /// the drawing before the command, which the pick that started it has usually built. Without one,
@@ -371,6 +429,72 @@ impl Open<'_> {
             self.face(&c, q).map(|(l, _)| l).filter(|l| self.uses_old(l))
         })
     }
+
+    /// The largest part of the loop that is outside `islands`, traced from its own objects and those
+    /// of the islands (`with`), and linked to all of them: a side of an island that isn't on the loop
+    /// now can be after the next edit. `None` when the objects don't make that part.
+    fn round(&self, islands: &[Vec<Vec2>], with: &[Handle]) -> Option<HatchLoop> {
+        let rings: Vec<Vec<Vec2>> = std::iter::once(&self.outline).chain(islands).map(|r| closed(r)).collect();
+        let n = rings.iter().map(Vec::len).sum::<usize>();
+        self.pieces.spend(n.saturating_mul(n))?;
+        let bounds = Bounds2::from_points(self.outline.iter().copied());
+        let size = 1.0 + bounds.width() + bounds.height();
+        let area = |pts: &[Vec2]| shoelace(pts).abs();
+        let mut parts = region::faces(&rings, (size * 1e-9).max(1e-9));
+        parts.sort_by(|a, b| area(&b.outer).total_cmp(&area(&a.outer)));
+        let left = |q: &Vec2| point_in_polygon(&self.outline, *q) && !islands.iter().any(|i| point_in_polygon(i, *q));
+        let (part, q) = parts.iter().find_map(|f| f.interior_point().filter(left).map(|q| (f, q)))?;
+
+        let c = self.curves(with)?;
+        let n = c.polys.iter().map(Vec::len).sum::<usize>();
+        self.pieces.spend(n.saturating_mul(n))?;
+        let (mut found, pts) = self.face(&c, q)?;
+        let (is, want) = (Bounds2::from_points(pts.iter().copied()), Bounds2::from_points(part.outer.iter().copied()));
+        let same =
+            is.min.dist(want.min) <= self.eps && is.max.dist(want.max) <= self.eps && (area(&pts) - area(&part.outer)).abs() <= self.eps * size;
+        found.sources = self.own.iter().chain(with).copied().collect();
+        same.then_some(found)
+    }
+}
+
+/// `ring` with its first point again at the end.
+fn closed(ring: &[Vec2]) -> Vec<Vec2> {
+    let mut out = ring.to_vec();
+    if ring.first() != ring.last() {
+        out.extend(ring.first());
+    }
+    out
+}
+
+/// Whether the closed outline `ring` has points more than `eps` inside the closed outline `outer`
+/// and points more than `eps` outside it.
+fn crosses(ring: &[Vec2], outer: &[Vec2], eps: f64) -> bool {
+    let (mut inside, mut outside) = (false, false);
+    for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        // Where the edge meets `outer`; between two of those it is on one side.
+        let mut ts = vec![0.0, 1.0];
+        for (&p, &q) in outer.iter().zip(outer.iter().cycle().skip(1)) {
+            let (u, v) = (b - a, q - p);
+            let den = u.cross(v);
+            let (t, s) = ((p - a).cross(v) / den, (p - a).cross(u) / den);
+            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&s) {
+                ts.push(t);
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        let between = ts.windows(2).filter_map(|w| if let [t0, t1] = w { Some((t0 + t1) / 2.0) } else { None });
+        for p in std::iter::once(0.0).chain(between).map(|t| a + (b - a) * t) {
+            if !on_outline(outer, p, eps) {
+                let is_in = point_in_polygon(outer, p);
+                inside |= is_in;
+                outside |= !is_in;
+            }
+        }
+        if inside && outside {
+            return true;
+        }
+    }
+    false
 }
 
 /// Give the polyline `poly` a vertex at each of `at` that lies on it, within `tol`.

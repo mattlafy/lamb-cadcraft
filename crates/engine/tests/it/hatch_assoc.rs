@@ -1186,6 +1186,132 @@ fn enforce_drops_an_island_in_the_part_cut_off() {
     assert_linked(&s, &h, 40.0, &[2], "trim of the side with the island");
 }
 
+/// A 10 x 10 rectangle hatched round the rectangular islands `at`, and a line from `a` to `b`.
+fn cut_through(at: &[[[f64; 2]; 2]], a: [f64; 2], b: [f64; 2]) -> (Session, String, Vec<String>, String, String) {
+    let mut s = enforced();
+    let r = rect(&mut s, [0.0, 0.0], [10.0, 10.0]);
+    let is: Vec<String> = at.iter().map(|[p, q]| rect(&mut s, *p, *q)).collect();
+    let all: Vec<String> = std::iter::once(&r).chain(&is).cloned().collect();
+    let h = handle(&s.execute("hatch", &json!({ "handles": all })).unwrap());
+    assert_eq!(hatch(&s, &h).loops.len(), 1 + at.len());
+    let e = line(&mut s, a, b);
+    (s, r, is, h, e)
+}
+
+#[test]
+fn enforce_cuts_an_island_at_the_edge() {
+    let (mut s, r, is, h, e) = cut_through(&[[[4.0, 4.0], [6.0, 6.0]]], [5.0, -5.0], [5.0, 15.0]);
+    let before = model(&s);
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    assert_linked(&s, &h, 48.0, &[3], "trim through the island");
+    assert_eq!(lists(&s, &h, 0), sorted(&[&r, &e, &is[0]]));
+    assert!(bounds(&hatch(&s, &h)).max.x < 5.0 + 1e-6);
+    let trimmed = model(&s);
+    s.execute("move", &json!({ "handles": [is[0]], "delta": [0, 1] })).unwrap();
+    assert_linked(&s, &h, 48.0, &[3], "the island moved up");
+    assert!(outline(&hatch(&s, &h).loops[0]).iter().any(|p| p.dist(Vec2::new(4.0, 7.0)) < 1e-6));
+    undone(&mut s, &trimmed, "the island moved up");
+    // Clear of the line, away from the inside point: the trace is the outline without a hole.
+    s.execute("move", &json!({ "handles": [is[0]], "delta": [-3, -3] })).unwrap();
+    assert_linked(&s, &h, 50.0, &[3], "the island moved clear");
+    let b = bounds(&hatch(&s, &h));
+    assert!(b.min.x > -1e-6 && b.max.x < 5.0 + 1e-6);
+    // UNDO traces the loop again too, which can start it at another corner.
+    s.execute("u", &json!({})).unwrap();
+    assert_linked(&s, &h, 48.0, &[3], "the move clear undone");
+    // Around the inside point, the trace is the island itself.
+    s.execute("move", &json!({ "handles": [is[0]], "delta": [-3, -1] })).unwrap();
+    assert_linked(&s, &h, 4.0, &[3], "the island moved round the inside point");
+    s.execute("u", &json!({})).unwrap();
+    assert_linked(&s, &h, 48.0, &[3], "that move undone");
+    undone(&mut s, &before, "trim through the island");
+
+    // Off: as before.
+    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 0 })).unwrap();
+    let was = hatch(&s, &h).loops;
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    let now = hatch(&s, &h);
+    assert!(!now.associative);
+    assert!(now.loops.iter().zip(&was).all(|(a, b)| a.vertices == b.vertices) && now.loops.len() == 2);
+}
+
+#[test]
+fn enforce_cuts_an_island_when_a_side_is_erased() {
+    let mut s = enforced();
+    let ls = [([5.0, 0.0], [0.0, 0.0]), ([0.0, 0.0], [0.0, 10.0]), ([0.0, 10.0], [5.0, 10.0])].map(|(a, b)| line(&mut s, a, b));
+    let far = handle(&s.execute("pline", &json!({ "points": [[5, 0], [10, 0], [10, 10], [5, 10]] })).unwrap());
+    let i = rect(&mut s, [4.0, 4.0], [6.0, 6.0]);
+    let h = handle(&s.execute("hatch", &json!({ "points": [[1, 1]] })).unwrap());
+    let e = line(&mut s, [5.0, -5.0], [5.0, 15.0]);
+    let before = model(&s);
+    s.execute("erase", &json!({ "handles": [far] })).unwrap();
+    assert_linked(&s, &h, 48.0, &[5], "erase");
+    assert_eq!(lists(&s, &h, 0), sorted(&[&ls[0], &ls[1], &ls[2], &e, &i]));
+    assert!(bounds(&hatch(&s, &h)).max.x < 5.0 + 1e-6);
+    undone(&mut s, &before, "erase");
+}
+
+#[test]
+fn enforce_fills_the_larger_part_an_island_leaves() {
+    // From side to side, so that no corner of it is strictly inside; cut at half its height.
+    let (mut s, r, is, h, e) = cut_through(&[[[3.0, 0.0], [4.0, 10.0]]], [-5.0, 5.0], [15.0, 5.0]);
+    let before = model(&s);
+    s.execute("trim", &json!({ "handle": r, "pick": [5, 10], "edges": [e] })).unwrap();
+    assert_linked(&s, &h, 30.0, &[3], "trim");
+    assert_eq!(lists(&s, &h, 0), sorted(&[&r, &e, &is[0]]));
+    assert!(bounds(&hatch(&s, &h)).min.x > 4.0 - 1e-6);
+    undone(&mut s, &before, "trim");
+}
+
+#[test]
+fn enforce_cuts_only_the_islands_the_edge_crosses() {
+    // Two crossed, one inside, one cut off, one that only touches the line.
+    let at = [[[4.0, 4.0], [6.0, 6.0]], [[1.0, 1.0], [2.0, 2.0]], [[8.0, 8.0], [9.0, 9.0]], [[3.0, 7.0], [7.0, 8.0]], [[4.0, 1.0], [5.0, 2.0]]];
+    let (mut s, r, is, h, e) = cut_through(&at, [5.0, -5.0], [5.0, 15.0]);
+    let before = model(&s);
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    assert_linked(&s, &h, 50.0 - 2.0 - 1.0 - 2.0 - 1.0, &[4, 1, 1], "trim");
+    assert_eq!(lists(&s, &h, 0), sorted(&[&r, &e, &is[0], &is[3]]));
+    assert_eq!((lists(&s, &h, 1), lists(&s, &h, 2)), (vec![is[1].clone()], vec![is[4].clone()]));
+    undone(&mut s, &before, "trim");
+}
+
+#[test]
+fn enforce_cuts_a_round_island_into_an_arc() {
+    let mut s = enforced();
+    let r = rect(&mut s, [0.0, 0.0], [10.0, 10.0]);
+    let c = handle(&s.execute("circle", &json!({ "center": [5, 5], "radius": 2 })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone(), c] })).unwrap());
+    let e = line(&mut s, [5.0, -5.0], [5.0, 15.0]);
+    let before = model(&s);
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    assert_linked(&s, &h, 50.0 - 2.0 * std::f64::consts::PI, &[3], "trim");
+    assert!(hatch(&s, &h).loops[0].vertices.iter().any(|v| v.bulge != 0.0));
+    undone(&mut s, &before, "trim");
+}
+
+#[test]
+fn enforce_leaves_an_island_that_cannot_be_traced() {
+    // The island has no object: only its outline is stored.
+    let (mut s, r, _, h, e) = cut_through(&[[[4.0, 4.0], [6.0, 6.0]]], [5.0, -5.0], [5.0, 15.0]);
+    let mut d = cadcraft_engine::doc::Drawing::clone(s.doc().unwrap());
+    let unlink = |x: &mut cadcraft_engine::doc::Entity| {
+        if let EntityKind::Hatch(h) = &mut x.kind {
+            h.loops[1].sources.clear();
+        }
+    };
+    d.modify_entity(Handle::parse_hex(&h).unwrap(), unlink).unwrap();
+    s = Session::new();
+    s.open_drawing(d, "stored.dxf", None);
+    s.settings.hatch_enforce = true;
+    let was = hatch(&s, &h).loops[1].clone();
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    let now = hatch(&s, &h);
+    assert!(now.associative);
+    assert_eq!(now.loops.iter().map(|l| l.sources.len()).collect::<Vec<_>>(), [2, 0]);
+    assert_eq!(now.loops[1], was);
+}
+
 #[test]
 fn enforce_does_not_adopt_an_outline_around_the_hatch_or_a_hidden_edge() {
     let mut s = enforced();
