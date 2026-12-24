@@ -323,6 +323,8 @@ pub(crate) fn wall_params(p: &DrawingProject<'_>, view: Id) -> WallRunParams {
 /// tip (a callout box's anchor) adds the layer of every Line / LwPolyline / Arc in `view`'s block
 /// within `TOLERANCE.grouping_mm` of it, skipping detail tags, outside points and LAMB-internal
 /// layers, so a wall drawn on `A-WALL` or `0` is a wall in the view where it is tagged.
+/// An opening layer (`WINDOW*`, `DOOR*`) is never added: a jamb's tag sits beside the frame and glass,
+/// which are no wall faces even when drawn with the role Cut (LAMB T834).
 pub(crate) fn wall_params_with(p: &DrawingProject<'_>, view: Id, extra_tips: &[Point2]) -> WallRunParams {
     let vertical = read_document(p.drawing()).is_ok_and(|doc| doc.views.iter().any(|v| matches!(v, AnyView::Vertical(_)) && v.id() == view));
     let mut params = if vertical { WallRunParams::for_vertical(p.layers()) } else { WallRunParams::defaults(p.layers()) };
@@ -330,7 +332,7 @@ pub(crate) fn wall_params_with(p: &DrawingProject<'_>, view: Id, extra_tips: &[P
     tips.extend_from_slice(extra_tips);
     for tip in tips {
         for (layer, _) in lines_at(p.drawing(), view, tip) {
-            if !params.wall_layer_ids.contains(&layer) {
+            if !params.wall_layer_ids.contains(&layer) && !params.opening_layer_ids.contains(&layer) {
                 params.wall_layer_ids.push(layer);
             }
         }
@@ -1378,6 +1380,26 @@ mod tests {
             let r = s.execute("detailtags", &json!({ "viewId": plan.0 }))?;
             assert_eq!(r["message"], "<4 runs: 1 tagged, 3 spread; 4 junctions: 1 tagged, 3 spread>", "{layer}");
         }
+        Ok(())
+    }
+
+    /// LAMB T834: a window's frame and glass drawn as cut lines are never walls, so its jamb tag attaches
+    /// and the wall still has its opening.
+    #[test]
+    fn a_jamb_tag_on_a_window_frame_of_cut_lines_attaches_and_adds_no_wall() -> R {
+        let (mut s, plan) = crate::assembly::tests::window_room(false, false)?;
+        s.execute("layer.current", &json!({ "name": "WINDOW" }))?;
+        for y in [40, 160] {
+            s.execute("line", &json!({ "points": [[2000, y], [3000, y]] }))?;
+        }
+        let jd = read_document(s.doc()?)?.views.iter().find(|v| v.name() == "JD").map(AnyView::id).ok_or("no JD")?;
+        let before = resolve_view_details(s.doc()?, plan)?.0.len();
+        tag(&mut s, jd, true, (2500.0, 100.0))?;
+        assert_eq!(resolve_view_details(s.doc()?, plan)?.0.len(), before, "the frame made no wall run");
+        let t = view_detail_tags(s.doc()?, plan)?;
+        assert!(t.unattached.is_empty());
+        let placed = crate::assembly::opening_assembly(s.doc()?, plan)?;
+        assert!(placed.iter().any(|a| a.detail == Some(jd)), "the opening takes its jamb detail");
         Ok(())
     }
 
