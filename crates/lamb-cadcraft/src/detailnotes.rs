@@ -360,4 +360,13 @@ mod tests {
         assert!(read_document(s.doc()?)?.detail_note_views.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn a_reference_on_its_cladding_s_layer_is_noted_with_its_thickness() -> R {
+        let (mut s, _, d) = crate::assembly::tests::clad_room("exterior_face", "CLAD")?;
+        s.doc_mut()?.layers.iter_mut().find(|l| l.name == "CLAD").ok_or("no CLAD")?.description = "Fibre cement".into();
+        let texts: Vec<String> = notes(s.doc()?, d, 10.0).into_iter().map(|n| n.text).collect();
+        assert_eq!(texts, ["20 Fibre cement", "140 STUD"]);
+        Ok(())
+    }
 }
