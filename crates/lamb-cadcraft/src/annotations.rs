@@ -64,6 +64,9 @@
 //! In a section or elevation (LAMB T837) the view block, level lines, dimensions, grids, opening marks and
 //! enlarged areas' boxes stay where they are ([`Standing`]); each height and slope mark takes the clear side of its line,
 //! a wall type tag one of them would meet moves along its run, and each room name takes the first clear place in its room.
+//! Every mark is placed clear of whole lines; then the generated grid and level lines are drawn in pieces, broken round every
+//! text, tag, room name and bubble they would still cross ([`broken_round_texts`], LAMB T846), here and on the framing
+//! sheet. A number in a generated dimension breaks none, nor does a level's name break a level line.
 //!
 //! The annotation is the same size on paper at any scale (LAMB T644): every length here is its value
 //! at 1:50 and is multiplied by [`k`]`(`[`view_scale`]`)`, and a floor-to-floor dimension carries
@@ -137,7 +140,7 @@ const ELEV_TEXT_UP: f64 = 0.35;
 pub(crate) const CLEAR_MM: f64 = 50.0;
 /// The gap an opening mark first looks for between itself and any other text or circle: 2 mm on paper.
 const MARK_APART_MM: f64 = 100.0;
-/// A broken section line's shortest piece, and what always stays at each of its ends: 2 and 5 mm on paper.
+/// A broken line's shortest piece, and what always stays at each of its ends: 2 and 5 mm on paper.
 const PIECE_MM: f64 = 100.0;
 const LINE_END_MM: f64 = 250.0;
 /// An opening's mark that is clear neither side of the opening moves along the wall by half the opening and this.
@@ -640,7 +643,7 @@ fn wanted(
         let marks = shape_of(&standing.font, standing.items.get(before..).unwrap_or_default());
         place_section_tags(tags, id, k(scale), &marks, &mut standing);
         crate::sectionrooms::place(dp, id, scale, rooms, sides, &mut standing);
-        return Ok(standing.items);
+        return Ok(broken_round_texts(d, &view_block_name(id), standing.items, 0..standing.levels, standing.whole, k(scale)));
     }
     plan_items(dp, id, sheet_of, marks, rooms, tags)
 }
@@ -652,6 +655,10 @@ pub(crate) struct Standing<'a> {
     id: Id,
     pub(crate) font: TextFont,
     pub(crate) items: Vec<Item>,
+    /// How many of the first `items` are level lines and their names.
+    levels: usize,
+    /// The boxes of room names and wall type tags, which a line breaks round as one.
+    whole: Vec<Turned>,
     /// What is drawn in the view, and all that is taken: gathered when the first mark asks.
     gathered: Option<(Shape, Taken)>,
 }
@@ -660,6 +667,7 @@ impl<'a> Standing<'a> {
     pub(crate) fn new(dp: &'a DrawingProject, id: Id, scale: f64, elevation: &[ElevationMark]) -> Result<Standing<'a>, String> {
         let d = dp.drawing();
         let mut out = level_lines(d, dp, id, scale);
+        let levels = level_items(&out);
         let height = CUT_TEXT_MM * k(scale);
         out.extend(elevation.iter().filter(|m| m.view == id).map(|m| Item::Text(v(m.at.x, m.at.y), m.mark.clone(), height)));
         if dp.document().auto_dim_elevations.contains(&id) {
@@ -678,7 +686,7 @@ impl<'a> Standing<'a> {
         }
         out.extend(grid_items(d, dp, id, true, false, k(scale))?);
         out.extend(enlarged_boxes(d, id, scale));
-        Ok(Standing { d, id, font: text_font(d), items: out, gathered: None })
+        Ok(Standing { d, id, font: text_font(d), items: out, levels, whole: Vec::new(), gathered: None })
     }
 
     /// What is drawn in the view, and everything a mark keeps clear of.
@@ -703,6 +711,11 @@ impl<'a> Standing<'a> {
         if let Some((_, taken)) = &mut self.gathered {
             taken.add(&shape_of(&self.font, &items));
         }
+        // A room's label is texts alone, and only a tag's outline has six sides.
+        let sides = items.iter().filter(|i| matches!(i, Item::Line(..))).count();
+        if sides == 0 || sides == 6 {
+            self.whole.extend(tag_shape(&self.font, &items).boxes);
+        }
         self.items.extend(items);
     }
 }
@@ -720,8 +733,10 @@ fn framing_items(dp: &DrawingProject, id: Id, marks: &[PlanMark]) -> Result<Vec<
         ViewKind::Detail => return Ok(Vec::new()),
         ViewKind::Vertical => {
             let mut out = grid_items(d, dp, id, true, true, f)?;
-            out.extend(level_lines(d, dp, id, scale));
-            return Ok(out);
+            let levels = level_lines(d, dp, id, scale);
+            let named = out.len()..out.len() + level_items(&levels);
+            out.extend(levels);
+            return Ok(broken_round_texts(d, &assembly_block_name(id), out, named, Vec::new(), f));
         }
         _ => {}
     }
@@ -849,7 +864,7 @@ fn plan_items(
             && let Some(line) = symbol.next()
         {
             match line {
-                Item::Line(from, to) => out.extend(broken_line(from, to, &stops, f)),
+                Item::Line(from, to) => out.extend(broken_line(from, to, &stops, f).into_iter().map(|(a, b)| Item::Line(a, b))),
                 other => out.push(other),
             }
         }
@@ -861,17 +876,54 @@ fn plan_items(
     Ok(out)
 }
 
-/// What a section's long line breaks round: boxes of text, and detail bubbles' circles by middle and radius.
+/// What a line breaks round: boxes of text, and bubbles' circles by middle and radius.
 #[derive(Default)]
 struct Stops {
     boxes: Vec<Turned>,
     circles: Vec<(Vec2, f64)>,
 }
 
-/// The long line of a section's cut symbol, from `from` to `to`, less what lies within [`CLEAR_MM`] × `f` of
+/// How many of the first of [`level_lines`]' items are level lines and their names: all before the dimensions.
+fn level_items(items: &[Item]) -> usize {
+    items.iter().take_while(|i| matches!(i, Item::Line(..) | Item::Label(..))).count()
+}
+
+/// A section's, elevation's or their framing sheet's `items`, each level line (those among `levels`) and grid
+/// line in the pieces [`broken_line`] leaves of it round the texts and bubbles drawn in block `name`, those of `items`
+/// and the boxes of `whole`. A level's name breaks grid lines alone, so none is left without its line.
+fn broken_round_texts(d: &Drawing, name: &str, items: Vec<Item>, levels: std::ops::Range<usize>, whole: Vec<Turned>, f: f64) -> Vec<Item> {
+    if levels.is_empty() && !items.iter().any(|i| matches!(i, Item::CenterLine(..))) {
+        return items;
+    }
+    let font = text_font(d);
+    let mut stops = written(d, name).stops;
+    stops.boxes.extend(whole);
+    let mut names = Vec::new();
+    for (n, i) in items.iter().enumerate() {
+        match i {
+            Item::Circle(c, r) | Item::GridCircle(c, r) => stops.circles.push((c.xy(), *r)),
+            _ if levels.contains(&n) => names.extend(shape_of(&font, std::slice::from_ref(i)).boxes),
+            _ => stops.boxes.extend(shape_of(&font, std::slice::from_ref(i)).boxes),
+        }
+    }
+    let others = stops.boxes.len();
+    stops.boxes.extend(names);
+    let for_levels = Stops { boxes: stops.boxes.iter().take(others).copied().collect(), circles: stops.circles.clone() };
+    let mut out = Vec::with_capacity(items.len());
+    for (n, i) in items.into_iter().enumerate() {
+        match i {
+            Item::Line(a, b) if levels.contains(&n) => out.extend(broken_line(a, b, &for_levels, f).into_iter().map(|(a, b)| Item::Line(a, b))),
+            Item::CenterLine(a, b) => out.extend(broken_line(a, b, &stops, f).into_iter().map(|(a, b)| Item::CenterLine(a, b))),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The line from `from` to `to`, less what lies within [`CLEAR_MM`] × `f` of
 /// `stops`. [`LINE_END_MM`] × `f` stays at each end whatever is there, and a piece between two gaps shorter than
 /// [`PIECE_MM`] × `f` is left out.
-fn broken_line(from: Vec3, to: Vec3, stops: &Stops, f: f64) -> Vec<Item> {
+fn broken_line(from: Vec3, to: Vec3, stops: &Stops, f: f64) -> Vec<(Vec3, Vec3)> {
     let (a, b, gap, end) = (from.xy(), to.xy(), CLEAR_MM * f, LINE_END_MM * f);
     let (len, u) = (a.dist(b), (b - a).normalized());
     let on_boxes = stops.boxes.iter().filter_map(|t| t.within(a, b, gap)).map(|(s, e)| (s * len, e * len));
@@ -887,13 +939,13 @@ fn broken_line(from: Vec3, to: Vec3, stops: &Stops, f: f64) -> Vec<Item> {
     let (mut start, mut reached) = (from, 0.0f64);
     for (s, e) in gaps {
         if s - reached >= PIECE_MM * f {
-            out.push(Item::Line(start, at(s)));
+            out.push((start, at(s)));
         }
         if e > reached {
             (start, reached) = (at(e), e);
         }
     }
-    out.push(Item::Line(start, to));
+    out.push((start, to));
     out
 }
 
@@ -953,12 +1005,22 @@ fn text_box(d: &Drawing, t: &Text) -> Option<Turned> {
     (w > 0.0).then_some(Turned { middle, axis, half: Vec2::new(w / 2.0, h / 2.0) })
 }
 
-/// What is drawn in block `name`: a box round each text and detail bubble, and every line, curves as
-/// chords. Hatches, fills, points and images are left out. Its texts and bubbles are also given by themselves.
-fn drawn_shape(d: &Drawing, name: &str) -> (Shape, Stops) {
-    let (mut out, mut stops) = (Shape::default(), Stops::default());
+/// What [`written`] finds in a block.
+#[derive(Default)]
+struct Written<'a> {
+    /// Its texts, drawn dimensions' numbers and detail bubbles.
+    stops: Stops,
+    /// Its dimensions' lines and arrows.
+    dim_lines: Vec<(Vec2, Vec2)>,
+    /// Its multileaders, and everything else that draws lines.
+    notes: Vec<&'a Entity>,
+    lines: Vec<&'a Entity>,
+}
+
+/// The texts and detail bubbles of block `name`, and the entities still to be drawn for their lines.
+fn written<'a>(d: &'a Drawing, name: &str) -> Written<'a> {
+    let Written { mut stops, mut dim_lines, mut notes, mut lines } = Written::default();
     let mut cache = BlockBoundsCache::default();
-    let (mut lines, mut notes): (Vec<&Entity>, Vec<&Entity>) = (Vec::new(), Vec::new());
     let block = d.block(name);
     for e in block.into_iter().flat_map(|b| b.entities.iter()).filter(|e| d.in_extents(e)) {
         match &e.kind {
@@ -971,7 +1033,7 @@ fn drawn_shape(d: &Drawing, name: &str) -> (Shape, Stops) {
             EntityKind::Dimension(dm) => {
                 let shape = dim_shape(&dimension_in(d, dm));
                 stops.boxes.extend(shape.boxes);
-                out.lines.extend(shape.lines);
+                dim_lines.extend(shape.lines);
             }
             EntityKind::Insert(i) => {
                 stops.boxes.extend(i.attribs.iter().filter(|a| !a.invisible).filter_map(|a| text_box(d, &a.text)));
@@ -1001,6 +1063,14 @@ fn drawn_shape(d: &Drawing, name: &str) -> (Shape, Stops) {
             _ => lines.push(e),
         }
     }
+    Written { stops, dim_lines, notes, lines }
+}
+
+/// What is drawn in block `name`: a box round each text and detail bubble, and every line, curves as
+/// chords. Hatches, fills, points and images are left out. Its texts and bubbles are also given by themselves.
+fn drawn_shape(d: &Drawing, name: &str) -> (Shape, Stops) {
+    let Written { stops, dim_lines, notes, lines } = written(d, name);
+    let mut out = Shape { boxes: Vec::new(), lines: dim_lines };
     let opts = Options { tolerance: CHORD_MM, linetypes: false, fill: false, text: false, ..Options::default() };
     // A multileader's text is part of it, so it is drawn: its glyphs are boxes when filled and lines when not.
     let written = Options { fill: true, text: true, ..opts.clone() };
@@ -3456,7 +3526,7 @@ pub(crate) mod tests {
             let boxes = boxes.iter().map(|(x, y)| Turned { middle: Vec2::new(*x, *y), axis: Vec2::X, half: Vec2::new(100.0, 50.0) }).collect();
             let stops = Stops { boxes, circles: circles.iter().map(|(x, y)| (Vec2::new(*x, *y), 250.0)).collect() };
             let lines = broken_line(Vec3::ZERO, v(to, 0.0), &stops, f);
-            lines.iter().filter_map(|i| if let Item::Line(a, b) = i { Some((a.x.round() as i64, b.x.round() as i64)) } else { None }).collect()
+            lines.iter().map(|(a, b)| (a.x.round() as i64, b.x.round() as i64)).collect()
         };
         assert_eq!(pieces(&[], &[], 5000.0, 1.0), [(0, 5000)]);
         assert_eq!(pieces(&[(2000.0, 0.0)], &[], 5000.0, 1.0), [(0, 1850), (2150, 5000)]);
@@ -3915,6 +3985,134 @@ pub(crate) mod tests {
         assert!(x > 3000.0 && y == 8500.0, "along the run: {x} {y}");
         let (back, y) = middle(text(3000.0), text(x + 100.0))?;
         assert!(back < 3000.0 && y == 8500.0, "clear of everything: {back} {y}");
+        Ok(())
+    }
+
+    /// The pieces of the view's upright grid line at `x`, bottom to top without its stem, and of its level line at `y`.
+    fn pieces_at(s: &Session, view: Id, x: f64, y: f64) -> T<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+        let (mut grid, mut level) = (Vec::new(), Vec::new());
+        for i in items(s, view)? {
+            match i {
+                Item::CenterLine(a, b) if (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6 => grid.push((a.y.min(b.y), a.y.max(b.y))),
+                Item::Line(a, b) if (a.y - y).abs() < 1e-6 && (b.y - y).abs() < 1e-6 => level.push((a.x, b.x)),
+                _ => {}
+            }
+        }
+        grid.sort_by(|p, q| p.0.total_cmp(&q.0));
+        grid.pop();
+        Ok((grid, level))
+    }
+
+    /// The texts of the view and its annotation that a generated grid or level line runs through.
+    fn struck(s: &Session, view: Id) -> T<Vec<String>> {
+        let d = s.doc()?;
+        let of =
+            |name: String| -> Vec<EntityKind> { d.block(&name).map(|b| b.entities.iter().map(|e| e.kind.clone()).collect()).unwrap_or_default() };
+        let (ours, placed) = (of(annotation_block_name(view)), of(view_block_name(view)));
+        let lines: Vec<(Vec2, Vec2)> = items(s, view)?
+            .iter()
+            .filter_map(|i| if let Item::Line(a, b) | Item::CenterLine(a, b) = i { Some((a.xy(), b.xy())) } else { None })
+            .collect();
+        let texts = drawn(d, &ours).0.into_iter().chain(drawn(d, &placed).0).filter(|t| t.0 != "dimension");
+        Ok(texts.filter(|(_, b)| lines.iter().any(|(p, q)| crosses(&b.expand(-1e-6), *p, *q))).map(|t| t.0).collect())
+    }
+
+    #[test]
+    fn a_grid_line_breaks_round_a_slope_marks_figures_when_neither_side_is_clear() -> R {
+        let (mut s, plan, sec) = fixture()?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let r = s.execute(
+            "newelevationline",
+            &json!({ "name": "East", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": -3000}, "cutTo": {"x": 8000, "y": -3000} }),
+        )?;
+        let east = Id(r["viewId"].as_u64().ok_or("no id")?);
+        assert_ne!(east, sec);
+        s.execute("editview", &json!({ "viewId": east.0 }))?;
+        s.execute("line", &json!({ "points": [[0, 0], [8000, 4000]] }))?;
+        s.execute("heightmark", &json!({ "at": { "x": 4000, "y": 2000 }, "kind": "slope" }))?;
+        let texts_now = |s: &Session| -> T<Vec<(String, f64, f64)>> {
+            Ok(texts_at(s, east)?.into_iter().filter(|t| t.0 == "12" || t.0 == "6" || t.0.ends_with('°')).collect())
+        };
+        let alone = texts_now(&s)?;
+        assert_eq!(alone.len(), 3, "{alone:?}");
+        // The mark's figures on its two sides are the same distance either way from the picked point.
+        let degrees = alone.iter().find(|t| t.0.ends_with('°')).ok_or("no degrees")?.clone();
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        for x in [degrees.1, 8000.0 - degrees.1] {
+            datum_line(&mut s, plan, [x, -5000.0], [x, 4000.0])?;
+        }
+        let now = texts_now(&s)?;
+        assert!(now.iter().any(|t| t.0.ends_with('°') && ((t.1 - degrees.1).abs() < 1.0 || (t.1 - 8000.0 + degrees.1).abs() < 1.0)), "{now:?}");
+        let at = now.iter().find(|t| t.0.ends_with('°')).ok_or("no degrees")?.clone();
+        let (grid, _) = pieces_at(&s, east, at.1, f64::NAN)?;
+        assert_eq!(grid.len(), 2, "{grid:?}");
+        let half = LEVEL_TEXT_MM / 2.0 + CLEAR_MM;
+        assert!((grid[0].1 - (at.2 - half)).abs() < 0.01 && (grid[1].0 - (at.2 + half)).abs() < 0.01, "{grid:?} {at:?}");
+        assert_eq!(struck(&s, east)?, Vec::<String>::new());
+        assert!(settled(s.doc()?)?, "a second pass changes nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "nor after a round trip");
+        Ok(())
+    }
+
+    #[test]
+    fn a_level_line_breaks_round_a_placed_text_and_keeps_its_end_at_its_name() -> R {
+        let (mut s, _plan, sec, _l1, _l2) = levelled()?;
+        let y = local_y(&s, sec, 3000.0)?;
+        let before = items(&s, sec)?;
+        let (_, whole) = pieces_at(&s, sec, f64::NAN, y)?;
+        assert_eq!(whole.len(), 1);
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        let ext = s.doc()?.extents(&Space::Block(view_block_name(sec)));
+        let x = ext.center().x;
+        // Clear of every line: nothing changes.
+        s.execute("text", &json!({ "at": [x, y + 100.0], "text": "NOTE", "height": 200 }))?;
+        assert_eq!(items(&s, sec)?, before);
+        s.execute("text", &json!({ "at": [x, y - 100.0], "text": "BEAM", "height": 200 }))?;
+        let note = s.doc()?.block(&view_block_name(sec)).ok_or("no block")?.entities.iter().last().cloned().ok_or("no text")?;
+        let EntityKind::Text(t) = &note.kind else { return Err("not a text".into()) };
+        let b = text_box(s.doc()?, t).ok_or("no box")?;
+        let (_, broken) = pieces_at(&s, sec, f64::NAN, y)?;
+        let want = [(whole[0].0, b.middle.x - b.half.x - CLEAR_MM), (b.middle.x + b.half.x + CLEAR_MM, whole[0].1)];
+        assert_eq!(broken.len(), 2, "{broken:?}");
+        assert!(broken.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 0.01 && (g.1 - w.1).abs() < 0.01), "{broken:?} {want:?}");
+        // The name still follows the piece it stands on.
+        let now = items(&s, sec)?;
+        assert!(now.windows(2).any(|w| matches!(w, [Item::Line(a, b), Item::Label(at, t, _)]
+            if t == "Level 2 +3000" && a.y == b.y && a.x < at.x && at.x < b.x)));
+        assert_eq!(now.len(), before.len() + 1, "nothing else changed");
+        assert_eq!(struck(&s, sec)?, Vec::<String>::new());
+        assert!(settled(s.doc()?)?);
+        s.undo()?;
+        assert_eq!(items(&s, sec)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn lines_break_round_whole_room_names_and_tags_and_level_names_break_grid_lines_only() -> R {
+        let (s, ..) = gridded()?;
+        let d = s.doc()?;
+        let grid = |x: f64| Item::CenterLine(v(x, -1000.0), v(x, 6000.0));
+        let level = |y: f64, name: &str| level_mark((0.0, 5000.0, 7000.0), y, name.to_owned(), 250.0);
+        let mut all: Vec<Item> = level(0.0, "Level 1 +0").into_iter().chain(level(150.0, "Level 2 +150")).collect();
+        let named = level_items(&all);
+        assert_eq!(named, 4);
+        all.extend([grid(5100.0), grid(1000.0), Item::Text(v(2000.0, 150.0), "12".into(), 250.0)]);
+        let whole = Turned::upright(&Bounds2::new(Vec2::new(900.0, 2000.0), Vec2::new(3000.0, 2600.0)));
+        let got = broken_round_texts(d, "no such block", all.clone(), 0..named, whole.into_iter().collect(), 1.0);
+        let upright = |x: f64| -> Vec<(i64, i64)> {
+            let at = got
+                .iter()
+                .filter_map(|i| if let Item::CenterLine(a, b) = i { (a.x == x).then_some((a.y.round() as i64, b.y.round() as i64)) } else { None });
+            at.collect()
+        };
+        let flat = |y: f64| got.iter().filter(|i| matches!(i, Item::Line(a, _) if a.y == y)).count();
+        assert_eq!(upright(1000.0), [(-1000, 1950), (2650, 6000)]);
+        // From under Level 1's name to over Level 2's.
+        assert_eq!(upright(5100.0), [(-1000, 75), (575, 6000)]);
+        assert_eq!((flat(0.0), flat(150.0)), (2, 2), "round the 12 alone: {got:?}");
+        let clear = vec![grid(1000.0), Item::Text(v(2000.0, 150.0), "12".into(), 250.0)];
+        assert_eq!(broken_round_texts(d, "no such block", clear.clone(), 0..0, Vec::new(), 1.0), clear, "nothing in the way");
         Ok(())
     }
 }
