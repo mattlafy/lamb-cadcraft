@@ -117,6 +117,9 @@ fn connect(base: &str, addr: &str) -> Result<TcpStream, String> {
     let mut last = std::io::Error::new(ErrorKind::NotFound, "no address");
     for a in addrs {
         match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+            // With nothing listening on a local port the system may give the connection that same port, which
+            // joins it to itself: it reads back its own request and then waits for ever.
+            Ok(s) if s.local_addr().is_ok_and(|own| own == a) => last = ErrorKind::ConnectionRefused.into(),
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
