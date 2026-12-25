@@ -55,8 +55,11 @@
 //! exterior strings, elevation markers, clear and locating dimensions and wall type tags each take the first of their
 //! places clear of all those before them ([`crate::clearance`]). A dimension's number too wide for its
 //! span stands beyond the end of its string or in a second row ([`string_row`]).
+//! An opening mark first looks for a place [`MARK_APART_MM`] from every other text and circle (LAMB T836).
 //! Clear means [`CLEAR_MM`] from every text, circle and line and along no line. When no place is clear a mark takes the one that
 //! meets the fewest things, so none is left out. An extension line starts past the texts and circles it would cross.
+//! The long line of a section's cut symbol is drawn in pieces, broken round the room tags, detail bubbles and
+//! drawn texts it would cross ([`broken_line`], LAMB T836); every mark is placed clear of the whole line.
 //!
 //! The annotation is the same size on paper at any scale (LAMB T644): every length here is its value
 //! at 1:50 and is multiplied by [`k`]`(`[`view_scale`]`)`, and a floor-to-floor dimension carries
@@ -127,7 +130,12 @@ pub const ELEV_MARK_MM: f64 = 300.0;
 /// The middle of an elevation marker's texts is this far above and below its centre, × its radius.
 const ELEV_TEXT_UP: f64 = 0.35;
 /// Two texts' or circles' boxes in a plan stand at least this far apart where there is room.
-const CLEAR_MM: f64 = 50.0;
+pub(crate) const CLEAR_MM: f64 = 50.0;
+/// The gap an opening mark first looks for between itself and any other text or circle: 2 mm on paper.
+const MARK_APART_MM: f64 = 100.0;
+/// A broken section line's shortest piece, and what always stays at each of its ends: 2 and 5 mm on paper.
+const PIECE_MM: f64 = 100.0;
+const LINE_END_MM: f64 = 250.0;
 /// An opening's mark that is clear neither side of the opening moves along the wall by half the opening and this.
 const MARK_ASIDE_MM: f64 = 250.0;
 /// A dimension string moves out by this much at a time, to at most [`STRING_REACH_MM`] beyond the
@@ -634,7 +642,7 @@ fn framing_items(dp: &DrawingProject, id: Id, marks: &[PlanMark]) -> Result<Vec<
     let mut out = grid_items(d, dp, id, false, true, f)?;
     let mut dims = PlanDims::new(d, &crate::autodim::dims_of(dp, id, f, &[Kind::Exterior, Kind::Grid]), scale);
     let mut taken = Taken::default();
-    taken.add(&drawn_shape(d, &assembly_block_name(id)));
+    taken.add(&drawn_shape(d, &assembly_block_name(id)).0);
     taken.add(&shape_of(&font, &out));
     out.extend(place_marks(&font, marks, id, f, &mut taken));
     dims.place_strings(&mut taken);
@@ -658,8 +666,9 @@ fn place_marks(font: &TextFont, marks: &[PlanMark], plan: Id, f: f64, taken: &mu
         let far = near.max(m.wall_width / 2.0 + reach + 1.5 * gap);
         let square = [near, far, -near, -far].map(|o| (o, 0.0));
         let shifted = [near, far, -near, -far].into_iter().flat_map(|o| [(o, aside), (o, -aside)]);
-        let places = square.into_iter().chain(shifted).map(|(o, s)| place(o, s));
-        if let Some((item, shape)) = first_clear(taken, gap, places) {
+        let places: Vec<(Item, Shape)> = square.into_iter().chain(shifted).map(|(o, s)| place(o, s)).collect();
+        let apart = places.iter().find(|(_, s)| taken.boxes_apart(s, MARK_APART_MM * f) && taken.met(s, gap, 1) == 0).cloned();
+        if let Some((item, shape)) = apart.or_else(|| first_clear(taken, gap, places)) {
             taken.add(&shape);
             mark_items.push(item);
         }
@@ -693,18 +702,24 @@ fn plan_items(
             cut_symbol(&font, v(c.from.x, c.from.y), v(c.to.x, c.to.y), (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f)
         })
         .collect();
-    let room_tags: Vec<Item> = rooms
-        .iter()
-        .filter(|r| r.plan == plan)
-        .flat_map(|r| room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height))
-        .collect();
+    let (mut room_tags, mut room_boxes) = (Vec::new(), Vec::new());
+    for r in rooms.iter().filter(|r| r.plan == plan) {
+        let tag = room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height);
+        room_boxes.extend(Turned::upright(&tag.iter().fold(Bounds2::EMPTY, |b, i| b.union(&item_bounds(&font, i)))));
+        room_tags.extend(tag);
+    }
     let grids = grid_items(d, dp, plan, false, false, f)?;
     let enlarged = enlarged_boxes(d, plan, scale);
     let mut dims = PlanDims::new(d, &crate::autodim::plan_dims(dp, plan, f), scale);
 
     let mut taken = Taken::default();
-    if !dims.spans.is_empty() || cuts.iter().any(Vec::is_empty) || marks.iter().any(|m| m.plan == plan) || tags.iter().any(|t| t.plan == plan) {
-        taken.add(&drawn_shape(d, &view_block_name(plan)));
+    let mut stops = Stops::default();
+    if !dims.spans.is_empty() || !cuts.is_empty() || marks.iter().any(|m| m.plan == plan) || tags.iter().any(|t| t.plan == plan) {
+        let (drawn, written) = drawn_shape(d, &view_block_name(plan));
+        taken.add(&drawn);
+        stops = written;
+        // A room tag is one box: a piece of line beside its number would read as a digit.
+        stops.boxes.extend(room_boxes);
         for items in cuts.iter().chain([&room_tags, &grids, &enlarged]) {
             taken.add(&shape_of(&font, items));
         }
@@ -751,11 +766,60 @@ fn plan_items(
         }
     }
 
-    let mut out: Vec<Item> = cuts.into_iter().flatten().collect();
+    let mut out: Vec<Item> = Vec::new();
+    for (c, symbol) in cut_lines.iter().zip(cuts) {
+        let mut symbol = symbol.into_iter();
+        // A section's first item is its long line.
+        if !is_elevation(dp, c.source_view_id)
+            && let Some(line) = symbol.next()
+        {
+            match line {
+                Item::Line(from, to) => out.extend(broken_line(from, to, &stops, f)),
+                other => out.push(other),
+            }
+        }
+        out.extend(symbol);
+    }
     for part in [mark_items, tag_symbols, room_tags, dims.items(&taken), grids, enlarged] {
         out.extend(part);
     }
     Ok(out)
+}
+
+/// What a section's long line breaks round: boxes of text, and detail bubbles' circles by middle and radius.
+#[derive(Default)]
+struct Stops {
+    boxes: Vec<Turned>,
+    circles: Vec<(Vec2, f64)>,
+}
+
+/// The long line of a section's cut symbol, from `from` to `to`, less what lies within [`CLEAR_MM`] × `f` of
+/// `stops`. [`LINE_END_MM`] × `f` stays at each end whatever is there, and a piece between two gaps shorter than
+/// [`PIECE_MM`] × `f` is left out.
+fn broken_line(from: Vec3, to: Vec3, stops: &Stops, f: f64) -> Vec<Item> {
+    let (a, b, gap, end) = (from.xy(), to.xy(), CLEAR_MM * f, LINE_END_MM * f);
+    let (len, u) = (a.dist(b), (b - a).normalized());
+    let on_boxes = stops.boxes.iter().filter_map(|t| t.within(a, b, gap)).map(|(s, e)| (s * len, e * len));
+    let on_circles = stops.circles.iter().filter_map(|&(c, r)| {
+        let (along, off, reach) = ((c - a).dot(u), (c - a).cross(u), r + gap);
+        (off.abs() < reach).then(|| (along - (reach * reach - off * off).sqrt(), along + (reach * reach - off * off).sqrt()))
+    });
+    let kept = on_boxes.chain(on_circles).map(|(s, e)| (s.max(end), e.min(len - end)));
+    let mut gaps: Vec<(f64, f64)> = kept.filter(|(s, e)| e - s > TOLERANCE.coincidence_mm).collect();
+    gaps.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let at = |s: f64| v(from.x + u.x * s, from.y + u.y * s);
+    let mut out = Vec::new();
+    let (mut start, mut reached) = (from, 0.0f64);
+    for (s, e) in gaps {
+        if s - reached >= PIECE_MM * f {
+            out.push(Item::Line(start, at(s)));
+        }
+        if e > reached {
+            (start, reached) = (at(e), e);
+        }
+    }
+    out.push(Item::Line(start, to));
+    out
 }
 
 /// `0`, then `step` one way and the other, `2 * step` one way and the other, no further than `reach`.
@@ -815,30 +879,41 @@ fn text_box(d: &Drawing, t: &Text) -> Option<Turned> {
 }
 
 /// What is drawn in block `name`: a box round each text and detail bubble, and every line, curves as
-/// chords. Hatches, fills, points and images are left out.
-fn drawn_shape(d: &Drawing, name: &str) -> Shape {
-    let mut out = Shape::default();
+/// chords. Hatches, fills, points and images are left out. Its texts and bubbles are also given by themselves.
+fn drawn_shape(d: &Drawing, name: &str) -> (Shape, Stops) {
+    let (mut out, mut stops) = (Shape::default(), Stops::default());
     let mut cache = BlockBoundsCache::default();
     let (mut lines, mut notes): (Vec<&Entity>, Vec<&Entity>) = (Vec::new(), Vec::new());
     let block = d.block(name);
     for e in block.into_iter().flat_map(|b| b.entities.iter()).filter(|e| d.in_extents(e)) {
         match &e.kind {
             EntityKind::Text(t) => {
-                out.boxes.extend(text_box(d, t).or_else(|| Turned::upright(&extent_bounds_cached(d, e, &mut cache))));
+                stops.boxes.extend(text_box(d, t).or_else(|| Turned::upright(&extent_bounds_cached(d, e, &mut cache))));
             }
             EntityKind::MText(_) | EntityKind::Table(_) | EntityKind::Tolerance(_) => {
-                out.boxes.extend(Turned::upright(&extent_bounds_cached(d, e, &mut cache)));
+                stops.boxes.extend(Turned::upright(&extent_bounds_cached(d, e, &mut cache)));
             }
-            EntityKind::Dimension(dm) => out.add(dim_shape(&dimension_in(d, dm))),
+            EntityKind::Dimension(dm) => {
+                let shape = dim_shape(&dimension_in(d, dm));
+                stops.boxes.extend(shape.boxes);
+                out.lines.extend(shape.lines);
+            }
             EntityKind::Insert(i) => {
-                out.boxes.extend(i.attribs.iter().filter(|a| !a.invisible).filter_map(|a| text_box(d, &a.text)));
+                stops.boxes.extend(i.attribs.iter().filter(|a| !a.invisible).filter_map(|a| text_box(d, &a.text)));
                 if i.block.eq_ignore_ascii_case(BUBBLE_BLOCK) {
-                    out.boxes.push(Turned::circle(i.insert.xy(), BUBBLE_RADIUS_MM * i.scale.x.abs()));
+                    stops.circles.push((i.insert.xy(), BUBBLE_RADIUS_MM * i.scale.x.abs()));
                 } else {
                     lines.push(e);
                 }
             }
-            EntityKind::MLeader(_) => notes.push(e),
+            EntityKind::MLeader(m) => {
+                if let Some(t) = &m.text {
+                    let mut text = Entity::clone(e);
+                    text.kind = EntityKind::MText(t.clone());
+                    stops.boxes.extend(Turned::upright(&extent_bounds_cached(d, &text, &mut cache)));
+                }
+                notes.push(e);
+            }
             EntityKind::Hatch(_)
             | EntityKind::Solid(_)
             | EntityKind::Trace(_)
@@ -871,7 +946,9 @@ fn drawn_shape(d: &Drawing, name: &str) -> Shape {
             }
         }
     }
-    out
+    out.boxes.extend(&stops.boxes);
+    out.boxes.extend(stops.circles.iter().map(|(c, r)| Turned::circle(*c, *r)));
+    (out, stops)
 }
 
 /// One of a plan's strings of dimensions: which of its spans, its numbers that are not where the style puts them,
@@ -3217,6 +3294,123 @@ pub(crate) mod tests {
         let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
         assert!(settled(&back)?, "nor after a round trip");
         Ok(())
+    }
+
+    #[test]
+    fn a_section_line_breaks_round_a_room_tag_a_bubble_and_a_drawn_text_and_nothing_else_changes() -> R {
+        let (mut s, plan) = crate::autodim::tests::placed()?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [6000, 0], [6000, 4000], [0, 4000]], "closed": true }))?;
+        s.execute("pline", &json!({ "vertices": [[200, 200], [5800, 200], [5800, 3800], [200, 3800]], "closed": true }))?;
+        s.execute("room", &json!({ "viewId": plan.0, "at": { "x": 3000, "y": 2000 }, "name": "Living Room" }))?;
+        let detail = s.execute("newdetail", &json!({ "name": "D1", "cutDirection": "plan" }))?["viewId"].as_u64().ok_or("no id")?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.new", &json!({ "name": "TAGS", "current": true }))?;
+        s.execute("detailtag", &json!({ "detailViewId": detail, "tip": { "x": 5200, "y": 200 }, "bubble": { "x": 5200, "y": 2000 } }))?;
+        s.execute("text", &json!({ "at": [500, 1950], "text": "NOTE", "height": 200 }))?;
+        let view = |s: &Session| -> T<Vec<EntityKind>> {
+            Ok(s.doc()?.block(&view_block_name(plan)).ok_or("no block")?.entities.iter().map(|e| e.kind.clone()).collect())
+        };
+        let (drawn_before, tags_before) = (view(&s)?, texts_at(&s, plan)?);
+        assert_eq!(tags_before.len(), 3, "{tags_before:?}");
+        let number = tags_before.iter().find(|t| (t.2 - 2000.0).abs() < 1.0).ok_or("no number")?.clone();
+        assert!((number.1 - 3000.0).abs() < 1.0);
+        let note = drawn_before.iter().find_map(|k| if let EntityKind::Text(t) = k { text_box(s.doc().ok()?, t) } else { None }).ok_or("no note")?;
+
+        s.execute(
+            "newsectionline",
+            &json!({ "name": "A-A", "inferLines": false, "hostViewId": plan.0, "cutFrom": {"x": -1000, "y": 2000}, "cutTo": {"x": 7000, "y": 2000} }),
+        )?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let on_line: Vec<(f64, f64)> = items(&s, plan)?
+            .into_iter()
+            .filter_map(|i| if let Item::Line(a, b) = i { (a.y == 2000.0 && b.y == 2000.0).then_some((a.x, b.x)) } else { None })
+            .collect();
+        let half = text_width(&text_font(s.doc()?), "Living Room", CUT_TEXT_MM, 1.0) / 2.0;
+        // From end to end, less 50 either side of the note, the whole room tag and the bubble.
+        let (note0, note1) = (note.middle.x - note.half.x, note.middle.x + note.half.x);
+        let mut want = vec![(-1000.0, note0 - 50.0), (note1 + 50.0, number.1 - half - 50.0), (number.1 + half + 50.0, 4900.0), (5500.0, 7000.0)];
+        let mut got = on_line;
+        let from = if got.first().is_some_and(|p| p.0 > p.1) { -1.0 } else { 1.0 };
+        if from < 0.0 {
+            got = got.into_iter().rev().map(|(a, b)| (b, a)).collect();
+        }
+        want.retain(|p| p.1 - p.0 >= PIECE_MM);
+        assert_eq!((got.len(), want.len()), (4, 4), "{got:?}");
+        assert!(got.iter().zip(&want).all(|(g, w)| (g.0 - w.0).abs() < 0.01 && (g.1 - w.1).abs() < 0.01), "{got:?} {want:?}");
+
+        // Its arrows and letters are whole, and so is the line itself.
+        let lines = items(&s, plan)?.iter().filter(|i| matches!(i, Item::Line(..))).count();
+        assert_eq!((lines, texts(&s, plan)?.iter().filter(|t| *t == "A").count()), (4 + 2 * 3, 2));
+        let dp = DrawingProject::new(s.doc()?).map_err(|e| e.to_string())?;
+        let cuts = compute_cut_lines_for_view(&dp, plan)?;
+        assert_eq!(cuts.len(), 1);
+        assert!(((cuts[0].from.x - cuts[0].to.x).abs() - 8000.0).abs() < 1e-6 && cuts[0].from.y == 2000.0);
+        // What was placed is where it was.
+        assert_eq!(view(&s)?, drawn_before);
+        assert!(tags_before.iter().all(|t| texts_at(&s, plan).is_ok_and(|now| now.contains(t))));
+        assert!(settled(s.doc()?)?, "a second pass changes nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "nor after a round trip");
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_line_keeps_its_ends_and_leaves_out_short_pieces() {
+        let pieces = |boxes: &[(f64, f64)], circles: &[(f64, f64)], to: f64, f: f64| -> Vec<(i64, i64)> {
+            let boxes = boxes.iter().map(|(x, y)| Turned { middle: Vec2::new(*x, *y), axis: Vec2::X, half: Vec2::new(100.0, 50.0) }).collect();
+            let stops = Stops { boxes, circles: circles.iter().map(|(x, y)| (Vec2::new(*x, *y), 250.0)).collect() };
+            let lines = broken_line(Vec3::ZERO, v(to, 0.0), &stops, f);
+            lines.iter().filter_map(|i| if let Item::Line(a, b) = i { Some((a.x.round() as i64, b.x.round() as i64)) } else { None }).collect()
+        };
+        assert_eq!(pieces(&[], &[], 5000.0, 1.0), [(0, 5000)]);
+        assert_eq!(pieces(&[(2000.0, 0.0)], &[], 5000.0, 1.0), [(0, 1850), (2150, 5000)]);
+        assert_eq!(pieces(&[(2000.0, 90.0)], &[], 5000.0, 1.0), [(0, 1850), (2150, 5000)], "nearer than the gap");
+        assert_eq!(pieces(&[(2000.0, 110.0)], &[], 5000.0, 1.0), [(0, 5000)]);
+        assert_eq!(pieces(&[], &[(2000.0, 0.0)], 5000.0, 1.0), [(0, 1700), (2300, 5000)]);
+        assert_eq!(pieces(&[], &[(2000.0, 310.0)], 5000.0, 1.0), [(0, 5000)]);
+        assert_eq!(pieces(&[(2000.0, 0.0), (2390.0, 0.0)], &[], 5000.0, 1.0), [(0, 1850), (2540, 5000)], "90 between two gaps");
+        assert_eq!(pieces(&[(2410.0, 0.0), (2000.0, 0.0)], &[], 5000.0, 1.0), [(0, 1850), (2150, 2260), (2560, 5000)]);
+        assert_eq!(pieces(&[(100.0, 0.0), (4900.0, 0.0)], &[], 5000.0, 1.0), [(0, 5000)], "both ends stay");
+        assert_eq!(pieces(&[], &[(200.0, 0.0)], 5000.0, 1.0), [(0, 250), (500, 5000)]);
+        assert_eq!(pieces(&[(200.0, 0.0)], &[], 450.0, 1.0), [(0, 450)], "a line shorter than its two ends");
+        assert_eq!(pieces(&[(2000.0, 0.0)], &[], 5000.0, 2.0), [(0, 1800), (2200, 5000)], "at 1:100");
+    }
+
+    #[test]
+    fn an_opening_mark_takes_a_place_2_mm_off_other_text_when_it_has_one() {
+        let font = TextFont::default();
+        let mark = PlanMark {
+            plan: Id(1),
+            mark: "D04".into(),
+            at: Point2 { x: 0.0, y: 0.0 },
+            out: Point2 { x: 0.0, y: 1.0 },
+            width: 900.0,
+            wall_width: 100.0,
+        };
+        let half = text_width(&font, "D04", CUT_TEXT_MM, 1.0) / 2.0;
+        // An area beside each square place, `gap` off it.
+        let placed = |gaps: &[(f64, f64)]| {
+            let mut taken = Taken::default();
+            for (y, gap) in gaps {
+                let middle = Vec2::new(half + gap + 300.0, *y);
+                taken.add(&Shape { boxes: vec![Turned { middle, axis: Vec2::X, half: Vec2::new(300.0, 125.0) }], lines: Vec::new() });
+            }
+            match place_marks(&font, std::slice::from_ref(&mark), Id(1), 1.0, &mut taken).as_slice() {
+                [Item::Text(at, _, _)] => (at.x.round() as i64, at.y.round() as i64),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(placed(&[]), (0, 400));
+        assert_eq!(placed(&[(400.0, 110.0)]), (0, 400));
+        assert_eq!(placed(&[(400.0, 75.0)]), (0, -400), "2 mm off on the other side");
+        // Boxes all round, so that no place has 2 mm: the first with 1 mm.
+        let mut taken = Taken::default();
+        for x in [-3000.0, 3000.0] {
+            let middle = Vec2::new(x, 0.0);
+            taken.add(&Shape { boxes: vec![Turned { middle, axis: Vec2::X, half: Vec2::new(3000.0 - half - 75.0, 5000.0) }], lines: Vec::new() });
+        }
+        let only = place_marks(&font, std::slice::from_ref(&mark), Id(1), 1.0, &mut taken);
+        assert!(matches!(only.as_slice(), [Item::Text(at, _, _)] if near(*at, v(0.0, 400.0))), "{only:?}");
     }
 
     /// A string of spans between `stations` along x at y 0, `out` up or down.

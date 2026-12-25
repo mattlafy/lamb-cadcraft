@@ -132,6 +132,11 @@ impl Taken {
         self.boxes.iter().filter(|(q, _)| q.intersects(&near)).filter_map(|(_, t)| t.within(a, b, gap)).fold(0.0, |m, t| m.max(t.1))
     }
 
+    /// Whether every box of `s` is at least `gap` from every box standing.
+    pub(crate) fn boxes_apart(&self, s: &Shape, gap: f64) -> bool {
+        !s.boxes.iter().any(|b| self.boxes.iter().any(|(_, t)| b.meets(t, gap)))
+    }
+
     /// How many times `s` meets what is standing, boxes kept `gap` from boxes and lines; counting
     /// stops at `limit`.
     pub(crate) fn met(&self, s: &Shape, gap: f64, limit: usize) -> usize {

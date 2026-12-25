@@ -19,7 +19,9 @@
 //! leader's last vertex with it; otherwise the bubble goes to the leader's last vertex. The
 //! bubble's attributes have Lock position set, so they have no grips: the text can't be dragged
 //! off the bubble. A detail name of one word and up to four characters stands inside the circle, a
-//! longer one above it, and text wider than the circle there is narrowed (LAMB T824).
+//! longer one above it, and text wider than the circle there is narrowed (LAMB T824). A name above the
+//! circle that its own leader would cross stands below it, right or left of it instead, the first the
+//! leader leaves clear ([`Label::detail`], LAMB T836).
 //!
 //! A bubble is the same size on paper at any scale (LAMB T644): the block and the lengths here are
 //! their values at 1:50, the `Insert` takes the uniform scale of its view's
@@ -33,12 +35,13 @@ use cadcraft_doc::{
     Text, VAlign,
 };
 use cadcraft_engine::Session;
-use cadcraft_fonts::TextFont;
-use cadcraft_geom::Vec3;
+use cadcraft_fonts::{TextFont, text_width};
+use cadcraft_geom::{Vec2, Vec3};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{AnyView, Id, LineRole};
 
-use crate::annotations::{circle_width_factor, fits_inside, text_font};
+use crate::annotations::{CLEAR_MM, circle_width_factor, fits_inside, text_font};
+use crate::clearance::Turned;
 use crate::schema::{read_document, read_entity_data, view_block_name};
 use crate::sheets::{sheet_refs, view_scale};
 use crate::sheetset::role_lineweight;
@@ -58,11 +61,12 @@ const TEXT_OFFSET_MM: f64 = 100.0;
 /// The middle of a `DETAIL` too long for the bubble, half its height clear of the circle's top.
 const ABOVE_OFFSET_MM: f64 = BUBBLE_RADIUS_MM + BUBBLE_TEXT_MM;
 
-/// One attribute a bubble wants: its value, how far above the bubble's line its middle is at 1:50, and
-/// its width factor.
+/// One attribute a bubble wants: its value, how far its middle is right of the bubble's middle and above
+/// the bubble's line at 1:50, and its width factor.
 #[derive(Clone, Debug, PartialEq)]
 struct Label {
     value: String,
+    dx: f64,
     dy: f64,
     width_factor: f64,
 }
@@ -71,12 +75,26 @@ impl Label {
     /// `value` inside the circle with its middle `dy` above the line, narrowed to fit.
     fn inside(font: &TextFont, value: String, dy: f64) -> Label {
         let width_factor = circle_width_factor(font, &value, BUBBLE_TEXT_MM, BUBBLE_RADIUS_MM, dy.abs() + BUBBLE_TEXT_MM / 2.0);
-        Label { value, dy, width_factor }
+        Label { value, dx: 0.0, dy, width_factor }
     }
 
-    /// `DETAIL`: inside, above the line, when it is short enough ([`fits_inside`]), else above the circle.
-    fn detail(font: &TextFont, name: String) -> Label {
-        if fits_inside(&name) { Label::inside(font, name, TEXT_OFFSET_MM) } else { Label { value: name, dy: ABOVE_OFFSET_MM, width_factor: 1.0 } }
+    /// `DETAIL`: inside, above the line, when it is short enough ([`fits_inside`]), else the first of above,
+    /// below, right and left of the circle that `leader`, the tag's own at 1:50 from the bubble's middle, stays
+    /// [`CLEAR_MM`] away from; above when it crosses them all.
+    fn detail(font: &TextFont, name: String, leader: &[Vec2]) -> Label {
+        if fits_inside(&name) {
+            return Label::inside(font, name, TEXT_OFFSET_MM);
+        }
+        let half = Vec2::new(text_width(font, &name, BUBBLE_TEXT_MM, 1.0) / 2.0, BUBBLE_TEXT_MM / 2.0);
+        let aside = BUBBLE_RADIUS_MM + CLEAR_MM + half.x;
+        let clear = |at: &Vec2| {
+            let name = Turned { middle: *at, axis: Vec2::X, half };
+            !leader.iter().zip(leader.iter().skip(1)).any(|(a, b)| name.crossed(*a, *b, CLEAR_MM))
+        };
+        let above = Vec2::new(0.0, ABOVE_OFFSET_MM);
+        let places = [above, Vec2::new(0.0, -ABOVE_OFFSET_MM), Vec2::new(aside, 0.0), Vec2::new(-aside, 0.0)];
+        let at = places.into_iter().find(clear).unwrap_or(above);
+        Label { value: name, dx: at.x, dy: at.y, width_factor: 1.0 }
     }
 
     /// `SHEET`: inside, below the line.
@@ -105,7 +123,7 @@ fn same_size(a: f64, b: f64) -> bool {
 }
 
 fn attrib(tag: &str, at: Vec3, label: &Label, k: f64) -> Attrib {
-    let p = Vec3::new(at.x, at.y + label.dy * k, at.z);
+    let p = Vec3::new(at.x + label.dx * k, at.y + label.dy * k, at.z);
     Attrib {
         tag: tag.into(),
         text: Text {
@@ -132,9 +150,9 @@ fn attrib(tag: &str, at: Vec3, label: &Label, k: f64) -> Attrib {
 }
 
 /// A bubble [`Insert`] of [`BUBBLE_BLOCK`] at `at`, its lengths × `k`, with `DETAIL` and `SHEET`
-/// attributes `detail` and `sheet`, laid out for `font`. (Its layer is the entity's, not the insert's.)
+/// attributes `detail` and `sheet`, laid out for `font` with no leader. (Its layer is the entity's, not the insert's.)
 pub(crate) fn bubble_insert(font: &TextFont, at: Vec3, detail: &str, sheet: &str, k: f64) -> Insert {
-    insert_of(&Wanted { at, layer: String::new(), detail: Label::detail(font, detail.into()), sheet: Label::sheet(font, sheet.into()), k })
+    insert_of(&Wanted { at, layer: String::new(), detail: Label::detail(font, detail.into(), &[]), sheet: Label::sheet(font, sheet.into()), k })
 }
 
 fn insert_of(w: &Wanted) -> Insert {
@@ -164,7 +182,7 @@ fn attrib_fits(i: &Insert, tag: &str, label: &Label, w: &Wanted) -> bool {
             && a.text.valign == VAlign::Middle
             && same_size(a.text.height, BUBBLE_TEXT_MM * w.k)
             && same_size(a.text.width_factor, label.width_factor)
-            && near(a.text.align_pt.unwrap_or(a.text.insert), Vec3::new(w.at.x, w.at.y + label.dy * w.k, w.at.z))
+            && near(a.text.align_pt.unwrap_or(a.text.insert), Vec3::new(w.at.x + label.dx * w.k, w.at.y + label.dy * w.k, w.at.z))
     })
 }
 
@@ -329,10 +347,16 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
                 },
                 _ => continue,
             };
+            // The leader as it will run: its last vertex on the bubble.
+            let run_to = |at: Vec3| -> Vec<Vec2> {
+                let EntityKind::Leader(l) = &e.kind else { return Vec::new() };
+                let before_end = l.vertices.iter().take(l.vertices.len().saturating_sub(1));
+                before_end.map(|p| (p.xy() - at.xy()) * (1.0 / k)).chain([Vec2::ZERO]).collect()
+            };
             let wanted_at = |at: Vec3| Wanted {
                 at,
                 layer: e.common.layer.clone(),
-                detail: Label::detail(&font, name_of(tag.detail_view_id).unwrap_or_else(|| "?".into())),
+                detail: Label::detail(&font, name_of(tag.detail_view_id).unwrap_or_else(|| "?".into()), &run_to(at)),
                 sheet: Label::sheet(&font, sheet_of(tag.detail_view_id)),
                 k,
             };
@@ -669,7 +693,7 @@ mod tests {
             let i = bubble(&s)?;
             assert_eq!((attrib_value(&i, "DETAIL"), attrib_value(&i, "SHEET")), (Some(name), Some("2/A501")));
             let up = i.attribs[0].text.align_pt.ok_or("no point")?.y - i.insert.y;
-            assert_eq!(up < BUBBLE_RADIUS_MM, inside, "{name} {up}");
+            assert_eq!(up.abs() < BUBBLE_RADIUS_MM, inside, "{name} {up}");
             let bad = crate::annotations::tests::overprints(s.doc()?, &[EntityKind::Insert(i)]);
             assert!(bad.is_empty(), "{name}: {bad:?}");
         }
@@ -773,6 +797,63 @@ mod tests {
     fn end_of(s: &Session, leader: Handle) -> T<(f64, f64)> {
         let v = leader_end(s.doc()?, leader).ok_or("no leader")?;
         Ok((v.x, v.y))
+    }
+
+    #[test]
+    fn a_long_name_stands_where_its_own_leader_does_not_cross_it() -> R {
+        let (mut s, plan, detail) = room()?;
+        s.execute("viewprops", &json!({ "mode": "rename", "viewId": detail.0, "name": "W1 Exterior Wall" }))?;
+        let leader = tag(&mut s, detail, (2500.0, 0.0))?;
+        let hb = bubbles(&s, plan)?[0].0;
+        s.set_selection(Vec::new());
+        // Where the name's middle is from the bubble's.
+        let name = |s: &Session| -> T<Vec2> {
+            let EntityKind::Insert(i) = &s.doc()?.entity(hb).ok_or("gone")?.kind else { return Err("not an insert".into()) };
+            Ok(i.attribs[0].text.align_pt.ok_or("no point")?.xy() - i.insert.xy())
+        };
+        let half = Vec2::new(text_width(&text_font(s.doc()?), "W1 Exterior Wall", BUBBLE_TEXT_MM, 1.0) / 2.0, BUBBLE_TEXT_MM / 2.0);
+        let (above, below) = (Vec2::new(0.0, ABOVE_OFFSET_MM), Vec2::new(0.0, -ABOVE_OFFSET_MM));
+        // The way the leader leaves the bubble.
+        let ways = [
+            ((0.0, 1.0), below),
+            ((0.0, -1.0), above),
+            ((1.0, 0.0), above),
+            ((-1.0, 0.0), above),
+            ((0.7, 0.7), below),
+            ((-0.7, 0.7), below),
+            ((0.7, -0.7), above),
+            ((-0.7, -0.7), above),
+        ];
+        for ((x, y), want) in ways {
+            let (was_at, was) = (bubbles(&s, plan)?[0].1, name(&s)?);
+            let n = undo_len(&s)?;
+            let to = Vec2::new(2500.0 - 1500.0 * x, -1500.0 * y);
+            s.grip_edit(hb, 0, to, cadcraft_engine::grips::GripMode::Stretch)?;
+            assert_eq!(undo_len(&s)?, n + 1);
+            let at = name(&s)?;
+            assert!(at.dist(want) < 1e-6, "leader {x} {y}: {at:?}");
+            let line: Vec<Vec2> = leader_points(&s, &leader)?.iter().map(|p| p.xy() - to).collect();
+            assert!(!Turned { middle: at, axis: Vec2::X, half }.crossed(line[0], line[1], CLEAR_MM - 1.0), "{x} {y}");
+            s.undo()?;
+            assert_eq!((bubbles(&s, plan)?[0].1, name(&s)?), (was_at, was), "one undo restores both");
+            s.redo()?;
+        }
+        assert!(plan_for(s.doc()?)?.is_empty());
+
+        // Leaders with bends, past two, three and four of the places.
+        let font = text_font(s.doc()?);
+        let at = |leader: &[(f64, f64)]| {
+            let leader: Vec<Vec2> = leader.iter().map(|p| Vec2::new(p.0, p.1)).collect();
+            let l = Label::detail(&font, "W1 Exterior Wall".into(), &leader);
+            (l.dx, l.dy)
+        };
+        let aside = BUBBLE_RADIUS_MM + CLEAR_MM + half.x;
+        let round = [(-400.0, -900.0), (-400.0, 900.0), (0.0, 900.0), (0.0, 0.0)];
+        assert_eq!(at(&round), (aside, 0.0));
+        assert_eq!(at(&round.map(|p| (-p.0, p.1))), (-aside, 0.0));
+        assert_eq!(at(&[(400.0, -900.0), (400.0, 900.0), (-400.0, 900.0), (-400.0, -900.0), (0.0, 0.0)]), (above.x, above.y), "none is clear");
+        assert_eq!(at(&[]), (above.x, above.y));
+        Ok(())
     }
 
     #[test]
