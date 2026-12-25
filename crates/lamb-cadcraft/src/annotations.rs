@@ -2911,6 +2911,27 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// T839: the N–S datum ends at y = 3000, well short of a north elevation's line at y = 9000.
+    #[test]
+    fn a_north_elevation_gets_the_lines_and_bubbles_of_grids_that_stop_short_of_it() -> R {
+        let (mut s, plan, ..) = gridded()?;
+        let r = s.execute(
+            "newelevationline",
+            &json!({ "name": "North", "hostViewId": plan.0, "cutFrom": {"x": 6000, "y": 9000}, "cutTo": {"x": 0, "y": 9000} }),
+        )?;
+        let el = Id(r["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": el.0 }))?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [6000, 0], [6000, 3000], [0, 3000]], "closed": true }))?;
+        s.execute("editview", &json!({}))?;
+        let b = bubbles_of(&s, el)?;
+        assert_eq!(b.iter().map(|b| b.2.as_str()).collect::<Vec<_>>(), ["1"], "{b:?}");
+        assert!((b[0].0.x - 4000.0).abs() < 1e-6 && b[0].0.y > 3000.0, "{b:?}");
+        let line =
+            |i: &Item| matches!(i, Item::CenterLine(a, b) if (a.x - 4000.0).abs() < 1e-6 && (b.x - 4000.0).abs() < 1e-6 && a.y < 0.0 && b.y > 3000.0);
+        assert!(items(&s, el)?.iter().any(line), "the grid line spans the drawing");
+        Ok(())
+    }
+
     /// The local x of the section's derived grid line and its view block's y-extents.
     fn section_grid(s: &Session, sec: Id) -> T<(f64, (f64, f64))> {
         let d = s.doc()?;

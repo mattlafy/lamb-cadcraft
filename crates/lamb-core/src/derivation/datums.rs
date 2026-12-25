@@ -9,8 +9,10 @@
 //!
 //! Targets: a placed plan shows every vertical plane; a placed vertical view shows a vertical plane
 //! where its XY line crosses the cut line (taken infinite; a plan-sourced plane only where its
-//! finite segment reaches it) and every horizontal plane. Never in its own source view; detail and
-//! unplaced views show nothing.
+//! finite segment reaches it) and every horizontal plane. An elevation looks at the building from
+//! outside it, so it also shows a finite plane that stops short of its line, where that plane runs
+//! along the line of sight and lies in front of the line (LAMB T839). Never in its own source view;
+//! detail and unplaced views show nothing.
 //!
 //! Grids (LAMB T703): every vertical plane is a building grid line. Coincident planes, whichever
 //! views drew them, are one grid with one name ([`named_grids`]): a grid within 45° of global Y is
@@ -129,6 +131,14 @@ fn datum_planes(doc: &impl ProjectRead) -> Result<Vec<Datum>, String> {
     Ok(out)
 }
 
+/// `true` when some part of the plan segment `a`–`b` lies in front of the vertical view with `basis`
+/// and the segment runs along its line of sight, within `TOLERANCE.angle_deg`.
+fn runs_ahead(basis: &VerticalBasis, a: Point2, b: Point2) -> bool {
+    let gaze = vertical_gaze_dir(basis.c_hat, basis.flipped);
+    let ahead = |p: Point2| dot2(sub2(p, basis.origin_xy), gaze) > TOLERANCE.coincidence_mm;
+    cross2(gaze, normalize2(sub2(b, a))).abs() <= TOLERANCE.angle_deg.to_radians().sin() && (ahead(a) || ahead(b))
+}
+
 /// Every datum plane from another view that `view_id` is oriented across, as a line in its local
 /// coordinates. Nothing for a detail, unplaced or missing view.
 pub fn compute_datum_lines_for_view(doc: &impl ProjectRead, view_id: Id) -> Result<Vec<DatumLineOverlay>, String> {
@@ -168,10 +178,13 @@ pub fn compute_datum_lines_for_view(doc: &impl ProjectRead, view_id: Id) -> Resu
                 let u = match plane {
                     Plane::VerticalFinite { a, b } => {
                         let seg = ResolvedSegment { index: d.source_segment_index, from: a, to: b, bulge: 0.0 };
-                        let Some(hit) = intersect_segment_with_infinite_line(&seg, basis.origin_xy, cut_to, INTERSECT_EPS).into_iter().next() else {
-                            continue;
+                        let crossing = intersect_segment_with_infinite_line(&seg, basis.origin_xy, cut_to, INTERSECT_EPS).first().map(|h| h.point);
+                        let short = || {
+                            let shown = view.elevation && runs_ahead(basis, a, b);
+                            shown.then(|| infinite_line_intersect(a, b, basis.origin_xy, cut_to)).flatten().map(|h| h.point)
                         };
-                        project_to_u(basis, hit.point)
+                        let Some(at) = crossing.or_else(short) else { continue };
+                        project_to_u(basis, at)
                     }
                     Plane::VerticalInfinite { p, dir } => {
                         let Some(hit) = infinite_line_intersect(p, add2(p, dir), basis.origin_xy, cut_to) else { continue };
@@ -309,7 +322,9 @@ mod grid_tests {
     use super::*;
     use crate::geometry::transform2d::IDENTITY_TRANSFORM;
     use crate::geometry::{PolySegment, Polyline2};
-    use crate::model::{AnyView, DrawingEntity, EntityGeometry, Field, Level, Placement, PlanView, Project, Provenance, empty_project};
+    use crate::model::{
+        AnyView, DrawingEntity, EntityGeometry, Field, Level, Placement, PlanView, Project, Provenance, VerticalIntent, VerticalView, empty_project,
+    };
 
     const LEVEL: Id = Id(5);
 
@@ -394,6 +409,81 @@ mod grid_tests {
         assert_eq!(names(&g), ["1", "2", "3", "A", "B"], "the explicit one where it sits");
         let g = named_grids(&p, &[(GridMember { entity_id: Id(2), ..x }, "2".into())])?;
         assert_eq!(names(&g), ["2", "1", "3", "A", "B"], "the auto names skip it");
+        Ok(())
+    }
+
+    /// `p` plus a view cut in plan 1 from `from` to `to`, looking to the left of that direction.
+    fn cut(p: &mut Project, id: Id, intent: VerticalIntent, from: (f64, f64), to: (f64, f64), flipped: bool) {
+        p.views.push(AnyView::Vertical(VerticalView {
+            id,
+            name: format!("v{}", id.0),
+            intent,
+            entities: vec![],
+            placement: Some(Placement::Vertical {
+                cut_line: Polyline2 {
+                    start: Point2 { x: from.0, y: from.1 },
+                    segments: vec![PolySegment { to: Point2 { x: to.0, y: to.1 }, bulge: 0.0, corner_at_to: None }],
+                    closed: false,
+                },
+                host_view_id: Id(1),
+                transform: IDENTITY_TRANSFORM,
+                flipped: flipped.then_some(true),
+            }),
+        }));
+    }
+
+    /// The entity and the place along the cut line of each datum `view` shows.
+    fn shown(p: &Project, view: Id) -> Result<Vec<(u64, f64)>, String> {
+        let v = p.view(view).ok_or("no view")?;
+        Ok(compute_datum_lines_for_view(p, view)?.iter().map(|o| (o.source_entity_id.0, vertical_local_to_uz(&v, o.from).u.round())).collect())
+    }
+
+    /// An 8000 × 6000 house's grids, 1 and 2 north–south, 3 and 4 east–west, run `south_west` past it on
+    /// two sides and `north_east` on the others, with the four elevation lines 1500 off the house:
+    /// views 11 south, 12 east, 13 north, 14 west.
+    fn four_elevations(south_west: f64, north_east: f64, flipped: bool) -> Project {
+        let grids = vec![
+            datum(1, Id(1), (1000.0, -south_west), (1000.0, 6000.0 + north_east)),
+            datum(2, Id(1), (7000.0, 6000.0 + north_east), (7000.0, -south_west)),
+            datum(3, Id(1), (-south_west, 500.0), (8000.0 + north_east, 500.0)),
+            datum(4, Id(1), (-south_west, 5500.0), (8000.0 + north_east, 5500.0)),
+        ];
+        let mut p = project(vec![(Id(1), grids)]);
+        let e = VerticalIntent::Elevation;
+        cut(&mut p, Id(11), e, (0.0, -1500.0), (8000.0, -1500.0), flipped);
+        cut(&mut p, Id(12), e, (9500.0, 0.0), (9500.0, 6000.0), flipped);
+        cut(&mut p, Id(13), e, (8000.0, 7500.0), (0.0, 7500.0), flipped);
+        cut(&mut p, Id(14), e, (-1500.0, 6000.0), (-1500.0, 0.0), flipped);
+        p
+    }
+
+    #[test]
+    fn an_elevation_shows_the_grids_ahead_of_it_that_stop_short_of_its_line() -> Result<(), String> {
+        let (short, long) = (four_elevations(1800.0, 1000.0, false), four_elevations(1800.0, 5000.0, false));
+        let want =
+            [(11, [(1, 1000.0), (2, 7000.0)]), (12, [(3, 500.0), (4, 5500.0)]), (13, [(1, 7000.0), (2, 1000.0)]), (14, [(3, 5500.0), (4, 500.0)])];
+        for (view, grids) in want {
+            assert_eq!(shown(&short, Id(view))?, grids, "view {view}");
+            assert_eq!(shown(&long, Id(view))?, grids, "view {view}, longer grids");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_flipped_elevation_shows_only_the_grids_that_reach_it() -> Result<(), String> {
+        let p = four_elevations(1800.0, 1000.0, true);
+        assert_eq!([shown(&p, Id(12))?, shown(&p, Id(13))?], [vec![], vec![]], "the grids are behind these");
+        assert_eq!([shown(&p, Id(11))?.len(), shown(&p, Id(14))?.len()], [2, 2], "these are crossed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_section_and_an_oblique_grid_need_the_line_to_be_reached() -> Result<(), String> {
+        let mut p = project(vec![(Id(1), vec![datum(1, Id(1), (1000.0, 0.0), (1000.0, 7000.0)), datum(2, Id(1), (3000.0, 0.0), (4000.0, 7000.0))])]);
+        cut(&mut p, Id(11), VerticalIntent::Section, (8000.0, 7500.0), (0.0, 7500.0), false);
+        cut(&mut p, Id(12), VerticalIntent::Elevation, (8000.0, 7500.0), (0.0, 7500.0), false);
+        assert_eq!(shown(&p, Id(11))?, []);
+        assert_eq!(shown(&p, Id(12))?, [(1, 7000.0)], "the oblique one stays out");
         Ok(())
     }
 }
