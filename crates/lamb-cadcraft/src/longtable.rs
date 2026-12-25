@@ -53,7 +53,7 @@ const FIRST_AFTER_LIST: u32 = 2;
 const HEAD_ROWS: usize = 2;
 
 /// The set's schedules in set order: each one's own sheet and title.
-const SCHEDULES: [(&str, &str); 5] = [
+pub(crate) const SCHEDULES: [(&str, &str); 5] = [
     (bom::DEFAULT_LAYOUT, bom::BOM_TITLE),
     (schedule::DEFAULT_LAYOUT, schedule::OPENING_TITLE),
     (rooms::DEFAULT_LAYOUT, rooms::ROOM_TITLE),
@@ -152,7 +152,7 @@ fn is_schedule(own: &str, title: &str) -> bool {
 
 /// The sheet the schedule `title` stands on: its own, else another schedule's own sheet with a table of
 /// exactly that title, else a continuation sheet with one.
-fn stands_on(d: &Drawing, own: &str, title: &str) -> Option<String> {
+pub(crate) fn stands_on(d: &Drawing, own: &str, title: &str) -> Option<String> {
     if titled_on(d, own, title).is_some() {
         return Some(own.to_owned());
     }

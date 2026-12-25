@@ -2,7 +2,7 @@
 //! the Drawing List, showing each kind of generated symbol the set's sheets actually carry, in this
 //! order — section cut symbol, elevation marker, level line, grid line, detail bubble, enlarged-area box, wall type
 //! tag, opening mark, room tag, revision delta — each beside a one-line description naming the
-//! schedule sheet where one applies. A kind nothing in the drawing uses gets no row.
+//! sheet its schedule stands on where one applies and the set has it (LAMB T842). A kind nothing in the drawing uses gets no row.
 //!
 //! Each sample is drawn by the code that draws the symbol on the sheets
 //! ([`crate::annotations::cut_symbol`], [`crate::annotations::elevation_marker`], [`crate::annotations::grid_bubble`], [`crate::annotations::wall_tag_symbol`],
@@ -32,6 +32,7 @@ use crate::annotations::{
 use crate::bom::{self, Refreshed};
 use crate::bubbles::{BUBBLE_BLOCK, BUBBLE_RADIUS_MM, bubble_insert};
 use crate::commands::other;
+use crate::longtable::{SCHEDULES, stands_on};
 use crate::project::DrawingProject;
 use crate::rooms::{area_text, room_tags};
 use crate::schedule::plan_marks;
@@ -71,11 +72,16 @@ enum Sample {
 }
 
 /// The rows the drawing uses, in legend order: each sample and its description.
-fn rows(d: &Drawing) -> Vec<(Sample, &'static str)> {
+fn rows(d: &Drawing) -> Vec<(Sample, String)> {
     let f = f();
     let h = CUT_TEXT_MM * f;
     let font = text_font(d);
     let mut out = Vec::new();
+    // `what`, and the sheet the schedule whose own sheet is `own` stands on, when the set has it.
+    let see = |what: &str, own: &str| {
+        let title = SCHEDULES.iter().find(|(sheet, _)| *sheet == own).map(|(_, title)| *title);
+        title.and_then(|t| stands_on(d, own, t)).map_or_else(|| what.to_owned(), |sheet| format!("{what} — see {sheet}"))
+    };
     let Ok(dp) = DrawingProject::new(d) else { return out };
     let doc = dp.document();
     let placed = |kind: ViewKind| dp.views().filter(move |v| v.kind == kind && v.placement.is_some()).map(|v| v.id).collect::<Vec<_>>();
@@ -89,21 +95,21 @@ fn rows(d: &Drawing) -> Vec<(Sample, &'static str)> {
         let sheet = "1/A301";
         let half = (0.5 * (text_width(&font, sheet, h, 1.0) + h)).max(10.0);
         let s = cut_symbol(&font, v(-half, 0.0), v(half, 0.0), (0.0, 1.0), "A", Some(sheet), f);
-        out.push((Sample::Items(s), "Section — name, and the sheet that shows it"));
+        out.push((Sample::Items(s), "Section — name, and the sheet that shows it".into()));
     }
     if shown.contains(&true) {
         let s = elevation_marker(&font, Vec3::ZERO, (0.0, 1.0), "North", Some("1/A201"), f);
-        out.push((Sample::Items(s), "Elevation — name, and the sheet that shows it"));
+        out.push((Sample::Items(s), "Elevation — name, and the sheet that shows it".into()));
     }
     if !doc.levels.is_empty() && !placed(ViewKind::Vertical).is_empty() {
         let (label, height) = ("Level 1 +0", LEVEL_TEXT_MM * f);
         let s = level_mark((0.0, 0.0, text_width(&font, label, height, 1.0)), 0.0, label.into(), height);
-        out.push((Sample::Items(s.to_vec()), "Level — name and floor elevation"));
+        out.push((Sample::Items(s.to_vec()), "Level — name and floor elevation".into()));
     }
     if named_grids(&dp, &crate::gridname::overrides(doc)).is_ok_and(|g| !g.is_empty()) {
         let mut s = vec![Item::CenterLine(v(-20.0, 0.0), v(0.0, 0.0))];
         s.extend(grid_bubble(v(0.0, 0.0), (1.0, 0.0), "1", f));
-        out.push((Sample::Items(s), "Grid line — the same name on every plan, section and elevation"));
+        out.push((Sample::Items(s), "Grid line — the same name on every plan, section and elevation".into()));
     }
     let is_bubble = |e: &cadcraft_doc::Entity| matches!(&e.kind, EntityKind::Insert(i) if i.block.eq_ignore_ascii_case(BUBBLE_BLOCK));
     let bubble_used = d.model.iter().any(|e| is_bubble(e))
@@ -111,29 +117,29 @@ fn rows(d: &Drawing) -> Vec<(Sample, &'static str)> {
         || d.layouts.iter().any(|l| l.entities.iter().any(|e| is_bubble(e)));
     if bubble_used {
         let s = bubble_insert(&font, Vec3::ZERO, "D1", "1/A501", f);
-        out.push((Sample::Insert(s, BUBBLE_RADIUS_MM * f), "Detail — detail name, and the sheet that shows it"));
+        out.push((Sample::Insert(s, BUBBLE_RADIUS_MM * f), "Detail — detail name, and the sheet that shows it".into()));
     }
     if doc.views.iter().any(|w| !enlarged_windows(d, w.id()).is_empty()) {
         let (a, b, c, e) = (v(-10.0, -5.0), v(10.0, -5.0), v(10.0, 5.0), v(-10.0, 5.0));
         let s =
             vec![Item::Line(a, b), Item::Line(b, c), Item::Line(c, e), Item::Line(e, a), Item::Label(v(-10.0, 5.0 + 0.5 * h), "1/A102".into(), h)];
-        out.push((Sample::Items(s), "Enlarged area — the sheet that shows it at a larger scale"));
+        out.push((Sample::Items(s), "Enlarged area — the sheet that shows it at a larger scale".into()));
     }
     if !wall_tags(d).is_empty() {
-        out.push((Sample::Items(wall_tag_symbol(Vec3::ZERO, "W1", h)), "Wall, floor or roof type — see A604"));
+        out.push((Sample::Items(wall_tag_symbol(Vec3::ZERO, "W1", h)), see("Wall, floor or roof type", "A604")));
     }
     if !plan_marks(d).is_empty() {
-        out.push((Sample::Items(vec![Item::Text(Vec3::ZERO, "D01".into(), h)]), "Door or window mark — see A602"));
+        out.push((Sample::Items(vec![Item::Text(Vec3::ZERO, "D01".into(), h)]), see("Door or window mark", "A602")));
     }
     if !room_tags(d).is_empty() {
         let s = room_tag_items(Vec3::ZERO, "LIVING", "101", &area_text(Some(18.2)), h);
-        out.push((Sample::Items(s), "Room — name, number and area — see A603"));
+        out.push((Sample::Items(s), see("Room — name, number and area", "A603")));
     }
     let is_delta = |e: &cadcraft_doc::Entity| matches!(&e.kind, EntityKind::Insert(i) if i.block.eq_ignore_ascii_case(DELTA_BLOCK));
     if d.layouts.iter().any(|l| l.entities.iter().any(|e| is_delta(e))) {
         // The triangle's centroid is its insert point: its extents run −h/3 … 2h/3.
         let th = DELTA_SIDE_MM * 3f64.sqrt() / 2.0;
-        out.push((Sample::Insert(delta_insert(v(0.0, -th / 6.0), 1), th / 2.0), "Revision — the issue that changed it"));
+        out.push((Sample::Insert(delta_insert(v(0.0, -th / 6.0), 1), th / 2.0), "Revision — the issue that changed it".into()));
     }
     out
 }
@@ -186,7 +192,7 @@ fn label(at: Vec3, value: &str, height: f64) -> EntityKind {
 
 /// The legend block's entities for `rows`, in block order, each with its common properties
 /// ([`common_of`] for a generated item, else layer `0`), and its total height.
-fn contents(font: &TextFont, rows: Vec<(Sample, &'static str)>) -> (Vec<(Common, EntityKind)>, f64) {
+fn contents(font: &TextFont, rows: Vec<(Sample, String)>) -> (Vec<(Common, EntityKind)>, f64) {
     let plain = || Common { layer: "0".into(), ..Common::default() };
     let mut out = vec![(plain(), label(v(0.0, -TITLE_MM / 2.0), LEGEND_TITLE, TITLE_MM))];
     let mut top = -(TITLE_MM + ROW_GAP_MM);
@@ -204,7 +210,7 @@ fn contents(font: &TextFont, rows: Vec<(Sample, &'static str)>) -> (Vec<(Common,
             Sample::Items(items) => out.extend(items.iter().map(|i| shifted(i, dx, dy)).map(|i| (common_of(&i), entity_of(&i)))),
             Sample::Insert(i, _) => out.push((plain(), EntityKind::Insert(shifted_insert(i, dx, dy)))),
         }
-        out.push((plain(), label(v(column + TEXT_GAP_MM, yc), text, TEXT_MM)));
+        out.push((plain(), label(v(column + TEXT_GAP_MM, yc), &text, TEXT_MM)));
         top -= height;
     }
     (out, -top)
@@ -316,8 +322,8 @@ mod tests {
     const ELEV: &str = "Elevation — name, and the sheet that shows it";
     const LEVEL: &str = "Level — name and floor elevation";
     const BUBBLE: &str = "Detail — detail name, and the sheet that shows it";
-    const WALL: &str = "Wall, floor or roof type — see A604";
-    const ROOM: &str = "Room — name, number and area — see A603";
+    const WALL: &str = "Wall, floor or roof type — see A601";
+    const ROOM: &str = "Room — name, number and area — see A601";
     const GRID: &str = "Grid line — the same name on every plan, section and elevation";
 
     /// `assembly.rs`'s tagged room (a placed plan, edge detail `D1` tagged on its bottom wall) plus
