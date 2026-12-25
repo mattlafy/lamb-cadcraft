@@ -7,6 +7,9 @@
 //!   changed that close it again ([`Pieces`], LAMB T779), and otherwise also to the objects already
 //!   there that do, such as the cutting edge of a TRIM ([`Lazy::close`], LAMB T798), which also cuts
 //!   the islands it runs through ([`Lazy::cut_islands`], LAMB T808);
+//! - an island cut that way and moved clear of the edge, or the edge moved off it: it is an island
+//!   again ([`Lazy::split`], LAMB T818), and one moved back across the edge is cut again
+//!   ([`Lazy::part_islands`]);
 //! - its boundary erased, or no longer closed, with nothing to take its place: it is deleted with it;
 //! - a new hatch (a copy, a paste, an exploded block) without its boundary: it is linked to the
 //!   objects that arrived with it where they trace its loops ([`Pieces::relink`]), and otherwise gets
@@ -248,10 +251,142 @@ impl<'a> Lazy<'a> {
         })
     }
 
-    /// Islands that cross an outer loop [`Lazy::close`] closed (`cut`: their places in `loops`) become
-    /// part of its edge (LAMB T808): hatches fill odd-even, so the part of an island past the edge
-    /// would be filled. All loops stay as they are when one of the outer loops can't be traced.
-    pub(super) fn cut_islands(&self, loops: &mut [Option<HatchLoop>], cut: &[usize]) {
+    /// The outer loop `l` as the outer loop and the islands its objects make now, when they fall into
+    /// separate closed outlines (LAMB T818): an island cut in by [`Lazy::cut_islands`] and moved clear
+    /// of the edge is an island again. `also`: objects the loop is linked to besides its own; `prev`:
+    /// the loop before the command; `trace`: a loop's outline traced again from the objects it lists.
+    ///
+    /// The outer loop is the outline whose objects held the hatch before the command; when the command
+    /// replaced those, the largest one, with another in it. An outline outside it is dropped. `None`
+    /// when the loop is to stay whole: its objects make one outline, more than one of them held the
+    /// hatch (the part two shapes share), or another outline runs round the outer loop.
+    pub(super) fn split(
+        &self,
+        l: &HatchLoop,
+        prev: Option<&HatchLoop>,
+        also: &[Handle],
+        trace: &mut dyn FnMut(&HatchLoop) -> Option<Vec<PolyVertex>>,
+    ) -> Option<(HatchLoop, Vec<HatchLoop>)> {
+        let d = self.after;
+        if !l.outer || l.sources.len() < 2 || !l.sources.iter().any(|s| changed(self.before, d, *s)) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let pool: Vec<Handle> = l.sources.iter().chain(also).copied().filter(|s| exists(d, *s) && seen.insert(*s)).collect();
+        // A region has all its loops at once.
+        let region = |s: &Handle| d.entity(*s).is_some_and(|e| matches!(e.kind, EntityKind::Region(_)));
+        if pool.len() < 2 || pool.len() > MAX_SOURCES || pool.iter().any(region) {
+            return None;
+        }
+        let (gap, pieces) = (gap_tolerance(d), self.get());
+        let c = Curves::of(d, &pool, &[])?;
+        pieces.spend(c.polys.iter().map(Vec::len).sum::<usize>().saturating_mul(100))?;
+        let groups = region::curve_groups(&c.polys, c.snap, gap)?;
+        if groups.len() < 2 {
+            return None;
+        }
+        let mut outlines: Vec<(Vec<Handle>, Vec<Vec2>)> = Vec::new();
+        for g in groups {
+            let polys: Vec<Vec<Vec2>> = g.curves.iter().filter_map(|&k| c.polys.get(k).cloned()).collect();
+            let Some(ring) = region::outline(&polys, c.snap, gap) else { continue };
+            let mut of: Vec<Handle> = g.curves.iter().filter_map(|&k| c.owners.get(k).copied()).collect();
+            of.dedup();
+            // An object with several outlines, such as a block, is no loop of its own.
+            if !of.iter().all(|s| seen.remove(s)) {
+                return None;
+            }
+            outlines.push((of, ring));
+        }
+        if outlines.len() < 2 {
+            return None;
+        }
+
+        let old = &prev.unwrap_or(l).vertices;
+        let q = region::interior_point(&outline_of(old, outline_tol(Bounds2::from_points(outline_of(old, 1e-3)))))?;
+        // Whether the objects were around the hatch; `None` when the command made some of them.
+        let held = |of: &[Handle]| {
+            let c = Curves::of(self.before, of, &[]);
+            let around = c.is_some_and(|c| region::enclosing_loop_edges_gap(&c.polys, q, c.snap, gap).is_some());
+            (around || of.iter().all(|s| self.before.entity(*s).is_some())).then_some(around)
+        };
+        let roles: Vec<Option<bool>> = outlines.iter().map(|(of, _)| held(of)).collect();
+        let mut holders = roles.iter().enumerate().filter(|(_, r)| **r == Some(true)).map(|(i, _)| i);
+        let known = holders.next();
+        if holders.next().is_some() {
+            return None;
+        }
+        let area = |i: &usize| outlines.get(*i).map_or(0.0, |(_, ring)| shoelace(ring).abs());
+        let unknown = || (0..outlines.len()).filter(|i| roles.get(*i) == Some(&None)).max_by(|a, b| area(a).total_cmp(&area(b)));
+        let at = known.or_else(unknown)?;
+        let (of, _) = outlines.remove(at);
+
+        let mut outer = HatchLoop { sources: of, ..l.clone() };
+        outer.vertices = trace(&outer)?;
+        let (outline, eps) = flat(&outer);
+        let mut islands = Vec::new();
+        for (of, ring) in outlines {
+            match pieces.place(&ring, &outline, eps)? {
+                Place::In => {
+                    let mut island = HatchLoop { vertices: Vec::new(), outer: false, boundary_flags: None, sources: of };
+                    island.vertices = trace(&island)?;
+                    islands.push(island);
+                }
+                Place::Out => {}
+                Place::Across | Place::Around => return None,
+            }
+        }
+        if known.is_none() && islands.is_empty() {
+            return None;
+        }
+        // What closes nothing now stays linked: it can after the next edit.
+        outer.sources.extend(pool.iter().filter(|s| seen.contains(*s)));
+        Some((outer, islands))
+    }
+
+    /// The islands of `prev` that the command took out of their outer loop, or that loop off them (LAMB
+    /// T818): those outside it now are dropped from `loops`, and those across its edge are added to
+    /// `cut` for [`Lazy::cut_islands`]. Loops that were not one inside the other before (separate or
+    /// overlapping objects hatched together) are left as they are.
+    pub(super) fn part_islands(&self, prev: &Hatch, loops: &mut [Option<HatchLoop>], cut: &mut Vec<Cut>) {
+        let touched = |l: &HatchLoop| l.sources.iter().any(|s| changed(self.before, self.after, *s));
+        for (at, was) in prev.loops.iter().enumerate().filter(|(_, l)| l.outer && !l.sources.is_empty()) {
+            if cut.iter().any(|c| c.outer == at) {
+                continue;
+            }
+            let Some(outer) = loops.get(at).and_then(Option::as_ref) else { continue };
+            let ((outline, eps), moved) = (flat(outer), touched(was));
+            let mut was_flat = None;
+            let (mut across, mut gone) = (Vec::new(), Vec::new());
+            for (i, old) in prev.loops.iter().enumerate().filter(|(_, l)| !l.outer && !l.sources.is_empty() && (moved || touched(l))) {
+                let Some(island) = loops.get(i).and_then(Option::as_ref) else { continue };
+                let to = match self.get().place(&flat(island).0, &outline, eps) {
+                    None => return,
+                    Some(Place::In | Place::Around) => continue,
+                    Some(Place::Across) => &mut across,
+                    Some(Place::Out) => &mut gone,
+                };
+                let (outline, eps) = was_flat.get_or_insert_with(|| flat(was));
+                match self.get().place(&flat(old).0, outline, *eps) {
+                    None => return,
+                    Some(Place::In) => to.push(i),
+                    Some(_) => {}
+                }
+            }
+            for i in gone {
+                if let Some(l) = loops.get_mut(i) {
+                    *l = None;
+                }
+            }
+            if !across.is_empty() {
+                cut.push(Cut { outer: at, islands: Some(across) });
+            }
+        }
+    }
+
+    /// Islands that cross an outer loop the command closed or moved (`cut`) become part of its edge
+    /// (LAMB T808): hatches fill odd-even, so the part of an island past the edge would be filled. All
+    /// loops stay as they are when one of the outer loops can't be traced.
+    pub(super) fn cut_islands(&self, loops: &mut [Option<HatchLoop>], cut: &[Cut]) {
         let Some((outers, gone)) = self.without_islands(loops, cut) else { return };
         for (i, l) in loops.iter_mut().enumerate() {
             if gone.contains(&i) {
@@ -266,10 +401,10 @@ impl<'a> Lazy<'a> {
     }
 
     /// The outer loops `cut` that islands cross, traced round those, and the places of the islands.
-    fn without_islands(&self, loops: &[Option<HatchLoop>], cut: &[usize]) -> Option<(Vec<(usize, HatchLoop)>, HashSet<usize>)> {
+    fn without_islands(&self, loops: &[Option<HatchLoop>], cut: &[Cut]) -> Option<(Vec<(usize, HatchLoop)>, HashSet<usize>)> {
         let (mut outers, mut gone) = (Vec::new(), HashSet::new());
         let pieces = self.get();
-        for &at in cut {
+        for &Cut { outer: at, islands: ref only } in cut {
             let Some(l) = loops.get(at).and_then(Option::as_ref) else { continue };
             let bounds = Bounds2::from_points(outline_of(&l.vertices, 1e-3));
             let tol = outline_tol(bounds);
@@ -277,7 +412,7 @@ impl<'a> Lazy<'a> {
             let eps = 1e-4 * (1.0 + bounds.width() + bounds.height());
             let (mut islands, mut with) = (Vec::new(), Vec::new());
             for (i, island) in loops.iter().enumerate().filter_map(|(i, l)| l.as_ref().map(|l| (i, l))) {
-                if island.outer || island.sources.is_empty() {
+                if island.outer || island.sources.is_empty() || only.as_ref().is_some_and(|only| !only.contains(&i)) {
                     continue;
                 }
                 let ring = outline_of(&island.vertices, tol);
@@ -457,6 +592,29 @@ impl Open<'_> {
     }
 }
 
+/// An outer loop to cut the islands out of that cross it ([`Lazy::cut_islands`]).
+pub(super) struct Cut {
+    /// Its place among the hatch's loops.
+    pub(super) outer: usize,
+    /// The places of the islands looked at; `None`: all of them.
+    pub(super) islands: Option<Vec<usize>>,
+}
+
+/// Where a closed outline lies to another one.
+enum Place {
+    In,
+    Out,
+    Across,
+    /// Outside it, with the other one inside.
+    Around,
+}
+
+/// The outline of `l`, and how far from it a point still lies on it.
+fn flat(l: &HatchLoop) -> (Vec<Vec2>, f64) {
+    let bounds = Bounds2::from_points(outline_of(&l.vertices, 1e-3));
+    (outline_of(&l.vertices, outline_tol(bounds)), 1e-4 * (1.0 + bounds.width() + bounds.height()))
+}
+
 /// `ring` with its first point again at the end.
 fn closed(ring: &[Vec2]) -> Vec<Vec2> {
     let mut out = ring.to_vec();
@@ -565,6 +723,29 @@ impl Pieces {
     fn spend(&self, n: usize) -> Option<()> {
         self.budget.set(self.budget.get().checked_sub(n)?);
         Some(())
+    }
+
+    /// Where the closed outline `ring` lies to the closed outline `outer`; `None` past the budget.
+    fn place(&self, ring: &[Vec2], outer: &[Vec2], eps: f64) -> Option<Place> {
+        self.spend(ring.len().saturating_add(outer.len()))?;
+        let reach = Bounds2::from_points(ring.iter().copied()).expand(eps);
+        let near = |(&a, &b): (&Vec2, &Vec2)| Bounds2::from_points([a, b]).intersects(&reach);
+        if outer.iter().zip(outer.iter().cycle().skip(1)).any(near) {
+            self.spend(ring.len().saturating_mul(outer.len()).saturating_mul(4))?;
+            if crosses(ring, outer, eps) {
+                return Some(Place::Across);
+            }
+        }
+        // All of it is on one side: any point off the edge tells which.
+        let mids = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a.mid(*b));
+        let off = ring.iter().copied().chain(mids).find(|p| !on_outline(outer, *p, eps));
+        Some(match off {
+            Some(p) if !point_in_polygon(outer, p) => {
+                let around = region::interior_point(outer).is_some_and(|q| point_in_polygon(ring, q));
+                if around { Place::Around } else { Place::Out }
+            }
+            _ => Place::In,
+        })
     }
 
     /// Whether the command added any object.

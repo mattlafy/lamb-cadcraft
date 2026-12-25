@@ -463,7 +463,8 @@ fn follow(
     order.sort_by_key(|&i| !h.loops[i].outer);
     let mut used = HashSet::new();
     let mut out: Vec<Option<HatchLoop>> = vec![None; h.loops.len()];
-    let mut cut: Vec<usize> = Vec::new();
+    let mut cut: Vec<enforce::Cut> = Vec::new();
+    let mut freed: Vec<HatchLoop> = Vec::new();
     for i in order {
         let Some(l) = h.loops.get(i) else { continue };
         if l.sources.is_empty() {
@@ -472,7 +473,33 @@ fn follow(
         }
         let from = if prev.is_some() { before } else { after };
         let prev_l = prev.filter(|p| p.loops.len() == h.loops.len()).and_then(|p| p.loops.get(i));
-        let refilled = refill(from, after, l, prev_l, hatch_changed, &mut used, Trace { transform: matrix_for(l), frozen: &[] });
+        let trace = Trace { transform: matrix_for(l), frozen: &[] };
+        // An island that was cut into the loop's edge and is clear of it now.
+        let split = |also: &[Handle], used: &mut HashSet<(Handle, usize)>| {
+            let mut again = |l: &HatchLoop| match refill(from, after, l, prev_l, hatch_changed, used, trace) {
+                Refill::Loop(vertices) => Some(vertices),
+                Refill::Erased | Refill::Open => None,
+            };
+            prev.and(pieces)?.split(l, prev_l, also, &mut again)
+        };
+        if let Some((outer, islands)) = split(&[], &mut used) {
+            out[i] = Some(outer);
+            freed.extend(islands);
+            continue;
+        }
+        // Undo and Redo bring back the hatch with its objects: a loop that already is where they are
+        // stays. The point it had after the command, carried back by the boxes of the objects, can
+        // miss it when one of them was far away.
+        if hatch_changed
+            && l.outer
+            && l.sources.len() > 1
+            && l.sources.iter().all(|s| exists(after, *s))
+            && on_its_objects(after, l, &[], &mut HashSet::new())
+        {
+            out[i] = Some(l.clone());
+            continue;
+        }
+        let refilled = refill(from, after, l, prev_l, hatch_changed, &mut used, trace);
         // Taken apart, cut or joined: what the command put in its place closes it again. A gap
         // HPGAPTOL would bridge may be where a new piece goes.
         if let Some(pieces) = pieces
@@ -484,16 +511,20 @@ fn follow(
             let within = (!l.outer).then(|| out.iter().flatten().filter(|o| o.outer).map(area).fold(0.0, f64::max)).filter(|a| *a > 0.0);
             let moved = prev_l.filter(|p| p.vertices != l.vertices).map(|p| HatchLoop { vertices: p.vertices.clone(), ..l.clone() });
             if let Some(linked) = std::iter::once(l).chain(&moved).find_map(|l| pieces.get().relink(after, l, within)) {
-                out[i] = Some(linked);
+                let (outer, islands) = split(&linked.sources, &mut used).unwrap_or((linked, Vec::new()));
+                out[i] = Some(outer);
+                freed.extend(islands);
                 continue;
             }
             // Left open, with an object the command didn't touch to close it, such as a cutting edge.
             if matches!(refilled, Refill::Open)
                 && let Some(closed) = std::iter::once(l).chain(&moved).find_map(|l| pieces.close(handle, h, l, within))
             {
-                out[i] = Some(closed);
+                let (outer, islands) = split(&closed.sources, &mut used).unwrap_or((closed, Vec::new()));
+                out[i] = Some(outer);
+                freed.extend(islands);
                 if l.outer {
-                    cut.push(i);
+                    cut.push(enforce::Cut { outer: i, islands: None });
                 }
                 continue;
             }
@@ -510,10 +541,14 @@ fn follow(
         }
     }
     if let Some(pieces) = pieces {
+        if let Some(p) = prev.filter(|p| p.loops.len() == h.loops.len()) {
+            pieces.part_islands(p, &mut out, &mut cut);
+        }
+        out.extend(freed.into_iter().map(Some));
         pieces.cut_islands(&mut out, &cut);
     }
     let mut loops: Vec<HatchLoop> = out.into_iter().flatten().collect();
-    if !cut.is_empty() {
+    if cut.iter().any(|c| c.islands.is_none()) {
         // An island in the part that was cut off is no island of what is left.
         let outers: Vec<Vec<Vec2>> = loops.iter().filter(|l| l.outer).map(|l| outline_of(&l.vertices, 1e-3)).collect();
         loops.retain(|l| l.outer || outline_of(&l.vertices, 1e-3).iter().any(|p| outers.iter().any(|o| point_in_polygon(o, *p))));
