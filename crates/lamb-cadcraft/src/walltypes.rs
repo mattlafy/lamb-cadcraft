@@ -229,7 +229,7 @@ impl WallTag {
 /// A run shorter than this (× [`k`] of its view's scale) gets no tag.
 pub const MIN_TAGGED_RUN_MM: f64 = 1500.0;
 
-fn run_length(run: &WallRun) -> f64 {
+pub(crate) fn run_length(run: &WallRun) -> f64 {
     match run.centreline {
         RunCurve::Line { from, to } => (to.x - from.x).hypot(to.y - from.y),
         RunCurve::Arc { radius, sweep, .. } => (radius * sweep).abs(),

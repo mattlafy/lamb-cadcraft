@@ -22,6 +22,8 @@
 //! carries it run to run through every two-arm junction and opening bridge (stopping at T/X
 //! junctions and free ends), each run taking the nearest tag by hops (ties: the earlier tag). The
 //! result is written into `RunSides::open_outside_left`, which `outside_on_left` reads first.
+//! In a plan, [`apply_partition_sides`] (LAMB T845) then gives every partition still undecided a side
+//! to lay its detail from: a wall between two rooms has no outside of its own.
 //! In a placed section, [`apply_outermost_sides`] (LAMB T826) then gives an exterior wall still
 //! undecided the side it is outermost on at its height, so the storeys no tag's side reaches are framed.
 //! OUTSIDEPOINT stays typed-only for courtyards and saved projects; it is off the Details menu.
@@ -34,13 +36,14 @@ use cadcraft_render::{DisplayList, Kind, Options};
 use lamb_core::derivation::projection::vertical_local_to_uz;
 use lamb_core::derivation::read::{ProjectRead, ViewKind};
 use lamb_core::derivation::wall_junctions::{RunEnd, WallGraph};
-use lamb_core::derivation::wall_spaces::{RunSides, SideKind, SideParams, WallSides, outside_on_left, wall_sides};
+use lamb_core::derivation::wall_spaces::{RunSides, SideKind, SideParams, WallSides, outside_on_left, space_contains, wall_sides};
 use lamb_core::derivation::walls::{RunCurve, WallRun, WallRunParams};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::Id;
 use serde_json::{Value, json};
 
+use crate::assembly::run_midpoint;
 use crate::commands::{other, point_param};
 use crate::detailtags::{attach_run, edited_wall_view, exterior_layer_ids, graph_and_sides, tags_in};
 use crate::overlays::{push, view_id};
@@ -249,6 +252,85 @@ pub(crate) fn apply_tag_sides(d: &Drawing, view: Id, graph: &WallGraph, sides: &
         if let (Some(left), Some(rs)) = (side, sides.runs.get_mut(r)) {
             rs.open_outside_left = Some(left);
         }
+    }
+}
+
+/// Whether an undecided partition's side is the left of its travel when no tag's side reaches it: the
+/// side toward lower x, or toward lower y for a wall along x; an arc's convex side. The wall's place
+/// decides it, never the way it was drawn.
+fn default_side(c: &RunCurve) -> bool {
+    match *c {
+        RunCurve::Line { from, to } => {
+            let (dx, dy) = (to.x - from.x, to.y - from.y);
+            // The left of travel is (-dy, dx).
+            if dy.abs().atan2(dx.abs()) <= TOLERANCE.angle_deg.to_radians() { dx < 0.0 } else { dy > 0.0 }
+        }
+        RunCurve::Arc { sweep, .. } => sweep < 0.0,
+    }
+}
+
+/// Whether run `i` is a partition: on no exterior layer, with an enclosed space on both sides — or, joined to
+/// no wall of the building or closing nothing (its line stops at an uncut wall face, a nib, a screen),
+/// standing in one.
+pub(crate) fn is_partition(p: &DrawingProject<'_>, graph: &WallGraph, sides: &WallSides, i: usize) -> bool {
+    let (Some(run), Some(s)) = (graph.runs.get(i), sides.runs.get(i)) else { return false };
+    let enclosed = match (s.left, s.right) {
+        (SideKind::Space(_), SideKind::Space(_)) => true,
+        (SideKind::Outside, SideKind::Outside) => sides.spaces.iter().any(|sp| space_contains(sp, run_midpoint(run))),
+        _ => false,
+    };
+    enclosed && faces_on(p, run, &exterior_layer_ids(p)) == 0
+}
+
+/// In a plan, a side for each partition ([`is_partition`]) still undecided, so its class's detail has a
+/// face to be laid from (LAMB T845). A side already given to a partition carries to the others along
+/// [`chain_links`] and straight on through a T or X junction, so one wall keeps one face; every chain left over takes [`default_side`] at its
+/// leftmost, then lowest, run. A tag on a partition still sets its side, and its flip inverts it.
+pub(crate) fn apply_partition_sides(p: &DrawingProject<'_>, view: Id, graph: &WallGraph, sides: &mut WallSides) {
+    if !p.view(view).is_some_and(|v| v.kind == ViewKind::Plan) {
+        return;
+    }
+    let partition: Vec<bool> = (0..graph.runs.len()).map(|i| is_partition(p, graph, sides, i)).collect();
+    for (r, inside) in sides.runs.iter_mut().zip(&partition) {
+        // One standing free in a room has `Outside` on both sides; it is of the partitions' class all the same.
+        r.exterior &= !inside;
+    }
+    let mut links = chain_links(graph);
+    for j in graph.junctions.iter().filter(|j| j.arms.len() > 2) {
+        for (i, a) in j.arms.iter().enumerate() {
+            for b in &j.arms[i + 1..] {
+                let turn = (a.direction_deg - b.direction_deg).rem_euclid(360.0);
+                if (turn - 180.0).abs() <= TOLERANCE.angle_deg
+                    && let Ok([la, lb]) = links.get_disjoint_mut([a.run, b.run])
+                {
+                    la.push((b.run, a.end == b.end));
+                    lb.push((a.run, a.end == b.end));
+                }
+            }
+        }
+    }
+    let mut seeds: Vec<usize> = (0..graph.runs.len()).filter(|&i| partition[i]).collect();
+    seeds.sort_by(|&a, &b| {
+        let (a, b) = (run_midpoint(&graph.runs[a]), run_midpoint(&graph.runs[b]));
+        a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y))
+    });
+    // The runs a tag decided go first, all at once; then one chain after another.
+    let mut queue: std::collections::VecDeque<usize> =
+        seeds.iter().copied().filter(|&i| sides.runs.get(i).is_some_and(|r| r.open_outside_left.is_some())).collect();
+    let mut seeds = seeds.into_iter();
+    loop {
+        while let Some(r) = queue.pop_front() {
+            let Some(left) = sides.runs.get(r).and_then(|s| s.open_outside_left) else { continue };
+            for &(n, swap) in &links[r] {
+                if let Some(rs) = sides.runs.get_mut(n).filter(|rs| partition[n] && rs.open_outside_left.is_none()) {
+                    rs.open_outside_left = Some(left != swap);
+                    queue.push_back(n);
+                }
+            }
+        }
+        let Some(i) = seeds.find(|&i| sides.runs.get(i).is_some_and(|r| r.open_outside_left.is_none())) else { return };
+        sides.runs[i].open_outside_left = Some(default_side(&graph.runs[i].centreline));
+        queue.push_back(i);
     }
 }
 

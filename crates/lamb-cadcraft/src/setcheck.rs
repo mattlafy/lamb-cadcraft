@@ -15,8 +15,10 @@
 //!    table with nothing left to list as it was, so that is no finding;
 //! 5. `roomSpace`: a room in no closed space; `roomNumber`: rooms sharing a number; `openingSize`: an
 //!    opening on a sheeted plan with no height or sill, and why ([`schedule::unread`], LAMB T831);
-//! 6. `proposedLines`: a sheeted view's unaccepted AI lines;
-//! 7. `titleStrip`: the empty ones among project name, address, drawn by and date.
+//! 6. `unframed`: the walls of a placed plan with an edge tag that no detail is laid on, a line for each
+//!    width and reason, a wall counted in pieces between its junctions and openings (LAMB T845);
+//! 7. `proposedLines`: a sheeted view's unaccepted AI lines;
+//! 8. `titleStrip`: the empty ones among project name, address, drawn by and date.
 //!
 //! More than [`MAX_LINES`] of one kind on one sheet (or in one view on no sheet) are one line with
 //! their count. What RESOLVE lists is only counted, in a last line.
@@ -25,19 +27,24 @@ use std::collections::HashMap;
 
 use cadcraft_doc::{Drawing, EntityKind, Table};
 use cadcraft_engine::{Result, Session};
+use lamb_core::derivation::detail_tags::{RunClass, RunDetail, run_classes};
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
+use lamb_core::derivation::walls::WallRun;
 use lamb_core::geometry::Point2;
 use lamb_core::model::{AnyView, Id};
 use serde_json::{Value, json};
 
 use crate::annotations::is_elevation;
+use crate::assembly::assembly_lines;
 use crate::commands::other;
-use crate::detailtags::tags_in;
+use crate::detailtags::{graph_and_sides, resolve_view_details, tags_in};
+use crate::outside::is_partition;
 use crate::project::DrawingProject;
 use crate::schema::{LambDocument, read_document, read_entity_data, view_block_name};
 use crate::sheets::{is_enlarged, numbered_viewports, sheet_refs, view_drawn, view_placed};
 use crate::sheetset::{LIST_SHEET, LIST_TITLE, list_table, proposed_by_view, set_sheets};
 use crate::titleblock::{NOTES_TITLE, frame_of, notes_table};
+use crate::walltypes::run_length;
 use crate::{bom, detailsheets, floorareas, longtable, rooms, schedule, walltypes};
 
 /// The most findings of one kind on one sheet or view that get a line each.
@@ -74,6 +81,16 @@ fn listed(names: &[&str]) -> String {
         [one] => (*one).to_owned(),
         [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
+}
+
+/// Whether `run` is the space between two walls, a closet or a narrow passage no wider than a wall may
+/// be: each of its faces is also a face of a thinner run of `runs`.
+fn between_walls(run: &WallRun, runs: &[WallRun]) -> bool {
+    run.faces.iter().all(|f| {
+        runs.iter().any(|o| {
+            o.width < run.width && o.faces.iter().any(|g| g.from.entity_id == f.from.entity_id && g.from.segment_index == f.from.segment_index)
+        })
+    })
 }
 
 /// What the checks share.
@@ -321,6 +338,57 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The walls no detail is laid on, in each placed plan that has an edge tag.
+    fn unframed(&mut self, p: &DrawingProject<'_>) -> Result<()> {
+        let mut plans: Vec<(usize, Option<String>, Id)> = Vec::new();
+        for v in &self.doc.views {
+            let AnyView::Plan(plan) = v else { continue };
+            if plan.placement.is_some() && tags_in(self.d, plan.id).map_err(other)?.iter().any(|(_, _, t)| !t.corner) {
+                let sheet = self.sheet_of(plan.id);
+                plans.push((self.tab(sheet.as_deref()), sheet, plan.id));
+            }
+        }
+        plans.sort_by_key(|(tab, ..)| *tab); // stable: document order on a sheet
+        for (_, sheet, plan) in plans {
+            let (graph, sides) = graph_and_sides(p, plan);
+            let classes = run_classes(&graph, &sides);
+            let (details, _) = resolve_view_details(self.d, plan).map_err(other)?;
+            let tagged: Vec<RunClass> =
+                classes.iter().zip(&details).filter(|(_, r)| matches!(r, RunDetail::Tagged(_) | RunDetail::Conflict)).map(|(c, _)| *c).collect();
+            // (class, partition, reason, pieces, mm), in graph order.
+            let mut groups: Vec<(RunClass, bool, String, usize, f64)> = Vec::new();
+            for r in assembly_lines(self.d, plan).map_err(other)? {
+                let (Some(why), Some(class), Some(run)) = (r.skipped, classes.get(r.run), graph.runs.get(r.run)) else { continue };
+                if between_walls(run, &graph.runs) {
+                    continue;
+                }
+                let why = match details.get(r.run) {
+                    Some(RunDetail::Untyped) if tagged.contains(class) => {
+                        format!("the details tagged for a {} wall differ and none reaches it alone", class.width_mm)
+                    }
+                    Some(RunDetail::Untyped) => format!("no detail is tagged for a {} wall", class.width_mm),
+                    Some(RunDetail::Conflict) => "different details are tagged on one wall".to_owned(),
+                    _ => why,
+                };
+                let (inside, mm) = (is_partition(p, &graph, &sides, r.run), run_length(run));
+                match groups.iter_mut().find(|(c, i, w, ..)| c == class && *i == inside && *w == why) {
+                    Some((_, _, _, n, sum)) => {
+                        *n += 1;
+                        *sum += mm;
+                    }
+                    None => groups.push((*class, inside, why, 1, mm)),
+                }
+            }
+            for (_, inside, why, n, mm) in groups {
+                let what = if inside { "partition" } else { "exterior wall" };
+                let (s, have) = if n == 1 { ("", "has") } else { ("s", "have") };
+                let text = format!("{}: {n} {what}{s} ({:.1} m) {have} no framing: {why}", self.name(plan), mm / 1000.0);
+                self.add("unframed", sheet.clone(), Some(plan), text, "kinds of wall have no framing");
+            }
+        }
+        Ok(())
+    }
+
     fn proposed(&mut self) -> Result<()> {
         for (sheet, view, n) in proposed_by_view(self.d)? {
             if n > 0 {
@@ -382,6 +450,7 @@ pub(crate) fn findings(d: &Drawing) -> Result<Vec<Finding>> {
     c.tables(&openings)?;
     c.rooms();
     c.openings(&p, &openings);
+    c.unframed(&p)?;
     c.proposed()?;
     c.title_strip();
     let found = std::mem::take(&mut c.found);
@@ -507,7 +576,8 @@ mod tests {
         s.execute("sheetset", &json!({}))?;
         // The tag assembles the walls, so Review Issues has the undetailed ones.
         let r = s.execute("setcheck", &json!({}))?;
-        assert_eq!(r["findings"], json!([]), "{r}");
+        let text = "Ground Floor: 5 exterior walls (15.4 m) have no framing: detail has no reference line";
+        assert_eq!(r["findings"], json!([{ "kind": "unframed", "sheet": "A101", "viewId": plan.0, "text": text }]), "{r}");
         Ok(())
     }
 
@@ -721,6 +791,30 @@ mod tests {
         section_through(&mut s, plan, &[], 3000.0)?;
         s.execute("sheetset", &json!({}))?;
         assert_eq!(of(&mut s, "openingSize")?, one(Some("A101"), Some(plan), "A101: window W01 in Ground Floor has no height or sill"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wall_with_no_framing_is_named_once_the_plan_has_an_edge_tag() -> R {
+        let (mut s, plan) = crate::assembly::tests::partitions(false)?;
+        let level =
+            s.execute("level", &json!({ "mode": "create", "name": "Level 1", "floorElevationMm": 0 }))?["levelId"].as_u64().ok_or("no level")?;
+        let t = lamb_core::geometry::IDENTITY_TRANSFORM;
+        s.execute("placeview", &json!({ "viewId": plan.0, "kind": "plan", "levelId": level, "cutElevation": 1200, "transform": t }))?;
+        assert_eq!(of(&mut s, "unframed")?, vec![], "every wall framed, and the exterior ones 200 wide have D1");
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.current", &json!({ "name": "WALL-INT" }))?;
+        // A 90 mm partition across the right-hand lower room, 800 mm from the outside wall: that gap is no wall.
+        for y in [1000.0, 1090.0] {
+            s.execute("line", &json!({ "points": [[3100.0, y], [4800.0, y]] }))?;
+        }
+        let text = "Ground: 1 partition (1.7 m) has no framing: no detail is tagged for a 90 wall";
+        assert_eq!(of(&mut s, "unframed")?, one(None, Some(plan), text));
+        // With no edge tag there is no framing plan to be missing from.
+        for (h, _, _) in tags_in(s.doc()?, plan)? {
+            s.execute("erase", &json!({ "handles": [h.hex()] }))?;
+        }
+        assert_eq!(of(&mut s, "unframed")?, vec![]);
         Ok(())
     }
 
