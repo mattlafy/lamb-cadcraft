@@ -1211,17 +1211,17 @@ fn enforce_cuts_an_island_at_the_edge() {
     assert_linked(&s, &h, 48.0, &[3], "the island moved up");
     assert!(outline(&hatch(&s, &h).loops[0]).iter().any(|p| p.dist(Vec2::new(4.0, 7.0)) < 1e-6));
     undone(&mut s, &trimmed, "the island moved up");
-    // Clear of the line, away from the inside point: the trace is the outline without a hole.
+    // Clear of the line, away from the inside point: an island again.
     s.execute("move", &json!({ "handles": [is[0]], "delta": [-3, -3] })).unwrap();
-    assert_linked(&s, &h, 50.0, &[3], "the island moved clear");
+    assert_linked(&s, &h, 46.0, &[2, 1], "the island moved clear");
     let b = bounds(&hatch(&s, &h));
     assert!(b.min.x > -1e-6 && b.max.x < 5.0 + 1e-6);
     // UNDO traces the loop again too, which can start it at another corner.
     s.execute("u", &json!({})).unwrap();
     assert_linked(&s, &h, 48.0, &[3], "the move clear undone");
-    // Around the inside point, the trace is the island itself.
+    // Around the inside point, the same.
     s.execute("move", &json!({ "handles": [is[0]], "delta": [-3, -1] })).unwrap();
-    assert_linked(&s, &h, 4.0, &[3], "the island moved round the inside point");
+    assert_linked(&s, &h, 46.0, &[2, 1], "the island moved round the inside point");
     s.execute("u", &json!({})).unwrap();
     assert_linked(&s, &h, 48.0, &[3], "that move undone");
     undone(&mut s, &before, "trim through the island");
@@ -1233,6 +1233,97 @@ fn enforce_cuts_an_island_at_the_edge() {
     let now = hatch(&s, &h);
     assert!(!now.associative);
     assert!(now.loops.iter().zip(&was).all(|(a, b)| a.vertices == b.vertices) && now.loops.len() == 2);
+}
+
+#[test]
+fn enforce_frees_an_island_each_time_it_is_clear_of_the_edge() {
+    let (mut s, r, is, h, e) = cut_through(&[[[4.0, 4.0], [6.0, 6.0]]], [5.0, -5.0], [5.0, 15.0]);
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    let linked = |s: &Session, what: &str| {
+        assert_linked(s, &h, 46.0, &[2, 1], what);
+        assert_eq!((lists(s, &h, 0), lists(s, &h, 1)), (sorted(&[&r, &e]), vec![is[0].clone()]), "{what}");
+    };
+    // The second time onto the inside point.
+    for (out, back) in [([-3, -3], [3, 3]), ([-3, -1], [3, 1])] {
+        let cut = model(&s);
+        s.execute("move", &json!({ "handles": [is[0]], "delta": out })).unwrap();
+        linked(&s, "clear");
+        undone(&mut s, &cut, "clear");
+        s.execute("move", &json!({ "handles": [is[0]], "delta": out })).unwrap();
+        let clear = model(&s);
+        s.execute("move", &json!({ "handles": [is[0]], "delta": back })).unwrap();
+        assert_linked(&s, &h, 48.0, &[3], "back through the edge");
+        undone(&mut s, &clear, "back through the edge");
+        s.execute("move", &json!({ "handles": [is[0]], "delta": back })).unwrap();
+        assert_linked(&s, &h, 48.0, &[3], "back through the edge again");
+    }
+    // Wholly outside, from the edge and from within.
+    let cut = model(&s);
+    s.execute("move", &json!({ "handles": [is[0]], "delta": [40, 30] })).unwrap();
+    assert_linked(&s, &h, 50.0, &[2], "outside");
+    undone(&mut s, &cut, "outside");
+    s.execute("move", &json!({ "handles": [is[0]], "delta": [-3, -3] })).unwrap();
+    s.execute("move", &json!({ "handles": [is[0]], "delta": [40, 30] })).unwrap();
+    assert_linked(&s, &h, 50.0, &[2], "outside from within");
+}
+
+#[test]
+fn enforce_frees_an_island_when_the_edge_moves_off_it() {
+    let (mut s, r, is, h, e) = cut_through(&[[[4.0, 4.0], [6.0, 6.0]]], [5.0, -5.0], [5.0, 15.0]);
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    for _ in 0..2 {
+        let cut = model(&s);
+        // The line and the ends of the outline, not the island.
+        s.execute("stretch", &json!({ "window": [[4.5, -6], [5.5, 16]], "delta": [3, 0] })).unwrap();
+        assert_linked(&s, &h, 76.0, &[2, 1], "the edge moved off");
+        assert_eq!((lists(&s, &h, 0), lists(&s, &h, 1)), (sorted(&[&r, &e]), vec![is[0].clone()]));
+        undone(&mut s, &cut, "the edge moved off");
+        s.execute("stretch", &json!({ "window": [[4.5, -6], [5.5, 16]], "delta": [3, 0] })).unwrap();
+        s.execute("stretch", &json!({ "window": [[7.5, -6], [8.5, 16]], "delta": [-3, 0] })).unwrap();
+        assert_linked(&s, &h, 48.0, &[3], "the edge moved back");
+    }
+}
+
+#[test]
+fn enforce_frees_one_island_of_two() {
+    let at = [[[4.0, 1.0], [6.0, 3.0]], [[4.0, 6.0], [6.0, 8.0]]];
+    let (mut s, r, is, h, e) = cut_through(&at, [5.0, -5.0], [5.0, 15.0]);
+    s.execute("trim", &json!({ "handle": r, "pick": [10, 5], "edges": [e] })).unwrap();
+    assert_linked(&s, &h, 46.0, &[4], "trim");
+    let cut = model(&s);
+    s.execute("move", &json!({ "handles": [is[1]], "delta": [-3, 0] })).unwrap();
+    assert_linked(&s, &h, 44.0, &[3, 1], "one moved clear");
+    assert_eq!((lists(&s, &h, 0), lists(&s, &h, 1)), (sorted(&[&r, &e, &is[0]]), vec![is[1].clone()]));
+    undone(&mut s, &cut, "one moved clear");
+    s.execute("setvar", &json!({ "name": "HATCHENFORCE", "value": 0 })).unwrap();
+    s.execute("move", &json!({ "handles": [is[1]], "delta": [-3, 0] })).unwrap();
+    assert_linked(&s, &h, 48.0, &[4], "off");
+}
+
+#[test]
+fn enforce_leaves_loops_that_were_not_one_inside_the_other() {
+    // Two separate rectangles and one across the first, hatched together, then all moved about.
+    let mut s = enforced();
+    let r = rect(&mut s, [0.0, 0.0], [10.0, 10.0]);
+    let far = rect(&mut s, [20.0, 0.0], [30.0, 10.0]);
+    let across = rect(&mut s, [8.0, 2.0], [12.0, 4.0]);
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r.clone(), far.clone(), across] })).unwrap());
+    let n = |s: &Session| hatch(s, &h).loops.iter().map(|l| l.sources.len()).collect::<Vec<_>>();
+    s.execute("move", &json!({ "handles": [far], "delta": [5, 0] })).unwrap();
+    assert_eq!(n(&s), [1, 1, 1]);
+    s.execute("move", &json!({ "handles": [r], "delta": [0, 1] })).unwrap();
+    assert_eq!(n(&s), [1, 1, 1]);
+}
+
+#[test]
+fn enforce_does_not_split_the_part_two_circles_share() {
+    let mut s = enforced();
+    s.execute("circle", &json!({ "center": [0, 0], "radius": 10 })).unwrap();
+    let c = handle(&s.execute("circle", &json!({ "center": [10, 0], "radius": 4 })).unwrap());
+    let h = handle(&s.execute("hatch", &json!({ "points": [[8, 0]] })).unwrap());
+    assert_eq!(hatch(&s, &h).loops.iter().map(|l| l.sources.len()).collect::<Vec<_>>(), [2]);
+    s.execute("move", &json!({ "handles": [c], "delta": [-8, 0] })).unwrap();
+    assert_eq!(hatch(&s, &h).loops.iter().map(|l| l.sources.len()).collect::<Vec<_>>(), [2]);
 }
 
 #[test]
