@@ -61,6 +61,10 @@
 //! The long line of a section's cut symbol is drawn in pieces, broken round the room tags, detail bubbles and
 //! drawn texts it would cross ([`broken_line`], LAMB T836); every mark is placed clear of the whole line.
 //!
+//! In a section or elevation (LAMB T837) the view block, level lines, dimensions, grids, opening marks and
+//! enlarged areas' boxes stay where they are ([`Standing`]); each height and slope mark takes the clear side of its line,
+//! a wall type tag one of them would meet moves along its run, and each room name takes the first clear place in its room.
+//!
 //! The annotation is the same size on paper at any scale (LAMB T644): every length here is its value
 //! at 1:50 and is multiplied by [`k`]`(`[`view_scale`]`)`, and a floor-to-floor dimension carries
 //! that scale as its DIMSCALE override, in the drawing's current dimension style
@@ -483,12 +487,49 @@ pub(crate) fn wall_tag_symbol(centre: Vec3, mark: &str, height: f64) -> Vec<Item
     out
 }
 
-/// `view`'s wall type tags, each [`MARK_OFFSET_MM`] × `f` inside its run's inner face.
-fn tag_items(tags: &[WallTag], view: Id, f: f64) -> impl Iterator<Item = Item> + '_ {
-    tags.iter().filter(move |t| t.plan == view).flat_map(move |t| {
-        let off = t.half_width + MARK_OFFSET_MM * f;
-        wall_tag_symbol(v(t.at.x + t.inward.x * off, t.at.y + t.inward.y * off), &t.mark, CUT_TEXT_MM * f)
-    })
+/// Wall type tag `t` with its middle `off` from its run's centreline, `along` the run from its midpoint; `None`
+/// past the run's ends.
+fn tag_at(t: &WallTag, off: f64, along: f64, f: f64) -> Option<Vec<Item>> {
+    let (p, inward) = t.along(along)?;
+    Some(wall_tag_symbol(v(p.x + inward.x * off, p.y + inward.y * off), &t.mark, CUT_TEXT_MM * f))
+}
+
+/// What a wall type tag covers: the whole of its hexagon.
+fn tag_shape(font: &TextFont, symbol: &[Item]) -> Shape {
+    let bounds = symbol.iter().fold(Bounds2::EMPTY, |b, i| b.union(&item_bounds(font, i)));
+    Shape { boxes: Turned::upright(&bounds).into_iter().collect(), lines: Vec::new() }
+}
+
+/// Wall type tag `t` in the first of its places clear of `taken`: [`MARK_OFFSET_MM`] × `f` inside its run's inner
+/// face at the middle, then along the run either way, then the same outside.
+fn place_tag(font: &TextFont, t: &WallTag, f: f64, taken: &Taken) -> Option<Vec<Item>> {
+    let off = t.half_width + MARK_OFFSET_MM * f;
+    let places = [off, -off]
+        .into_iter()
+        .flat_map(|off| steps_either_way(TAG_STEP_MM * f, TAG_REACH_MM * f).map(move |s| (off, s)))
+        .filter_map(|(off, s)| tag_at(t, off, s, f))
+        .map(|symbol| {
+            let shape = tag_shape(font, &symbol);
+            (symbol, shape)
+        });
+    first_clear(taken, CLEAR_MM * f, places).map(|(symbol, _)| symbol)
+}
+
+/// Puts `view`'s wall type tags among its annotation items: each at the middle of its run, or when one of the
+/// height and slope `marks` is in the way there, where [`place_tag`] finds.
+fn place_section_tags(tags: &[WallTag], view: Id, f: f64, marks: &Shape, standing: &mut Standing<'_>) {
+    let mut in_marks = Taken::default();
+    in_marks.add(marks);
+    for t in tags.iter().filter(|t| t.plan == view) {
+        let Some(middle) = tag_at(t, t.half_width + MARK_OFFSET_MM * f, 0.0, f) else { continue };
+        let symbol = if in_marks.met(&tag_shape(&standing.font, &middle), CLEAR_MM * f, 1) == 0 {
+            middle
+        } else {
+            let font = standing.font.clone();
+            place_tag(&font, t, f, &standing.gathered().1).unwrap_or(middle)
+        };
+        standing.add(symbol);
+    }
 }
 
 /// A room tag: `name`, `number` and `area` centred on `at`, 0.35 × `height` apart.
@@ -593,6 +634,31 @@ fn wanted(
     let Some(view) = dp.view(id).filter(|v| v.placement.is_some()) else { return Ok(Vec::new()) };
     let scale = view_scale(d, dp.document(), id);
     if view.kind == ViewKind::Vertical {
+        let mut standing = Standing::new(dp, id, scale, elevation)?;
+        let before = standing.items.len();
+        crate::heightmarks::place(dp, id, scale, &mut standing);
+        let marks = shape_of(&standing.font, standing.items.get(before..).unwrap_or_default());
+        place_section_tags(tags, id, k(scale), &marks, &mut standing);
+        crate::sectionrooms::place(dp, id, scale, rooms, sides, &mut standing);
+        return Ok(standing.items);
+    }
+    plan_items(dp, id, sheet_of, marks, rooms, tags)
+}
+
+/// A section's or elevation's annotation as it is made: the level lines, opening marks, dimensions, grids and
+/// enlarged areas' boxes, which stand where they are, then each mark placed clear of what is there.
+pub(crate) struct Standing<'a> {
+    d: &'a Drawing,
+    id: Id,
+    pub(crate) font: TextFont,
+    pub(crate) items: Vec<Item>,
+    /// What is drawn in the view, and all that is taken: gathered when the first mark asks.
+    gathered: Option<(Shape, Taken)>,
+}
+
+impl<'a> Standing<'a> {
+    pub(crate) fn new(dp: &'a DrawingProject, id: Id, scale: f64, elevation: &[ElevationMark]) -> Result<Standing<'a>, String> {
+        let d = dp.drawing();
         let mut out = level_lines(d, dp, id, scale);
         let height = CUT_TEXT_MM * k(scale);
         out.extend(elevation.iter().filter(|m| m.view == id).map(|m| Item::Text(v(m.at.x, m.at.y), m.mark.clone(), height)));
@@ -612,12 +678,33 @@ fn wanted(
         }
         out.extend(grid_items(d, dp, id, true, false, k(scale))?);
         out.extend(enlarged_boxes(d, id, scale));
-        out.extend(crate::heightmarks::items(d, dp, id, scale));
-        out.extend(tag_items(tags, id, k(scale)));
-        out.extend(crate::sectionrooms::items(dp, id, scale, rooms, sides));
-        return Ok(out);
+        Ok(Standing { d, id, font: text_font(d), items: out, gathered: None })
     }
-    plan_items(dp, id, sheet_of, marks, rooms, tags)
+
+    /// What is drawn in the view, and everything a mark keeps clear of.
+    pub(crate) fn gathered(&mut self) -> &(Shape, Taken) {
+        self.gathered.get_or_insert_with(|| {
+            let (drawn, _) = drawn_shape(self.d, &view_block_name(self.id));
+            let mut taken = Taken::default();
+            taken.add(&drawn);
+            taken.add(&shape_of(&self.font, &self.items));
+            let style = current_dim_style(self.d);
+            for i in self.items.iter().filter(|i| matches!(i, Item::Dim(..))) {
+                if let EntityKind::Dimension(dm) = entity_in(i, &style) {
+                    taken.add(&dim_shape(&dimension_in(self.d, &dm)));
+                }
+            }
+            (drawn, taken)
+        })
+    }
+
+    /// Adds a mark's `items`; the marks after it keep clear of them.
+    pub(crate) fn add(&mut self, items: Vec<Item>) {
+        if let Some((_, taken)) = &mut self.gathered {
+            taken.add(&shape_of(&self.font, &items));
+        }
+        self.items.extend(items);
+    }
 }
 
 /// What view `id`'s framing sheet adds to its assembly block: nothing without one or for a view not placed.
@@ -748,21 +835,9 @@ fn plan_items(
 
     let mut tag_symbols = Vec::new();
     for t in tags.iter().filter(|t| t.plan == plan) {
-        let off = t.half_width + MARK_OFFSET_MM * f;
-        let symbol = |at: Vec2| wall_tag_symbol(at.to3(0.0), &t.mark, height);
-        // The mark keeps clear with the whole of its hexagon.
-        let bounds = symbol(Vec2::ZERO).iter().fold(Bounds2::EMPTY, |b, i| b.union(&item_bounds(&font, i)));
-        let shape = Shape { boxes: Turned::upright(&bounds).into_iter().collect(), lines: Vec::new() };
-        let places = [off, -off].into_iter().flat_map(|off| steps_either_way(TAG_STEP_MM * f, TAG_REACH_MM * f).map(move |s| (off, s))).filter_map(
-            |(off, s)| {
-                let (p, inward) = t.along(s)?;
-                let at = Vec2::new(p.x + inward.x * off, p.y + inward.y * off);
-                Some((at, shape.moved(at)))
-            },
-        );
-        if let Some((at, shape)) = first_clear(&taken, gap, places) {
-            taken.add(&shape);
-            tag_symbols.extend(symbol(at));
+        if let Some(symbol) = place_tag(&font, t, f, &taken) {
+            taken.add(&tag_shape(&font, &symbol));
+            tag_symbols.extend(symbol);
         }
     }
 
@@ -823,13 +898,13 @@ fn broken_line(from: Vec3, to: Vec3, stops: &Stops, f: f64) -> Vec<Item> {
 }
 
 /// `0`, then `step` one way and the other, `2 * step` one way and the other, no further than `reach`.
-fn steps_either_way(step: f64, reach: f64) -> impl Iterator<Item = f64> {
+pub(crate) fn steps_either_way(step: f64, reach: f64) -> impl Iterator<Item = f64> {
     let n = if step > 0.0 { (reach / step + 1e-9).floor().max(0.0) as i32 } else { 0 };
     std::iter::once(0.0).chain((1..=n).flat_map(move |i| [f64::from(i) * step, f64::from(-i) * step]))
 }
 
 /// What `items` cover, a dimension left out: a box per text and circle, and the lines.
-fn shape_of(font: &TextFont, items: &[Item]) -> Shape {
+pub(crate) fn shape_of(font: &TextFont, items: &[Item]) -> Shape {
     let mut out = Shape::default();
     for i in items {
         match i {
@@ -3749,6 +3824,76 @@ pub(crate) mod tests {
         let mut with = d.clone();
         crate::sheets::create_sheet(&mut with, "S1", &[], &[sec])?;
         assert!(framing_whole(&with, sec)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sections_room_names_and_slope_marks_stand_clear_of_its_tags_and_grids() -> R {
+        let (mut s, plan, _, sec) = crate::sectionrooms::tests::house()?;
+        // A grid across the roof's figures, and a floor detail's bubble over the middle of Study.
+        datum_line(&mut s, plan, [1000.0, -500.0], [1000.0, 4500.0])?;
+        let floor = s.execute("newdetail", &json!({ "name": "F1 Floor", "cutDirection": "vertical" }))?["viewId"].as_u64().ok_or("no id")?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        s.execute("layer.current", &json!({ "name": "0" }))?;
+        s.execute("line", &json!({ "points": [[800, 6000], [5000, 8100]] }))?;
+        s.execute("line", &json!({ "points": [[1000, 0], [1000, 6000]] }))?;
+        s.execute("layer.current", &json!({ "name": "WALL-EXT" }))?;
+        for y in [2700, 3000] {
+            s.execute("line", &json!({ "points": [[1100, y], [8900, y]] }))?;
+        }
+        let hs: Vec<String> = s.doc()?.block(&view_block_name(sec)).ok_or("no block")?.entities.iter().map(|e| e.handle.hex()).collect();
+        s.execute("setrole", &json!({ "handles": hs, "role": "cut" }))?;
+        let study = |s: &Session| -> T<Vec<(f64, f64)>> {
+            Ok(texts_at(s, sec)?.into_iter().filter(|t| t.0 == "Study" || t.0 == "202").map(|t| (t.1, t.2)).collect())
+        };
+        let before = study(&s)?;
+        assert_eq!(before.len(), 2);
+        s.execute("heightmark", &json!({ "at": { "x": 2700, "y": 6950 }, "kind": "slope" }))?;
+        let tag = json!({ "detailViewId": floor, "corner": false, "tip": { "x": 4000, "y": 3000 }, "bubble": { "x": 4000, "y": 3600 } });
+        s.execute("detailtag", &tag)?;
+
+        let after = study(&s)?;
+        assert!(after != before && after.len() == 2 && after[0].0 == after[1].0, "{after:?}");
+        assert!(after.iter().all(|(x, y)| *x > 1000.0 && *x < 7000.0 && *y > 3000.0), "in Study, on Level 2: {after:?}");
+        assert_eq!(clashes(&s, sec)?, Vec::<String>::new());
+        let kinds: Vec<EntityKind> = block_of(&s, sec).ok_or("no block")?.entities.iter().map(|e| e.kind.clone()).collect();
+        let (texts, lines, _) = drawn(s.doc()?, &kinds);
+        assert!(texts.iter().any(|t| t.0.contains('°')), "{texts:?}");
+        for (t, b) in &texts {
+            assert!(!lines.iter().any(|(p, q)| crosses(&b.expand(-1e-6), *p, *q)), "{t} is struck through");
+        }
+        assert!(settled(s.doc()?)?, "a second pass changes nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "nor after a round trip");
+        Ok(())
+    }
+
+    #[test]
+    fn a_sections_wall_type_tag_moves_along_its_run_only_out_of_a_marks_way() -> R {
+        let (s, _, _, sec) = crate::sectionrooms::tests::house()?;
+        let dp = DrawingProject::new(s.doc()?)?;
+        let p = |x: f64, y: f64| Point2 { x, y };
+        let run = lamb_core::derivation::walls::RunCurve::Line { from: p(0.0, 9000.0), to: p(6000.0, 9000.0) };
+        let tags = [WallTag { plan: sec, mark: "R1".into(), at: p(3000.0, 9000.0), inward: p(0.0, -1.0), half_width: 100.0, run }];
+        let middle = |mark: Option<Item>, taken: Option<Item>| -> T<(f64, f64)> {
+            let mut standing = Standing::new(&dp, sec, 50.0, &[])?;
+            standing.items.extend(taken);
+            standing.items.extend(mark.clone());
+            let marks = shape_of(&standing.font, mark.as_slice());
+            place_section_tags(&tags, sec, 1.0, &marks, &mut standing);
+            match standing.items.last() {
+                Some(Item::Text(at, t, _)) if t == "R1" => Ok((at.x, at.y)),
+                other => Err(format!("{other:?}").into()),
+            }
+        };
+        let text = |x: f64| Some(Item::Text(v(x, 8500.0), "12".into(), 250.0));
+        assert_eq!(middle(None, None)?, (3000.0, 8500.0));
+        assert_eq!(middle(None, text(3000.0))?, (3000.0, 8500.0), "for a mark alone");
+        assert_eq!(middle(text(1000.0), None)?, (3000.0, 8500.0), "nothing in the way");
+        let (x, y) = middle(text(3000.0), None)?;
+        assert!(x > 3000.0 && y == 8500.0, "along the run: {x} {y}");
+        let (back, y) = middle(text(3000.0), text(x + 100.0))?;
+        assert!(back < 3000.0 && y == 8500.0, "clear of everything: {back} {y}");
         Ok(())
     }
 }

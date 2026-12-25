@@ -12,7 +12,9 @@
 //!   12 to the nearest quarter on the upright one, and the angle in degrees beside it (`18.4°`).
 //!   Neither a level or upright segment nor an arc has one.
 //!
-//! Both go on the side of the line away from the centre of the view's drawn geometry, upward for a tie.
+//! Both go on the side of the line away from the centre of the view's drawn geometry, upward for a tie. When
+//! something is in the way there and the other side is clear, or meets fewer things, the symbol is mirrored to that
+//! side at the same point of the line (LAMB T837). The segment the mark is on is never in its way.
 //!
 //! - `heightmark {viewId?, at, kind?: "height"|"slope", remove?}` (`hmark`): `at` is view-local and
 //!   within 1 mm of a visible line of a placed section or elevation; within 1 mm of the line's end it
@@ -25,7 +27,7 @@
 //! so one Undo brings back both. A mark shows nothing, and stays, while its line's layer is off or
 //! its line cannot show it.
 
-use cadcraft_doc::{Drawing, Handle, Space};
+use cadcraft_doc::{Handle, Space};
 use cadcraft_engine::cmd::curves::pick_aperture;
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::Vec3;
@@ -37,7 +39,8 @@ use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{Id, LineRole};
 use serde_json::{Value, json};
 
-use crate::annotations::{Item, LEVEL_TEXT_MM, k, signed_mm};
+use crate::annotations::{CLEAR_MM, Item, LEVEL_TEXT_MM, Standing, k, shape_of, signed_mm};
+use crate::clearance::{Shape, Taken};
 use crate::commands::{bad, edited_view, id_value, other, point_param};
 use crate::project::DrawingProject;
 use crate::schema::{EXT_KEY, HeightMarkKind, HeightMarkRecord, read_document, read_entity_data, view_block_name, write_document};
@@ -55,6 +58,9 @@ const GAP_MM: f64 = 80.0;
 const SLOPE_LEG_MM: f64 = 900.0;
 /// A character's width over its height, for clearing the text beside a symbol.
 pub(crate) const CHAR_WIDTH: f64 = 0.9;
+
+/// How near a drawn chord is to the segment it is part of.
+const OWN_LINE_MM: f64 = 5.0;
 
 const NO_LINE: &str = "No line there";
 const NO_MARK: &str = "This view shows no height or slope mark to remove";
@@ -156,35 +162,57 @@ fn slope_symbol(seg: &ResolvedSegment, p: Point2, n: Point2, (rise, deg): (f64, 
     ]
 }
 
-/// Each mark placed vertical view `id` shows at 1:`scale`, in the order they were made.
-fn symbols(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<(Id, Vec<Item>)> {
+/// The lines of `drawn` that run along `seg`: an arc's are its chords.
+fn own_line(drawn: &Shape, seg: &ResolvedSegment) -> Taken {
+    let on = |x: f64, y: f64| closest_point_on_segment(seg, Point2 { x, y }).distance <= OWN_LINE_MM;
+    let along = drawn.lines.iter().filter(|(a, b)| on(a.x, a.y) && on(b.x, b.y) && on((a.x + b.x) / 2.0, (a.y + b.y) / 2.0));
+    let mut out = Taken::default();
+    out.add(&Shape { boxes: Vec::new(), lines: along.copied().collect() });
+    out
+}
+
+/// Each mark placed vertical view `id` shows at 1:`scale`, in the order they were made, each placed clear of
+/// what is `standing` and added to it.
+fn symbols(dp: &DrawingProject, id: Id, scale: f64, standing: &mut Standing<'_>) -> Vec<(Id, Vec<Item>)> {
     let marks = &dp.document().height_marks;
     if !marks.iter().any(|m| m.view_id == id) {
         return Vec::new();
     }
     let Some(view) = dp.view(id) else { return Vec::new() };
-    let c = d.extents(&Space::Block(view_block_name(id))).center();
+    let c = dp.drawing().extents(&Space::Block(view_block_name(id))).center();
     let (centre, f) = (Point2 { x: c.x, y: c.y }, k(scale));
     let mut out = Vec::new();
     for m in marks.iter().filter(|m| m.view_id == id) {
         let Some((_, seg)) = segments_of(dp, id, Some(m.entity_id)).into_iter().find(|(_, s)| s.index == m.segment_index) else { continue };
         let p = point_at_param(&seg, m.t);
         let n = outward(&seg, m.t, p, centre);
-        let items = match m.kind {
-            HeightMarkKind::Height => height_symbol(p, n, signed_mm(vertical_local_to_uz(&view, p).z), f),
-            HeightMarkKind::Slope => match slope_of(&view, &seg) {
-                Ok(slope) => slope_symbol(&seg, p, n, slope, f),
-                Err(_) => continue,
-            },
+        let symbol = |n: Point2| match m.kind {
+            HeightMarkKind::Height => Some(height_symbol(p, n, signed_mm(vertical_local_to_uz(&view, p).z), f)),
+            HeightMarkKind::Slope => slope_of(&view, &seg).ok().map(|slope| slope_symbol(&seg, p, n, slope, f)),
         };
+        let (Some(out_side), Some(other_side)) = (symbol(n), symbol(Point2 { x: -n.x, y: -n.y })) else { continue };
+        let met = |items: &[Item], standing: &mut Standing<'_>| {
+            let shape = shape_of(&standing.font, items);
+            let (drawn, taken) = standing.gathered();
+            taken.met(&shape, CLEAR_MM * f, usize::MAX) - own_line(drawn, &seg).met(&shape, CLEAR_MM * f, usize::MAX)
+        };
+        let blocked = met(&out_side, standing);
+        let items = if blocked > 0 && met(&other_side, standing) < blocked { other_side } else { out_side };
+        standing.add(items.clone());
         out.push((m.id, items));
     }
     out
 }
 
-/// The marks of placed vertical view `id` as annotation items.
-pub(crate) fn items(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<Item> {
-    symbols(d, dp, id, scale).into_iter().flat_map(|(_, i)| i).collect()
+/// Puts the marks of placed vertical view `id` among its annotation items.
+pub(crate) fn place(dp: &DrawingProject, id: Id, scale: f64, standing: &mut Standing<'_>) {
+    symbols(dp, id, scale, standing);
+}
+
+/// The marks of placed vertical view `id` as they are drawn.
+fn drawn_symbols(dp: &DrawingProject, id: Id, scale: f64) -> std::result::Result<Vec<(Id, Vec<Item>)>, String> {
+    let (_, elevation) = crate::schedule::marks(dp);
+    Ok(symbols(dp, id, scale, &mut Standing::new(dp, id, scale, &elevation)?))
 }
 
 /// How far `p` is from a drawn symbol: its lines, and its text's line of writing.
@@ -293,7 +321,8 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut doc = dp.document().clone();
     let (id, message) = if remove {
         let d = dp.drawing();
-        let id = symbols(d, &dp, view, crate::sheets::view_scale(d, &doc, view))
+        let id = drawn_symbols(&dp, view, crate::sheets::view_scale(d, &doc, view))
+            .map_err(other)?
             .into_iter()
             .map(|(id, i)| (id, distance_to(&i, at)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -468,7 +497,7 @@ mod tests {
     fn shown(s: &Session, view: Id) -> T<Vec<Item>> {
         let d = s.doc()?;
         let dp = DrawingProject::new(d)?;
-        let want = items(d, &dp, view, crate::sheets::view_scale(d, dp.document(), view));
+        let want = drawn_symbols(&dp, view, crate::sheets::view_scale(d, dp.document(), view))?.into_iter().flat_map(|(_, i)| i).collect();
         assert!(crate::annotations::settled(d)?, "the block holds the marks");
         Ok(want)
     }
@@ -655,6 +684,56 @@ mod tests {
         s.execute("editview", &json!({ "viewId": plan.0 }))?;
         s.start(CMD)?;
         assert!(prompt(&s).is_none(), "a plan is refused at once");
+        Ok(())
+    }
+
+    /// The one slope mark of `view`: whether it stands above y = `line`, and its texts.
+    fn above(s: &Session, view: Id, line: f64) -> T<bool> {
+        let it = shown(s, view)?;
+        assert_eq!(texts(&it), ["12", "4", "18.4°"]);
+        Ok(it.iter().all(|i| !matches!(i, Item::Text(at, ..) if at.y < line)))
+    }
+
+    #[test]
+    fn a_slope_mark_takes_the_clear_side_of_its_line_and_is_removed_where_it_stands() -> R {
+        let (mut s, _plan, sec, _) = gable(0.0)?;
+        mark(&mut s, 1500.0, 3500.0, "slope")?;
+        assert!(above(&s, sec, 3500.0)?, "outside the roof");
+        // An upright line through the figures above the roof, stopping short of it.
+        let post = draw(&mut s, sec, &[[800.0, 3400.0], [800.0, 5000.0]])?;
+        assert!(!above(&s, sec, 3500.0)?, "inside, where nothing is");
+        let it = shown(&s, sec)?;
+        let Item::Line(near, far) = &it[0] else { return Err("no triangle".into()) };
+        assert!((((far.y - near.y) / (far.x - near.x)).abs() - 1.0 / 3.0).abs() < 1e-9, "along the line: {it:?}");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(crate::annotations::settled(&back)?, "nor does a round trip change it");
+
+        // Blocked on both sides alike, it stays outside.
+        let inside = draw(&mut s, sec, &[[2200.0, 2000.0], [2200.0, 3600.0]])?;
+        assert!(above(&s, sec, 3500.0)?, "outside on a tie");
+        s.execute("erase", &json!({ "handles": [Handle(inside.0).hex()] }))?;
+        assert!(!above(&s, sec, 3500.0)?);
+
+        // `remove` goes by where the marks are drawn: a height mark's figure is nearer to the slope's outward place.
+        mark(&mut s, 0.0, 3000.0, "height")?;
+        let it = shown(&s, sec)?;
+        let Some(Item::Text(at, ..)) = it.iter().find(|i| matches!(i, Item::Text(_, t, _) if t == "12")) else { return Err("no 12".into()) };
+        s.execute(CMD, &json!({ "at": {"x": at.x, "y": at.y}, "remove": true }))?;
+        let left = records(&s)?;
+        assert!(left.len() == 1 && left[0].kind == HeightMarkKind::Height, "{left:?}");
+        s.execute("erase", &json!({ "handles": [Handle(post.0).hex()] }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_mark_is_not_in_the_way_of_its_own_arc() -> R {
+        let (mut s, _plan, sec, _) = gable(0.0)?;
+        // A bowl above the roof: outward is up, inside the curve, whose sides rise past the figure.
+        s.execute("arc", &json!({ "center": [3000, 6000], "radius": 700, "start": 180, "end": 360 }))?;
+        mark(&mut s, 3000.0, 5300.0, "height")?;
+        let it = shown(&s, sec)?;
+        let Item::Line(tip, base) = &it[0] else { return Err("no triangle".into()) };
+        assert!(base.y > tip.y, "{it:?}");
         Ok(())
     }
 }

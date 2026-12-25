@@ -1,10 +1,14 @@
 //! The rooms a section cuts, named in it (LAMB T802).
 //!
-//! [`items`] gives a placed section's labels, one per named room ([`crate::rooms`]) of a placed plan
+//! [`place`] adds a placed section's labels, one per named room ([`crate::rooms`]) of a placed plan
 //! that its cut line passes through: the name, the number below it, centred on the middle of the cut
-//! width and [`ABOVE_FLOOR_MM`] on paper above the floor of the room's own level. They are part of the
-//! section's annotation block ([`crate::annotations`]), so they follow the rooms, the walls, the cut
+//! width and [`ABOVE_FLOOR_MM`] on paper above the floor of the room's own level when nothing is in
+//! the way. They are part of the section's annotation block ([`crate::annotations`]), so they follow the rooms, the walls, the cut
 //! line and the view's scale, and never pick, snap or link. Elevations have none.
+//!
+//! A label that would meet something drawn or an earlier mark moves, name and number together (LAMB T837): along
+//! its stretch of the cut in steps of [`STEP_MM`] on paper, then the same one and two label heights higher, as long
+//! as it is under the next level's floor. When no place is clear it takes the one that meets the fewest things.
 //!
 //! The cut line is a finite line here: a room beyond its ends is not labelled. Only the first segment
 //! of an offset (jogged) cut line is followed, as the cut circles do
@@ -16,7 +20,7 @@
 //! points are in one space, the first is named; of plans on one level holding a room of the same name
 //! and number over the same width, the first gives the label.
 
-use cadcraft_geom::Vec3;
+use cadcraft_geom::{Bounds2, Vec3};
 use lamb_core::derivation::projection::{Uz, plan_global_to_local_xy, vertical_basis, vertical_uz_to_local};
 use lamb_core::derivation::read::{ProjectRead, ViewKind, ViewRef};
 use lamb_core::derivation::wall_spaces::{WallSides, boundary_points};
@@ -24,13 +28,16 @@ use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::{Id, Placement};
 
-use crate::annotations::{CUT_TEXT_MM, Item, is_elevation, k};
+use crate::annotations::{CLEAR_MM, CUT_TEXT_MM, Item, Standing, is_elevation, item_bounds, k, shape_of, steps_either_way};
+use crate::clearance::first_clear;
 use crate::heightmarks::CHAR_WIDTH;
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, space_at};
 
 /// The lowest line's baseline above the room's floor, on paper.
 const ABOVE_FLOOR_MM: f64 = 8.0;
+/// How far apart the places along a room are, on paper.
+const STEP_MM: f64 = 5.0;
 /// A room cut over less than this is not labelled.
 const MIN_PIECE_MM: f64 = 300.0;
 
@@ -52,18 +59,18 @@ struct Label<'a> {
     to: f64,
 }
 
-/// Section `id`'s room labels at 1:`scale`, in `rooms`' order; `sides` has the wall sides of each plan
-/// with a room ([`crate::rooms::room_tags_and_sides`]). None for any view but a placed section.
-pub(crate) fn items(dp: &DrawingProject, id: Id, scale: f64, rooms: &[RoomTag], sides: &[(Id, WallSides)]) -> Vec<Item> {
+/// Puts section `id`'s room labels at 1:`scale` among its annotation items, in `rooms`' order, each clear of what
+/// is `standing`; `sides` has the wall sides of each plan with a room ([`crate::rooms::room_tags_and_sides`]). None for any view but a placed section.
+pub(crate) fn place(dp: &DrawingProject, id: Id, scale: f64, rooms: &[RoomTag], sides: &[(Id, WallSides)], standing: &mut Standing<'_>) {
     if rooms.is_empty() || is_elevation(dp, id) {
-        return Vec::new();
+        return;
     }
-    let Some(view) = dp.view(id).filter(|v| v.kind == ViewKind::Vertical && v.placement.is_some()) else { return Vec::new() };
+    let Some(view) = dp.view(id).filter(|v| v.kind == ViewKind::Vertical && v.placement.is_some()) else { return };
     let plans: Vec<CutPlan> = sides.iter().filter_map(|(plan, s)| cut_plan(dp, &view, *plan, s)).collect();
     let height = CUT_TEXT_MM * k(scale);
     let mut named: Vec<(Id, usize)> = Vec::new();
     let mut labels: Vec<Label> = Vec::new();
-    let mut out = Vec::new();
+    let gap = CLEAR_MM * k(scale);
     for tag in rooms {
         let Some(plan) = plans.iter().find(|p| p.id == tag.plan) else { continue };
         let Some(space) = space_at(plan.sides, tag.at).filter(|s| !named.contains(&(plan.id, *s))) else { continue };
@@ -77,18 +84,33 @@ pub(crate) fn items(dp: &DrawingProject, id: Id, scale: f64, rooms: &[RoomTag], 
         if !fits(&tag.name) {
             continue;
         }
-        let at = vertical_uz_to_local(&view, Uz { u: (from + to) / 2.0, z: plan.floor + ABOVE_FLOOR_MM * scale });
-        // `Item::Text` is centred on its point both ways: half a height up puts the baseline there.
-        let line = |up: f64, t: &str| Item::Text(Vec3 { x: at.x, y: at.y + (0.5 + up) * height, z: 0.0 }, t.to_owned(), height);
-        if !tag.number.is_empty() && fits(&tag.number) {
-            out.push(line(1.35, &tag.name));
-            out.push(line(0.0, &tag.number));
-        } else {
-            out.push(line(0.0, &tag.name));
+        let numbered = !tag.number.is_empty() && fits(&tag.number);
+        // The label `along` the cut from the middle of the room's piece, and `up` from its usual height.
+        let label = |along: f64, up: f64| {
+            let at = vertical_uz_to_local(&view, Uz { u: (from + to) / 2.0 + along, z: plan.floor + ABOVE_FLOOR_MM * scale + up });
+            // `Item::Text` is centred on its point both ways: half a height up puts the baseline there.
+            let line = |up: f64, t: &str| Item::Text(Vec3 { x: at.x, y: at.y + (0.5 + up) * height, z: 0.0 }, t.to_owned(), height);
+            if numbered { vec![line(1.35, &tag.name), line(0.0, &tag.number)] } else { vec![line(0.0, &tag.name)] }
+        };
+        let size = label(0.0, 0.0).iter().fold(Bounds2::EMPTY, |b, i| b.union(&item_bounds(&standing.font, i)));
+        let reach = (to - from - size.width()) / 2.0 - gap;
+        let levels = dp.document().levels.iter().map(|l| l.floor_elevation.value);
+        let ceiling = levels.filter(|z| *z > plan.floor + TOLERANCE.coincidence_mm).fold(f64::INFINITY, f64::min);
+        let top = plan.floor + ABOVE_FLOOR_MM * scale + size.height();
+        let raised = [0.0, size.height(), 2.0 * size.height()].into_iter().filter(|up| *up == 0.0 || top + up <= ceiling);
+        let places: Vec<_> = raised
+            .flat_map(|up| steps_either_way(STEP_MM * scale, reach).map(move |along| (along, up)))
+            .map(|(along, up)| {
+                let items = label(along, up);
+                let shape = shape_of(&standing.font, &items);
+                (items, shape)
+            })
+            .collect();
+        if let Some((items, _)) = first_clear(&standing.gathered().1, gap, places) {
+            standing.add(items);
         }
         labels.push(Label { level: plan.level, tag, from, to });
     }
-    out
 }
 
 /// How `section`'s cut line runs through placed plan `plan`, taken into the plan's own frame through
@@ -148,7 +170,7 @@ fn longest(stretches: &[(f64, f64, Option<usize>)], space: usize) -> Option<(f64
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::annotations::settled;
     use crate::schema::{annotation_block_name, read_document};
@@ -231,7 +253,7 @@ mod tests {
     /// Ground: Living over x 0..5000 and Bed over 5000..8000, both y 0..4000. `Upper` at 3000, moved to
     /// (8000, 0) and turned a quarter left, so its (x, y) is global (8000 - y, x): Study over global
     /// x 0..6000 and Bath over 6000..8000. The section runs along y = 1000 from x = -1000 to 9000.
-    fn house() -> T<(Session, Id, Id, Id)> {
+    pub(crate) fn house() -> T<(Session, Id, Id, Id)> {
         let (mut s, plan) = project()?;
         face(&mut s, &rect(0.0, 0.0, 8000.0, 4000.0), -100.0)?;
         face(&mut s, &rect(0.0, 0.0, 5000.0, 4000.0), 100.0)?;
@@ -388,9 +410,71 @@ mod tests {
         let sec = section(&mut s, plan, [0.0, 1000.0], [6000.0, 1000.0])?;
         let d = s.doc()?;
         let (rooms, sides) = crate::rooms::room_tags_and_sides(d);
-        let got = items(&DrawingProject::new(d)?, sec, 100.0, &rooms, &sides);
+        let dp = DrawingProject::new(d)?;
+        let mut standing = Standing::new(&dp, sec, 100.0, &[])?;
+        let before = standing.items.len();
+        place(&dp, sec, 100.0, &rooms, &sides, &mut standing);
+        let got = &standing.items[before..];
         let at = |y: f64| Vec3 { x: 2500.0, y, z: 0.0 };
         assert_eq!(got, [Item::Text(at(800.0 + 250.0 + 675.0), "Living".into(), 500.0), Item::Text(at(800.0 + 250.0), "101".into(), 500.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_label_moves_along_its_room_then_up_and_stays_in_it_when_nothing_is_clear() -> R {
+        let (mut s, _, _, sec) = house()?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        let rect = |s: &mut Session, x0: f64, y0: f64, x1: f64, y1: f64| -> R {
+            s.execute("pline", &json!({ "vertices": rect(x0, y0, x1, y1), "closed": true }))?;
+            Ok(())
+        };
+        let of = |s: &Session, name: &str| -> T<(f64, f64)> {
+            let t = texts(s, sec)?;
+            let i = t.iter().position(|t| t.0 == name).ok_or("not named")?;
+            let (label, number) = (&t[i], &t[i + 1]);
+            assert!(number.1 == label.1 && (label.2 - number.2 - 337.5).abs() < 0.2, "together: {t:?}");
+            Ok((label.1, label.2))
+        };
+        // The ground line, which puts the level dimensions past the building.
+        s.execute("line", &json!({ "points": [[500, 0], [9500, 0]] }))?;
+        let bed = of(&s, "Bed")?;
+        assert_eq!(bed, (7500.0, HIGH));
+        // Over Living's middle (it runs from 1000 to 6000): the label goes to a side, at its height.
+        rect(&mut s, 3400.0, 100.0, 3600.0, 2000.0)?;
+        let (x, y) = of(&s, "Living")?;
+        assert!(y == HIGH && x != 3500.0 && x > 1000.0 && x < 6000.0, "{x} {y}");
+        assert_eq!(of(&s, "Bed")?, bed, "nothing is in Bed's way");
+        // Two lines right across the room at its height leave only the places above, still under Level 2.
+        for y in [600.0, 900.0] {
+            s.execute("line", &json!({ "points": [[1000, y], [6000, y]] }))?;
+        }
+        let (_, y) = of(&s, "Living")?;
+        assert!(y > HIGH && y + 125.0 <= 3000.0, "{y}");
+        // Lines all the way up: no place is clear, and the label is still in the room.
+        for i in 0..14 {
+            let y = 200.0 + 200.0 * f64::from(i);
+            s.execute("line", &json!({ "points": [[1000, y], [6000, y]] }))?;
+        }
+        let (x, y) = of(&s, "Living")?;
+        assert!(x > 1000.0 && x < 6000.0 && y < 3000.0, "{x} {y}");
+        assert!(settled(s.doc()?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_narrow_room_a_tag_fills_still_has_its_name() -> R {
+        let (mut s, plan) = project()?;
+        walls(&mut s, &rect(0.0, 0.0, 600.0, 3000.0))?;
+        room(&mut s, 300.0, 2000.0, "WC")?;
+        let sec = section(&mut s, plan, [-1000.0, 1000.0], [4000.0, 1000.0])?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        for x in 0..12 {
+            let x = 1000 + 50 * x;
+            s.execute("line", &json!({ "points": [[x, 0], [x, 2900]] }))?;
+        }
+        let t = texts(&s, sec)?;
+        let [(name, x, _)] = t.as_slice() else { return Err(format!("{t:?}").into()) };
+        assert!(name == "WC" && *x > 1000.0 && *x < 1600.0, "{t:?}");
         Ok(())
     }
 }
