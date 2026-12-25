@@ -860,6 +860,67 @@ mod tests {
         assert!(space_advance > 0.0 && space_spec.trim().is_empty());
     }
 
+    /// O, Q and the figure 0 are cut alike at every corner, so an O never prints as a D.
+    #[test]
+    fn round_letters_are_their_own_mirror_image_and_an_o_is_not_a_d() {
+        let strokes = |c: char| stroke::strokes(stroke::glyph(c).unwrap().1);
+        // The segments of a glyph's first stroke, its bowl, each with its ends in order.
+        let segments = |path: &[(f64, f64)]| {
+            let mut all: Vec<[(f64, f64); 2]> = path.windows(2).map(|w| if w[0] <= w[1] { [w[0], w[1]] } else { [w[1], w[0]] }).collect();
+            all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            all
+        };
+        for c in "OQ08Øo".chars() {
+            let bowl = strokes(c).remove(0);
+            assert_eq!(bowl.first(), bowl.last(), "{c}'s bowl is closed");
+            let extent = |of: fn(&(f64, f64)) -> f64| bowl.iter().map(of).fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            let ((left, right), (low, high)) = (extent(|p| p.0), extent(|p| p.1));
+            let across: Vec<_> = bowl.iter().map(|&(x, y)| (left + right - x, y)).collect();
+            let over: Vec<_> = bowl.iter().map(|&(x, y)| (x, low + high - y)).collect();
+            assert_eq!(segments(&across), segments(&bowl), "{c} is not the same left to right");
+            assert_eq!(segments(&over), segments(&bowl), "{c} is not the same top to bottom");
+            for corner in [(left, low), (left, high), (right, low), (right, high)] {
+                assert!(!bowl.contains(&corner), "{c} has a square corner at {corner:?}");
+            }
+        }
+
+        let d: Vec<_> = strokes('D').into_iter().flatten().collect();
+        let left = d.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+        for corner in [(left, 0.0), (left, stroke::CAP)] {
+            assert!(d.contains(&corner), "D keeps its square left corner {corner:?}");
+            assert!(!strokes('O').concat().contains(&corner), "O has D's left corner {corner:?}");
+        }
+    }
+
+    /// The glyphs redrawn for the grid take no more room than the ones they replaced: the advances
+    /// and ink boxes here (left, bottom, right, top) are those of the table before the redrawing.
+    #[test]
+    fn redrawn_glyphs_keep_their_advance_and_ink_box() {
+        let before = [
+            ("CGÇ", 4.2, [1.0, 0.0, 4.0, 6.0]),
+            ("OUØ⌀∅", 4.4, [1.0, 0.0, 4.0, 6.0]),
+            ("Q", 4.4, [1.0, -1.0, 4.0, 6.0]),
+            ("S0689", 4.0, [1.0, 0.0, 3.0, 6.0]),
+            ("aoø", 3.8, [1.0, 0.0, 3.0, 4.0]),
+            ("$", 4.0, [1.0, -1.0, 3.0, 7.0]),
+            ("ªº", 3.0, [1.0, 4.0, 3.0, 6.0]),
+            ("ÒÓÕÖÙÚÜ", 4.4, [1.0, 0.0, 4.0, 8.0]),
+            ("ÔÛ", 4.4, [1.0, 0.0, 4.0, 9.0]),
+            ("àáãäòóõö", 3.8, [1.0, 0.0, 3.0, 6.0]),
+            ("âô", 3.8, [1.0, 0.0, 3.0, 8.0]),
+            ("å", 3.8, [1.0, 0.0, 3.0, 7.0]),
+        ];
+        for (glyphs, advance, [left, bottom, right, top]) in before {
+            for c in glyphs.chars() {
+                let (now, spec) = stroke::glyph(c).unwrap();
+                assert_eq!(now, advance, "{c} changed its advance");
+                for (x, y) in stroke::strokes(spec).into_iter().flatten() {
+                    assert!(x >= left && x <= right && y >= bottom && y <= top, "{c} reaches ({x}, {y}), outside its old ink box");
+                }
+            }
+        }
+    }
+
     /// A TEXT that starts with neutral characters before a Hebrew word ("- פרוייקט") keeps them
     /// on the left, as `AutoCAD` draws it; the line's own direction (first strong character) would
     /// put the dash on the right (#2500).
