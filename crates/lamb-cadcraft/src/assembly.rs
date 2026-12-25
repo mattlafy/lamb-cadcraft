@@ -1970,6 +1970,85 @@ pub(crate) mod tests {
         Ok((s, plan))
     }
 
+    /// [`room`] with its walls tagged `D1` and split by 100 mm `WALL-INT` partitions into a T: one up the
+    /// middle (x 3000..3100) and one from its east face (y 2000..2100) to the right-hand wall. `D2`, with
+    /// bands `GYP2` at 13 and `STUD2` at 87 from its face, is tagged on the lower half of the upright one, its bubble to
+    /// the left. With `joined`, the walls' inner face is cut where a partition meets it; without, it runs past.
+    /// Returns (session, plan).
+    pub(crate) fn partitions(joined: bool) -> T<(Session, Id)> {
+        let (mut s, plan) = room("exterior_face", true)?;
+        let detail = s.execute("newdetail", &json!({ "name": "D2" }))?["viewId"].as_u64().ok_or("no id")?;
+        s.execute("editview", &json!({ "viewId": detail }))?;
+        s.execute("layer.current", &json!({ "name": "0" }))?;
+        let r = line(&mut s, [0.0, 0.0], [1000.0, 0.0])?;
+        s.execute("detailref", &json!({ "handle": r.hex(), "kind": "exterior_face" }))?;
+        for (layer, y) in [("GYP2", 13.0), ("STUD2", 87.0)] {
+            s.execute("layer.new", &json!({ "name": layer, "current": true }))?;
+            line(&mut s, [0.0, y], [1000.0, y])?;
+        }
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.new", &json!({ "name": "WALL-INT", "current": true }))?;
+        if joined {
+            let block = s.doc()?.block(&view_block_name(plan)).ok_or("no block")?;
+            let inner = block
+                .entities
+                .iter()
+                .find(|e| matches!(&e.kind, EntityKind::LwPolyline(pl) if pl.vertices.first().is_some_and(|v| v.p.x == 200.0)))
+                .ok_or("no inner face")?
+                .handle;
+            s.execute("erase", &json!({ "handles": [inner.hex()] }))?;
+            s.execute("layer.current", &json!({ "name": "WALL-EXT" }))?;
+            s.execute("line", &json!({ "points": [[3000, 200], [200, 200], [200, 3800], [3000, 3800]] }))?;
+            s.execute("line", &json!({ "points": [[3100, 200], [4800, 200], [4800, 2000]] }))?;
+            s.execute("line", &json!({ "points": [[4800, 2100], [4800, 3800], [3100, 3800]] }))?;
+            s.execute("layer.current", &json!({ "name": "WALL-INT" }))?;
+        }
+        line(&mut s, [3000.0, 200.0], [3000.0, 3800.0])?;
+        line(&mut s, [3100.0, 200.0], [3100.0, 2000.0])?;
+        line(&mut s, [3100.0, 2100.0], [3100.0, 3800.0])?;
+        line(&mut s, [3100.0, 2000.0], [4800.0, 2000.0])?;
+        line(&mut s, [3100.0, 2100.0], [4800.0, 2100.0])?;
+        s.execute("layer.current", &json!({ "name": "TAGS" }))?;
+        s.execute("detailtag", &json!({ "detailViewId": detail, "tip": {"x": 3000.0, "y": 1000.0}, "bubble": {"x": 2000.0, "y": 1000.0} }))?;
+        without_assembly(&mut s)?;
+        Ok((s, plan))
+    }
+
+    /// Where `layer`'s bands lie in `runs`: `(upright, x or y)`, sorted, each once per run.
+    fn band_places(runs: &[RunAssembly], layer: &str) -> Vec<(bool, i64)> {
+        let mut out: Vec<(bool, i64)> = runs
+            .iter()
+            .flat_map(|r| &r.lines)
+            .filter(|l| l.layer == layer)
+            .map(|l| {
+                let upright = (l.from.x - l.to.x).abs() < 1.0;
+                (upright, if upright { l.from.x } else { l.from.y }.round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// LAMB T845: a tag's side stops at a T, and a wall between two rooms has no outside of its own, so
+    /// every partition but the tagged one was skipped with `no single exterior side`.
+    #[test]
+    fn one_tagged_partition_frames_every_partition_of_its_class() -> R {
+        for joined in [true, false] {
+            let (mut s, plan) = partitions(joined)?;
+            let runs = assembly_lines(s.doc()?, plan)?;
+            let skipped: Vec<_> = runs.iter().map(|r| &r.skipped).collect();
+            assert_eq!(runs.len(), if joined { 10 } else { 7 }, "{skipped:?}");
+            assert!(skipped.iter().all(|r| r.is_none()), "joined {joined}: {skipped:?}");
+            // The upright wall keeps the tag's side past the T; the other faces lower y.
+            assert_eq!(band_places(&runs, "GYP2"), [(false, 2013), (true, 3013), (true, 3013)]);
+            // The tag's flip turns its whole wall, and that wall only.
+            let tag = tags_in(s.doc()?, plan)?.last().ok_or("no tag")?.0;
+            s.execute("detailflip", &json!({ "handle": tag.hex() }))?;
+            assert_eq!(band_places(&assembly_lines(s.doc()?, plan)?, "GYP2"), [(false, 2013), (true, 3087), (true, 3087)]);
+        }
+        Ok(())
+    }
+
     /// Removes every assembly block and its model-space INSERT, outside any undo step: the state
     /// of a tagged plan before its first ASSEMBLYPLAN, which a view's first DETAILTAG now skips
     /// (LAMB T590 writes the block with that tag).
