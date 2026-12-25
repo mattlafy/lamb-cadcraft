@@ -13,8 +13,11 @@
 //! layers are those naming a repeat copy in any view, or a repeat's first member in any detail, so
 //! a project whose only studs are in corners still counts. In a placement's `lines`, those on a
 //! member layer are grouped per layer into connected components, ends joining within
-//! `TOLERANCE.coincidence_mm` (a drawn rectangle is one, a lone line is one), and each component
-//! is one of the item named by its layer, added to the same row as the run copies. A plan's
+//! `TOLERANCE.coincidence_mm`, and each component is as many of the item named by its layer as it has
+//! closed outlines, added to the same row as the run copies (LAMB T843): studs side by side or
+//! corner to corner each count, a shared side drawn once or twice, a cross drawn corner to corner in a
+//! cut member splits nothing, and a component that closes nothing (a lone line) is one. A space studs
+//! close in between them cannot be told from a stud and counts as one. A plan's
 //! opening `lines` hold both jambs, so its components need no doubling. A detail's reference laid as
 //! a drawn face (LAMB T809) is a face line, not lumber: it is no member, joins no two members and
 //! gives no cut length (LAMB T816), but its band counts in the lengths below.
@@ -23,9 +26,12 @@
 //! or its run across the cut. For each laid run of a placed plan, each layer among its bands
 //! (`lines[..bands]`) adds the length of its longest line in that run, once: a band is drawn as
 //! face lines, so summing would double it, and two separate bands on one layer in one run therefore
-//! count once. An arc line's length is its radius times its sweep. Corners, jambs and ends add no
-//! length: their pieces are short and counted as items. A layer that has both members and a band
-//! gets its count and its length on one row.
+//! count once. An arc line's length is its radius times its sweep. A placed corner, jamb or end adds
+//! its part too (LAMB T843), since runs stop where it starts: for each layer the drawing's plan runs
+//! lay as a band, and each wall it stands at (a corner's arms, each jamb, an end), its longest line
+//! running along that wall. Lines across the wall add nothing, and where two of them cover the same
+//! part of a wall (the jambs either side of a narrow pier) it counts once. A layer that has both members and a
+//! band gets its count and its length on one row.
 //!
 //! A band is a sheet good, so it also has an area per level (LAMB T708): each run's band length
 //! times the plan's storey height, the floor elevation of the next level above (by elevation, not
@@ -102,10 +108,10 @@ use cadcraft_doc::{Common, Drawing, EntityKind, Layout, Space, Table, TableCell}
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::Vec3;
 use cadcraft_render::Sheet;
-use lamb_core::derivation::assembly::AssemblyLine;
+use lamb_core::derivation::assembly::{AssemblyLine, arc_end, arm_tangent};
 use lamb_core::derivation::projection::{vertical_basis, vertical_local_to_uz};
 use lamb_core::derivation::read::{ProjectRead, ViewRef, view_ref};
-use lamb_core::derivation::wall_junctions::WallGraph;
+use lamb_core::derivation::wall_junctions::{RunEnd, WallGraph};
 use lamb_core::derivation::walls::RunCurve;
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::intersect::intersect_segments;
@@ -249,14 +255,22 @@ fn line_length(l: &AssemblyLine) -> f64 {
     arc.radius * sweep_angle(angle(l.from), angle(l.to), arc.ccw).abs()
 }
 
+/// Each band layer of `r` with its longest line in the run and that line's length.
+fn band_lines(r: &RunAssembly) -> HashMap<&str, (f64, &AssemblyLine)> {
+    let mut longest: HashMap<&str, (f64, &AssemblyLine)> = HashMap::new();
+    for l in r.lines.get(..r.bands).unwrap_or_default() {
+        let len = line_length(l);
+        let each = longest.entry(l.layer.as_str()).or_insert((len, l));
+        if len > each.0 {
+            *each = (len, l);
+        }
+    }
+    longest
+}
+
 /// Each band layer of `r` with the length of its longest line in the run.
 fn band_lengths(r: &RunAssembly) -> HashMap<&str, f64> {
-    let mut lengths: HashMap<&str, f64> = HashMap::new();
-    for l in r.lines.get(..r.bands).unwrap_or_default() {
-        let len = lengths.entry(l.layer.as_str()).or_insert(0.0);
-        *len = len.max(line_length(l));
-    }
-    lengths
+    band_lines(r).into_iter().map(|(layer, (len, _))| (layer, len)).collect()
 }
 
 /// The layers that hold framing members: those naming a repeat copy in `laid`, or a repeat's first
@@ -273,20 +287,207 @@ fn member_layers(d: &Drawing, views: &[AnyView], laid: &[Option<Vec<RunAssembly>
     layers
 }
 
-/// How many connected components `lines` hold on each of the `members` layers.
+/// The layers `plans`' runs lay as bands: those a corner, jamb or end adds a length to.
+fn band_layers(views: &[AnyView], laid: &[Option<Vec<RunAssembly>>]) -> HashSet<String> {
+    let plans = views.iter().zip(laid).filter(|(v, _)| matches!(v, AnyView::Plan(_)));
+    plans.filter_map(|(_, runs)| runs.as_ref()).flatten().flat_map(|r| band_lengths(r).into_keys().map(str::to_owned)).collect()
+}
+
+/// A wall end a placed detail stands at.
+struct Arm {
+    /// Index into the wall graph's runs.
+    run: usize,
+    node: Point2,
+    /// The unit direction from `node` into the wall.
+    dir: Point2,
+}
+
+/// The end `end` of run `run` as an [`Arm`], an arc run's direction being its tangent there.
+fn arm_at(graph: &WallGraph, (run, end): (usize, RunEnd)) -> Option<Arm> {
+    let wall = graph.runs.get(run)?;
+    let (node, x, y) = match wall.centreline {
+        RunCurve::Line { from, to } => {
+            let (a, b) = if end == RunEnd::Start { (from, to) } else { (to, from) };
+            (a, b.x - a.x, b.y - a.y)
+        }
+        RunCurve::Arc { center, radius, .. } => {
+            let (_, a, toward) = arc_end(wall, end)?;
+            (Point2 { x: center.x + radius * a.cos(), y: center.y + radius * a.sin() }, -a.sin() * toward, a.cos() * toward)
+        }
+    };
+    let len = x.hypot(y);
+    (len > 0.0).then(|| Arm { run, node, dir: Point2 { x: x / len, y: y / len } })
+}
+
+/// What the lines of one band layer cover of one wall.
+#[derive(Default)]
+struct Cover {
+    /// On a straight wall, from where to where along it (mm from its start).
+    spans: Vec<(f64, f64)>,
+    /// On an arc wall, the lengths added up.
+    curved: f64,
+}
+
+impl Cover {
+    /// The length covered, a part covered twice counted once.
+    fn length(mut self) -> f64 {
+        self.spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut end = f64::NEG_INFINITY;
+        let mut total = self.curved;
+        for (a, b) in self.spans {
+            total += (b - a.max(end)).max(0.0);
+            end = end.max(b);
+        }
+        total
+    }
+}
+
+/// The covers of a plan's walls: (run, layer).
+type Covers = BTreeMap<(usize, String), Cover>;
+
+/// Adds to `covers` the line `a`-`b`, `length` long, on `layer` along run `run`.
+fn cover(covers: &mut Covers, graph: &WallGraph, run: usize, layer: &str, (a, b): (Point2, Point2), length: f64) {
+    let Some(wall) = graph.runs.get(run) else { return };
+    let each = covers.entry((run, layer.to_owned())).or_default();
+    match wall.centreline {
+        RunCurve::Line { from, to } => {
+            let len = (to.x - from.x).hypot(to.y - from.y);
+            let along = |p: Point2| ((p.x - from.x) * (to.x - from.x) + (p.y - from.y) * (to.y - from.y)) / len;
+            if len > 0.0 {
+                each.spans.push((along(a).min(along(b)), along(a).max(along(b))));
+            }
+        }
+        RunCurve::Arc { .. } => each.curved += length,
+    }
+}
+
+/// Adds to `covers` what one placed detail lays: per wall of `arms` and layer of `bands` its longest
+/// line running along that wall. Where two walls run on in one line (a T's through walls), each has the
+/// part on its own side, so a face drawn straight through counts once.
+fn cover_placed(covers: &mut Covers, graph: &WallGraph, lines: &[AssemblyLine], arms: &[Arm], bands: &HashSet<String>) {
+    let parallel = |u: Point2, v: Point2| (u.x * v.y - u.y * v.x).abs() <= TOLERANCE.angle_deg.to_radians().sin();
+    for (i, arm) in arms.iter().enumerate() {
+        let (node, dir) = (arm.node, arm.dir);
+        let through = arms.iter().enumerate().any(|(k, other)| k != i && parallel(dir, other.dir));
+        let mut longest: HashMap<&str, (f64, f64)> = HashMap::new();
+        for l in lines.iter().filter(|l| l.arc.is_none() && bands.contains(&l.layer)) {
+            let len = line_length(l);
+            if len <= 0.0 || !parallel(dir, Point2 { x: (l.to.x - l.from.x) / len, y: (l.to.y - l.from.y) / len }) {
+                continue;
+            }
+            let along = |p: Point2| (p.x - node.x) * dir.x + (p.y - node.y) * dir.y;
+            let least = if through { 0.0 } else { f64::NEG_INFINITY };
+            let (a, b) = (along(l.from).max(least), along(l.to).max(least));
+            let (a, b) = (a.min(b), a.max(b));
+            let each = longest.entry(l.layer.as_str()).or_insert((a, b));
+            if b - a > each.1 - each.0 {
+                *each = (a, b);
+            }
+        }
+        let at = |t: f64| Point2 { x: node.x + dir.x * t, y: node.y + dir.y * t };
+        for (layer, (a, b)) in longest.into_iter().filter(|(_, (a, b))| b > a) {
+            cover(covers, graph, arm.run, layer, (at(a), at(b)), b - a);
+        }
+    }
+}
+
+/// One side of a drawn outline between two of its points, by their indices; an arc is never a straight side.
+type Side = (usize, usize, bool);
+
+/// How many closed outlines `lines`, joined by their ends, draw: the regions they enclose, once a line
+/// from corner to corner of an outline (a cut member's cross) is left out. Lines crossing mid-line do not
+/// join there, so outlines that only overlap stay apart.
+fn outlines(lines: &[&AssemblyLine]) -> usize {
+    let tol = TOLERANCE.coincidence_mm;
+    let mut points: Vec<Point2> = Vec::new();
+    let mut index = |p: Point2| {
+        points.iter().position(|q| (p.x - q.x).hypot(p.y - q.y) <= tol).unwrap_or_else(|| {
+            points.push(p);
+            points.len() - 1
+        })
+    };
+    let ends: Vec<Side> = lines.iter().map(|l| (index(l.from), index(l.to), l.arc.is_some())).collect();
+    let at = |i: usize| points.get(i).copied().unwrap_or(Point2 { x: 0.0, y: 0.0 });
+    // Every line cut where a point stands on it, so a side drawn twice, whole or in part, is one.
+    let mut sides: Vec<Side> = Vec::new();
+    for (a, b, arc) in ends {
+        let (p, q) = (at(a), at(b));
+        let len = (q.x - p.x).hypot(q.y - p.y);
+        let mut on: Vec<(f64, usize)> = vec![(0.0, a), (len, b)];
+        if !arc && len > 0.0 {
+            let u = Point2 { x: (q.x - p.x) / len, y: (q.y - p.y) / len };
+            on.extend(points.iter().enumerate().filter(|(i, _)| *i != a && *i != b).filter_map(|(i, c)| {
+                let (x, y) = (c.x - p.x, c.y - p.y);
+                let t = x * u.x + y * u.y;
+                ((x * u.y - y * u.x).abs() <= tol && t > 0.0 && t < len).then_some((t, i))
+            }));
+            on.sort_by(|x, y| x.0.total_cmp(&y.0));
+        }
+        for w in on.windows(2) {
+            if let [(_, i), (_, j)] = *w {
+                let side = (i.min(j), i.max(j), arc);
+                if i != j && !sides.contains(&side) {
+                    sides.push(side);
+                }
+            }
+        }
+    }
+    let angle = |i: usize, j: usize| rad_to_deg((at(j).y - at(i).y).atan2(at(j).x - at(i).x));
+    // The angles from side `i`-`j` to the next side at `i` on its either hand.
+    let beside = |sides: &[Side], i: usize, j: usize| -> Vec<f64> {
+        let others = sides.iter().filter_map(|&(a, b, _)| if a == i { Some(b) } else { (b == i).then_some(a) }).filter(|&o| o != j);
+        others.map(|o| (angle(i, o) - angle(i, j)).rem_euclid(360.0)).collect()
+    };
+    // Longest first: a rectangle's diagonal is longer than its sides, which other diagonals may flank.
+    let length = |s: &Side| (at(s.0).x - at(s.1).x).hypot(at(s.0).y - at(s.1).y);
+    sides.sort_by(|a, b| length(b).total_cmp(&length(a)));
+    let square = |turns: &[f64]| turns.iter().any(|l| *l < 90.0 && turns.iter().any(|r| (l + 360.0 - r - 90.0).abs() <= 1.0));
+    let convex = |turns: &[f64]| {
+        let (left, right) = (turns.iter().copied().fold(f64::INFINITY, f64::min), turns.iter().copied().fold(0.0, f64::max));
+        left + 360.0 - right < 180.0 - 1.0
+    };
+    // A rectangle's crosses go first: they would hide what stands beside a slanted outline's.
+    for corner in [&square as &dyn Fn(&[f64]) -> bool, &convex] {
+        let mut k = 0;
+        while let Some(&(i, j, arc)) = sides.get(k) {
+            if !arc && corner(&beside(&sides, i, j)) && corner(&beside(&sides, j, i)) {
+                sides.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+    // Each side between points already joined closes one region.
+    let mut group: Vec<usize> = (0..points.len()).collect();
+    let mut closed = 0;
+    for (i, j, _) in sides {
+        let (Some(&a), Some(&b)) = (group.get(i), group.get(j)) else { continue };
+        if a == b {
+            closed += 1;
+        } else {
+            group.iter_mut().filter(|g| **g == b).for_each(|g| *g = a);
+        }
+    }
+    closed
+}
+
+/// How many members `lines` hold on each of the `members` layers: per group of lines joined by their
+/// ends its closed [`outlines`], or one when it closes none.
 fn member_counts<'a>(lines: &'a [AssemblyLine], members: &HashSet<String>) -> HashMap<&'a str, usize> {
     let near = |a: Point2, b: Point2| (a.x - b.x).hypot(a.y - b.y) <= TOLERANCE.coincidence_mm;
     let touches = |a: &AssemblyLine, b: &AssemblyLine| a.layer == b.layer && [a.from, a.to].into_iter().any(|p| near(p, b.from) || near(p, b.to));
     let mut counts = HashMap::new();
     let mut rest: Vec<&AssemblyLine> = lines.iter().filter(|l| members.contains(&l.layer)).collect();
     while let Some(seed) = rest.pop() {
-        *counts.entry(seed.layer.as_str()).or_insert(0) += 1;
+        let mut group = Vec::new();
         let mut open = vec![seed];
         while let Some(l) = open.pop() {
             let (touching, others): (Vec<_>, Vec<_>) = std::mem::take(&mut rest).into_iter().partition(|o| touches(l, o));
             open.extend(touching);
             rest = others;
+            group.push(l);
         }
+        *counts.entry(seed.layer.as_str()).or_insert(0) += outlines(&group).max(1);
     }
     counts
 }
@@ -393,6 +594,52 @@ fn is_floor_row(r: &BomRow) -> bool {
     !r.plan && r.area_m2 > 0.0
 }
 
+/// A placed detail: `corner`, `jamb` or `end`, the detail, how many places it stands at and its member lines.
+type Placed = (&'static str, Option<Id>, usize, Vec<AssemblyLine>);
+
+/// The corners, openings and ends placed in `view`, of wall graph `graph`. In a plan, `cover` is its
+/// walls' covers, to which each adds its lines on the band layers.
+fn placed_details(d: &Drawing, view: Id, graph: &WallGraph, mut cover: Option<(&mut Covers, &HashSet<String>)>) -> Vec<Placed> {
+    let mut placed = Vec::new();
+    let mut add = |lines: &[AssemblyLine], arms: &[Arm]| {
+        if let Some((covers, bands)) = &mut cover {
+            cover_placed(covers, graph, lines, arms, bands);
+        }
+    };
+    for c in corner_assembly(d, view).unwrap_or_default() {
+        if c.detail.is_none() || c.skipped.is_some() || c.lines.is_empty() {
+            continue;
+        }
+        placed.push(("corner", c.detail, 1, c.member_lines()));
+        if let Some(j) = graph.junctions.get(c.junction) {
+            let arms = j.arms.iter().enumerate();
+            let arms: Vec<Arm> = arms.filter_map(|(k, a)| Some(Arm { run: a.run, node: j.point, dir: arm_tangent(j, &graph.runs, k)? })).collect();
+            add(&c.lines, &arms);
+        }
+    }
+    for o in opening_assembly(d, view).unwrap_or_default() {
+        if o.detail.is_none() || o.skipped.is_some() || o.lines.is_empty() {
+            continue;
+        }
+        placed.push(("jamb", o.detail, if o.end.is_none() { 2 } else { 1 }, o.member_lines()));
+        if let Some(bridge) = graph.bridges.get(o.bridge) {
+            let (a, b) = o.lines.split_at(o.lines.len() / 2);
+            add(a, arm_at(graph, bridge.a).as_slice());
+            add(b, arm_at(graph, bridge.b).as_slice());
+        }
+    }
+    for e in end_assembly(d, view).unwrap_or_default() {
+        if e.detail.is_none() || e.skipped.is_some() || e.lines.is_empty() {
+            continue;
+        }
+        placed.push(("end", e.detail, 1, e.member_lines()));
+        if let Some(end) = graph.free_ends.get(e.end) {
+            add(&e.lines, arm_at(graph, *end).as_slice());
+        }
+    }
+    placed
+}
+
 /// Every framing count, band length and floor area the assembly plans lay, per (level, item, view), sorted.
 pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
     let Ok(doc) = read_document(d) else { return Vec::new() };
@@ -403,6 +650,7 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
     };
     let laid: Vec<Option<Vec<RunAssembly>>> = doc.views.iter().map(|v| assembly_lines(d, v.id()).ok()).collect();
     let members = member_layers(d, &doc.views, &laid);
+    let bands = band_layers(&doc.views, &laid);
     // (level name, item, view index) → (level order, count, length, area).
     let mut counts: HashMap<(String, String, usize), (f64, usize, f64, f64)> = HashMap::new();
     // The stud lengths.
@@ -441,8 +689,17 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
             None => fixed,
         };
         let section = matches!(v, AnyView::Vertical(x) if x.intent == VerticalIntent::Section && x.placement.is_some());
+        // A plan's storey height, which its band lengths' areas take.
+        let storey = fixed.and_then(|l| storey_height(levels, l));
+        if let Some(l) = fixed
+            && storey.is_none()
+        {
+            top.insert(l.name.clone());
+        }
+        let (graph, _) = graph_and_sides(&p, id);
+        // What a plan's bands cover of its walls, by its runs and its placed details.
+        let mut covers = Covers::new();
         if let Some(runs) = laid.get(vi).and_then(Option::as_ref) {
-            let (graph, _) = graph_and_sides(&p, id);
             let mut side = Cuts::new();
             if let Some(vr) = &vertical {
                 let layers = wall_params(&p, id).opening_layer_ids;
@@ -483,14 +740,8 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                         }
                     }
                 } else {
-                    let storey = level.and_then(|l| storey_height(levels, l));
-                    if let Some(l) = level
-                        && storey.is_none()
-                    {
-                        top.insert(l.name.clone());
-                    }
-                    for (layer, length) in band_lengths(r) {
-                        bump(level, layer.to_owned(), vi, 0, length, storey.map_or(0.0, |h| length * h / 1e6));
+                    for (layer, (length, l)) in band_lines(r) {
+                        cover(&mut covers, &graph, r.run, layer, (l.from, l.to), length);
                     }
                 }
             }
@@ -498,30 +749,17 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                 spans.push((vi, side));
             }
         }
-        // A placed detail: its own row, plus the members drawn inside it (`lines`: its member lines),
-        // at one level.
-        let mut place = |item: String, n: usize, lines: &[AssemblyLine]| {
-            let level = level_of(lines_mid(lines));
-            bump(level, item, vi, n, 0.0, 0.0);
-            for (layer, c) in member_counts(lines, &members) {
+        // A placed detail: its own row, plus the members drawn inside it, at one level.
+        for (kind, detail, n, lines) in placed_details(d, id, &graph, vertical.is_none().then_some((&mut covers, &bands))) {
+            let level = level_of(lines_mid(&lines));
+            bump(level, format!("{} ({kind})", detail_name(detail)), vi, n, 0.0, 0.0);
+            for (layer, c) in member_counts(&lines, &members) {
                 bump(level, layer.to_owned(), vi, c, 0.0, 0.0);
             }
-        };
-        if let Ok(corners) = corner_assembly(d, id) {
-            for c in corners.iter().filter(|c| c.detail.is_some() && c.skipped.is_none() && !c.lines.is_empty()) {
-                place(format!("{} (corner)", detail_name(c.detail)), 1, &c.member_lines());
-            }
         }
-        if let Ok(openings) = opening_assembly(d, id) {
-            for o in openings.iter().filter(|o| o.detail.is_some() && o.skipped.is_none() && !o.lines.is_empty()) {
-                let n = if o.end.is_none() { 2 } else { 1 };
-                place(format!("{} (jamb)", detail_name(o.detail)), n, &o.member_lines());
-            }
-        }
-        if let Ok(ends) = end_assembly(d, id) {
-            for e in ends.iter().filter(|e| e.detail.is_some() && e.skipped.is_none() && !e.lines.is_empty()) {
-                place(format!("{} (end)", detail_name(e.detail)), 1, &e.member_lines());
-            }
+        for ((_, layer), c) in covers {
+            let length = c.length();
+            bump(fixed, layer, vi, 0, length, storey.map_or(0.0, |h| length * h / 1e6));
         }
     }
     for (key, (order, area)) in floors {
@@ -920,8 +1158,9 @@ pub(crate) mod tests {
         without_assembly,
     };
     use crate::schema::{read_document, write_document};
+    use lamb_core::derivation::walls::{RunFace, WallRun};
     use lamb_core::geometry::IDENTITY_TRANSFORM;
-    use lamb_core::model::{Actor, authored_field};
+    use lamb_core::model::{Actor, LinkAnchor, authored_field};
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
     type T<X> = std::result::Result<X, Box<dyn std::error::Error>>;
@@ -2080,6 +2319,127 @@ pub(crate) mod tests {
         ];
         let got = member_counts(&lines, &members);
         assert_eq!(got, HashMap::from([("A", 2), ("B", 1)]));
+    }
+
+    /// The four sides of a rectangle on `STUD`, then its two diagonals when `crossed`.
+    fn stud((x0, y0): (f64, f64), (x1, y1): (f64, f64), crossed: bool) -> Vec<AssemblyLine> {
+        let mut sides = vec![((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))];
+        if crossed {
+            sides.extend([((x0, y0), (x1, y1)), ((x1, y0), (x0, y1))]);
+        }
+        let at = |(x, y): (f64, f64)| Point2 { x, y };
+        sides.into_iter().map(|(a, b)| AssemblyLine { from: at(a), to: at(b), layer: "STUD".into(), arc: None }).collect()
+    }
+
+    fn studs_in(lines: &[AssemblyLine]) -> usize {
+        member_counts(lines, &["STUD".to_owned()].into()).get("STUD").copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn touching_studs_each_count_and_a_crossed_one_counts_once() {
+        for crossed in [false, true] {
+            // Two under one laid flat across them: ends meet at two corners, the rest mid-side.
+            let corner =
+                [stud((0.0, 0.0), (38.0, 140.0), crossed), stud((102.0, 0.0), (140.0, 140.0), crossed), stud((0.0, 140.0), (140.0, 178.0), crossed)]
+                    .concat();
+            assert_eq!(studs_in(&corner), 3, "crossed: {crossed}");
+            let mut pair = [stud((0.0, 0.0), (38.0, 140.0), crossed), stud((38.0, 0.0), (76.0, 140.0), crossed)].concat();
+            assert_eq!(studs_in(&pair), 2, "shared side drawn twice, crossed: {crossed}");
+            pair.remove(1);
+            assert_eq!(studs_in(&pair), 2, "shared side drawn once, crossed: {crossed}");
+            let square = [stud((0.0, 0.0), (89.0, 89.0), crossed), stud((89.0, 0.0), (178.0, 89.0), crossed)].concat();
+            assert_eq!(studs_in(&square), 2, "crossed: {crossed}");
+            let corners = [stud((0.0, 0.0), (38.0, 140.0), crossed), stud((38.0, 140.0), (76.0, 280.0), crossed)].concat();
+            assert_eq!(studs_in(&corners), 2, "sharing one point, crossed: {crossed}");
+            assert_eq!(studs_in(&stud((0.0, 0.0), (38.0, 140.0), crossed)), 1);
+            let apart = [stud((0.0, 0.0), (38.0, 140.0), crossed), stud((20.0, 50.0), (200.0, 90.0), crossed)].concat();
+            assert_eq!(studs_in(&apart), 2, "overlapping mid-line, crossed: {crossed}");
+        }
+        assert_eq!(studs_in(&stud((0.0, 0.0), (38.0, 140.0), true)[..5]), 1, "one diagonal");
+        assert_eq!(studs_in(&stud((0.0, 0.0), (38.0, 140.0), false)[..1]), 1, "a lone line");
+        // A member cut on the slant, with its cross.
+        let mut slant = stud((0.0, 0.0), (38.0, 140.0), true);
+        for p in slant.iter_mut().flat_map(|l| [&mut l.from, &mut l.to]) {
+            p.y += p.x / 2.0;
+        }
+        assert_eq!(studs_in(&slant), 1, "a slanted outline");
+    }
+
+    #[test]
+    fn a_face_drawn_through_a_tee_is_shared_by_its_two_walls_and_a_return_adds_nothing() {
+        let p = |x: f64, y: f64| Point2 { x, y };
+        let l = |a: Point2, b: Point2| AssemblyLine { from: a, to: b, layer: "GYP".into(), arc: None };
+        let node = p(0.0, 0.0);
+        let far = [p(1000.0, 0.0), p(-1000.0, 0.0), p(0.0, 1000.0)];
+        let on = || LinkAnchor { entity_id: Id(1), segment_index: 0, segment_param: 0.0 };
+        let face = || RunFace { from: on(), to: on() };
+        let wall = |&to: &Point2| WallRun { view_id: Id(1), faces: [face(), face()], width: 200.0, centreline: RunCurve::Line { from: node, to } };
+        let runs = far.iter().map(wall).collect();
+        let graph = WallGraph { runs, junctions: Vec::new(), free_ends: Vec::new(), bridges: Vec::new() };
+        let arms: Vec<Arm> = (0..3).filter_map(|i| arm_at(&graph, (i, RunEnd::Start))).collect();
+        let lines = [
+            l(p(-400.0, -90.0), p(300.0, -90.0)),
+            l(p(-400.0, 90.0), p(-50.0, 90.0)),
+            l(p(50.0, 90.0), p(300.0, 90.0)),
+            l(p(50.0, 90.0), p(50.0, 500.0)),
+        ];
+        let covered = |lines: &[AssemblyLine], arms: &[Arm], bands: &HashSet<String>| {
+            let mut covers = Covers::new();
+            cover_placed(&mut covers, &graph, lines, arms, bands);
+            // A second detail over the same part of the walls adds nothing.
+            cover_placed(&mut covers, &graph, lines, arms, bands);
+            covers.into_values().map(Cover::length).sum::<f64>()
+        };
+        let bands: HashSet<String> = ["GYP".to_owned()].into();
+        assert!(close(covered(&lines, &arms, &bands), 700.0 + 410.0));
+        assert!(close(covered(&lines[3..], &arms[..1], &bands), 0.0));
+        assert!(close(covered(&lines, &arms, &HashSet::new()), 0.0));
+    }
+
+    /// Draws in the detail `name` a `SHEATHING` band along `lines`, two face lines of a 12 mm sheet each.
+    fn sheathe(s: &mut Session, name: &str, lines: &[[[f64; 2]; 2]], plan: Id) -> R {
+        let id = view_named(s, name)?;
+        s.execute("editview", &json!({ "viewId": id.0 }))?;
+        use_layer(s, "SHEATHING")?;
+        for [a, b] in lines {
+            line(s, *a, *b)?;
+        }
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn corners_and_jambs_order_the_sheathing_and_the_studs_they_draw() -> R {
+        // 5000 x 4000 to its outside faces, one 1000 window.
+        let (mut s, plan) = window_room(false, true)?;
+        let l1 = add_level(&mut s, "Level 1", 0.0)?;
+        add_level(&mut s, "Level 2", 3000.0)?;
+        place(&mut s, plan, l1)?;
+        corner_detail(&mut s, plan, "exterior_face", false, (0.0, 4000.0))?;
+        let d1 = view_named(&s, "D1")?;
+        repeat_on(&mut s, d1, "STUD")?;
+        // The sheathing stands on the exterior face, its other line 12 into the wall; a jamb's returns into the opening.
+        sheathe(&mut s, "D1", &[[[0.0, 0.0], [1000.0, 0.0]], [[0.0, 12.0], [1000.0, 12.0]]], plan)?;
+        let corner = [[[-1000.0, 0.0], [0.0, 0.0]], [[0.0, 0.0], [0.0, 1000.0]], [[-1000.0, 12.0], [-12.0, 12.0]], [[-12.0, 12.0], [-12.0, 1000.0]]];
+        sheathe(&mut s, "CD", &corner, plan)?;
+        sheathe(&mut s, "JD", &[[[-300.0, 0.0], [0.0, 0.0]], [[-300.0, 12.0], [0.0, 12.0]], [[0.0, 0.0], [0.0, 200.0]]], plan)?;
+        let (cd, jd) = (view_named(&s, "CD")?, view_named(&s, "JD")?);
+        for (x, y) in [((-50.0, 50.0), (-12.0, 140.0)), ((-140.0, 50.0), (-102.0, 140.0)), ((-140.0, 140.0), (-12.0, 178.0))] {
+            draw_rect(&mut s, cd, "STUD", x, y, plan)?;
+        }
+        draw_rect(&mut s, jd, "STUD", (-38.0, 50.0), (0.0, 190.0), plan)?;
+        draw_rect(&mut s, jd, "STUD", (-76.0, 50.0), (-38.0, 190.0), plan)?;
+        let d = s.doc()?;
+        assert!(corner_assembly(d, plan)?.iter().all(|c| c.skipped.is_none()), "{:?}", corner_assembly(d, plan)?);
+        let rows = bom_rows(d);
+        let length = 2.0 * (5000.0 + 4000.0) - 1000.0;
+        assert!(close(length_of(&rows, "SHEATHING"), length), "{rows:?}");
+        let area: f64 = rows.iter().filter(|r| r.item == "SHEATHING").map(|r| r.area_m2).sum();
+        assert!(close(area, length * 3000.0 / 1e6), "{rows:?}");
+        assert_eq!(count_of(&rows, "STUD"), copies(d, plan)? + 3 * 4 + 2 * 2, "{rows:?}");
+        assert!(close(length_of(&rows, "STUD"), 0.0), "a member layer that is no band has no length: {rows:?}");
+        assert!(!rows.iter().any(|r| r.item.starts_with("CRN") || r.item == "JAMB"), "{rows:?}");
+        Ok(())
     }
 
     fn boms(s: &Session) -> T<Vec<Table>> {
