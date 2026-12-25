@@ -18,19 +18,30 @@
 //! continuation sheet belongs to one schedule and is reused by it in part order, never renumbered.
 //! A part no longer needed is removed, and with it a continuation sheet holding nothing else but
 //! its generated frame and drawing titles.
+//!
+//! Short schedules share a sheet (LAMB T828). The five of [`SCHEDULES`] each have a sheet of their own,
+//! and the one a schedule's table stands on is its home ([`home_of`]). When SHEETSET first makes a
+//! schedule, it goes whole under the last part of the one before it in the set, [`GAP`] below the lowest
+//! table there, if it fits the usable area; if not, on its own sheet. The numbers do not close up. A
+//! table standing on another schedule's sheet is stacked, and is never cut into parts. It stays where it
+//! stands until it overlaps another table, when it moves down to clear it by [`GAP`], or it no longer fits,
+//! when it moves to its own sheet. Of two stacked tables that overlap, the later schedule moves. A schedule
+//! with a sheet of its own keeps it.
 
 use cadcraft_doc::{Common, Drawing, Entity, EntityKind, Handle, Space, Table, TableCell};
 use cadcraft_engine::{Result, Session};
-use cadcraft_geom::{Bounds2, Vec3};
+use cadcraft_geom::{Bounds2, Vec2, Vec3};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
 
-use crate::bom::{Refreshed, ensure_sheet_layout, fit_rows, layout_sheet, same_heights};
+use crate::bom::{self, Refreshed, ensure_sheet_layout, fit_rows, layout_sheet, same_heights};
 use crate::commands::other;
+use crate::schedule::titled_on;
 use crate::sheets::usable_area;
 use crate::sheetset::{LIST_SHEET, renumber_tabs, tab_names};
 use crate::titleblock::FRAME_LAYER;
 use crate::vptitles::TITLE_LAYER;
+use crate::{floorareas, rooms, schedule, walltypes};
 
 /// Between two parts on a sheet, paper mm.
 const GAP: f64 = 10.0;
@@ -40,6 +51,15 @@ const FIRST_SHEET: u32 = 11;
 const FIRST_AFTER_LIST: u32 = 2;
 /// The title and header rows every part has.
 const HEAD_ROWS: usize = 2;
+
+/// The set's schedules in set order: each one's own sheet and title.
+const SCHEDULES: [(&str, &str); 5] = [
+    (bom::DEFAULT_LAYOUT, bom::BOM_TITLE),
+    (schedule::DEFAULT_LAYOUT, schedule::OPENING_TITLE),
+    (rooms::DEFAULT_LAYOUT, rooms::ROOM_TITLE),
+    (walltypes::DEFAULT_LAYOUT, walltypes::WALL_TYPES_TITLE),
+    (floorareas::DEFAULT_LAYOUT, floorareas::FLOOR_AREAS_TITLE),
+];
 
 /// Whether a data row stays in the same part as the row above it.
 pub(crate) type Glued = fn(&[TableCell]) -> bool;
@@ -125,6 +145,37 @@ fn held(d: &Drawing, home: &str, title: &str) -> Vec<Held> {
     all
 }
 
+/// Whether `title` is the schedule whose own sheet is `own`.
+fn is_schedule(own: &str, title: &str) -> bool {
+    SCHEDULES.contains(&(own, title))
+}
+
+/// The sheet the schedule `title` stands on: its own, else another schedule's own sheet with a table of
+/// exactly that title, else a continuation sheet with one.
+fn stands_on(d: &Drawing, own: &str, title: &str) -> Option<String> {
+    if titled_on(d, own, title).is_some() {
+        return Some(own.to_owned());
+    }
+    if !is_schedule(own, title) {
+        return None;
+    }
+    let mut continued: Vec<&str> =
+        d.layouts.iter().map(|l| l.name.as_str()).filter(|n| sheet_number(n, family(own)).is_some_and(|k| k >= first_sheet(own))).collect();
+    continued.sort_unstable();
+    SCHEDULES.iter().map(|(sheet, _)| *sheet).chain(continued).find(|sheet| titled_on(d, sheet, title).is_some()).map(str::to_owned)
+}
+
+/// The home of the table `title` whose own sheet is `own`: where it stands, else `own`.
+pub(crate) fn home_of(d: &Drawing, own: &str, title: &str) -> String {
+    stands_on(d, own, title).unwrap_or_else(|| own.to_owned())
+}
+
+/// Whether `layout` holds tables, or parts, of more than one schedule.
+pub(crate) fn shares_schedules(d: &Drawing, layout: &str) -> bool {
+    let Some(l) = d.layout(layout) else { return false };
+    SCHEDULES.iter().filter(|(_, title)| l.entities.iter().any(|e| part_number(e, title).is_some())).count() > 1
+}
+
 /// The usable area of `layout`'s sheet.
 fn area_of(d: &Drawing, layout: &str) -> Result<Bounds2> {
     Ok(usable_area(&layout_sheet(d, layout)?))
@@ -136,6 +187,26 @@ fn top_left(area: &Bounds2) -> Point2 {
 
 fn fits_under(t: &Table, top: f64, area: &Bounds2) -> bool {
     t.row_heights.iter().sum::<f64>() <= top - area.min.y + TOLERANCE.coincidence_mm
+}
+
+fn height(t: &Table) -> f64 {
+    t.row_heights.iter().sum()
+}
+
+/// The paper `t` covers with its top at `top`.
+fn covers(t: &Table, top: f64) -> Bounds2 {
+    let (x, w): (f64, f64) = (t.insert.x, t.col_widths.iter().sum());
+    Bounds2 { min: Vec2::new(x, top - height(t)), max: Vec2::new(x + w, top) }
+}
+
+fn beside(a: &Bounds2, b: &Bounds2) -> bool {
+    let tol = TOLERANCE.coincidence_mm;
+    a.max.x <= b.min.x + tol || b.max.x <= a.min.x + tol
+}
+
+fn overlap(a: &Bounds2, b: &Bounds2) -> bool {
+    let tol = TOLERANCE.coincidence_mm;
+    !beside(a, b) && a.min.y < b.max.y - tol && b.min.y < a.max.y - tol
 }
 
 /// `layout`'s usable top-left, when the table `make` builds there ends on the sheet.
@@ -356,11 +427,180 @@ fn seat_tabs(d: &mut Drawing, home: &str, made: &[String]) {
     }
 }
 
-/// Brings the schedule `title` on its home sheet up to what `make` builds, in as many parts as its
+/// The tables on `sheet`, each with what it covers.
+fn tables_on<'a>(d: &'a Drawing, sheet: &str) -> impl Iterator<Item = (&'a Entity, Bounds2)> {
+    d.layout(sheet).into_iter().flat_map(|l| l.entities.iter()).filter_map(|e| match &e.kind {
+        EntityKind::Table(t) => Some((e.as_ref(), covers(t, t.insert.y))),
+        _ => None,
+    })
+}
+
+/// Where the new schedule `title` goes when it shares a sheet, and its table: whole, under the last part
+/// of the schedule before it that is in the set. `None` when it does not fit there.
+fn room_under_last(d: &Drawing, title: &str, make: &dyn Fn(Point2) -> Table) -> Result<Option<(String, Table)>> {
+    let mut before = SCHEDULES.iter().rev().skip_while(|(_, t)| *t != title).skip(1);
+    let Some(last) = before.find_map(|(own, t)| held(d, &home_of(d, own, t), t).pop()) else { return Ok(None) };
+    let Some(EntityKind::Table(above)) = d.entity(last.handle).map(|e| &e.kind) else { return Ok(None) };
+    let mut table = fit_rows(d, make(Point2 { x: above.insert.x, y: above.insert.y }));
+    let column = covers(&table, table.insert.y);
+    let lowest = tables_on(d, &last.layout).map(|(_, b)| b).filter(|b| !beside(b, &column)).map(|b| b.min.y).fold(f64::INFINITY, f64::min);
+    let top = lowest - GAP;
+    let (area, tol) = (area_of(d, &last.layout)?, TOLERANCE.coincidence_mm);
+    let fits = column.min.x >= area.min.x - tol && column.max.x <= area.max.x + tol && top <= area.max.y + tol && fits_under(&table, top, &area);
+    table.insert.y = top;
+    Ok(fits.then_some((last.layout, table)))
+}
+
+/// The highest top, at or under its own, at which the stacked `t`, the entity `me` of `sheet`, clears every
+/// table there but the later schedules stacked with it, which make way for it.
+fn clear_top(d: &Drawing, sheet: &str, title: &str, me: Handle, t: &Table) -> f64 {
+    let later: Vec<&str> = SCHEDULES.iter().skip_while(|(_, x)| *x != title).skip(1).filter(|(own, _)| *own != sheet).map(|(_, x)| *x).collect();
+    let fixed: Vec<Bounds2> =
+        tables_on(d, sheet).filter(|(e, _)| e.handle != me && !later.iter().any(|x| part_number(e, x) == Some(1))).map(|(_, b)| b).collect();
+    let mut top = t.insert.y;
+    while let Some(b) = fixed.iter().find(|b| overlap(&covers(t, top), b)) {
+        top = b.min.y - GAP;
+    }
+    top
+}
+
+/// Brings the schedule `title`, stacked on `sheet`, up to what `make` builds: at `at`, else where it
+/// stands, moved down when it overlaps a table there, and moved to its own sheet when it does not fit.
+fn refresh_stacked(
+    d: &mut Drawing,
+    (own, title): (&str, &str),
+    sheet: &str,
+    at: Option<Point2>,
+    make: &dyn Fn(Point2) -> Table,
+    glued: Option<Glued>,
+) -> Result<Vec<SheetChange>> {
+    let Some((handle, now)) = titled_on(d, sheet, title) else { return Ok(Vec::new()) };
+    let mut want = fit_rows(d, make(at.unwrap_or(Point2 { x: now.insert.x, y: now.insert.y })));
+    let asked = want.insert.y;
+    if at.is_none() {
+        want.insert.y = clear_top(d, sheet, title, handle, &want);
+    }
+    let tol = TOLERANCE.coincidence_mm;
+    let moved = at.is_some() || asked - want.insert.y > tol;
+    if (moved || height(&want) > height(&now) + tol) && !fits_under(&want, want.insert.y, &area_of(d, sheet)?) {
+        d.remove_entity(handle);
+        let mut out = write_own(d, own, title, at, make, glued)?;
+        let gone = left(d, own, title, &Held { layout: sheet.to_owned(), handle, n: 1 });
+        if d.layout(sheet).is_none() {
+            out.push(gone);
+        }
+        return Ok(out);
+    }
+    let changed = update_part(d, handle, &want)?;
+    Ok(changed.then(|| SheetChange { layout: sheet.to_owned(), title: title.to_owned(), what: Some(Refreshed::Updated) }).into_iter().collect())
+}
+
+/// Brings the schedule `title` on its own sheet up to what `make` builds, in parts when `glued` says
+/// how to cut it, else whole.
+fn write_own(
+    d: &mut Drawing,
+    own: &str,
+    title: &str,
+    at: Option<Point2>,
+    make: &dyn Fn(Point2) -> Table,
+    glued: Option<Glued>,
+) -> Result<Vec<SheetChange>> {
+    match glued {
+        Some(glued) => refresh_parts(d, own, title, at, make, glued),
+        None => {
+            let what = bom::refresh_on(d, own, title, at, make)?;
+            Ok(what.map(|w| SheetChange { layout: own.to_owned(), title: title.to_owned(), what: Some(w) }).into_iter().collect())
+        }
+    }
+}
+
+/// Brings the table `title`, whose own sheet is `home`, up to what `make` builds, where it stands: at
+/// `at` when given. One not in the set yet shares the sheet of the schedule before it when it fits
+/// there, else opens its own. Returns what changed, a sheet each; nothing out of date changes nothing.
+pub(crate) fn refresh(
+    d: &mut Drawing,
+    home: &str,
+    title: &str,
+    at: Option<Point2>,
+    make: &dyn Fn(Point2) -> Table,
+    glued: Glued,
+) -> Result<Vec<SheetChange>> {
+    refresh_home(d, home, title, at, make, Some(glued))
+}
+
+/// As [`refresh`]; without `glued` the table is never cut into parts.
+pub(crate) fn refresh_home(
+    d: &mut Drawing,
+    own: &str,
+    title: &str,
+    at: Option<Point2>,
+    make: &dyn Fn(Point2) -> Table,
+    glued: Option<Glued>,
+) -> Result<Vec<SheetChange>> {
+    let new =
+        is_schedule(own, title) && at.is_none() && d.layout(own).is_none() && stands_on(d, own, title).is_none() && held(d, own, title).is_empty();
+    if new && let Some((layout, table)) = room_under_last(d, title, make)? {
+        d.add(&Space::Paper(layout.clone()), Common::default(), EntityKind::Table(table)).map_err(other)?;
+        return Ok(vec![SheetChange { layout, title: title.to_owned(), what: Some(Refreshed::Made) }]);
+    }
+    rewrite(d, own, title, at, make, glued)
+}
+
+/// As [`refresh_home`], but one not in the set yet opens its own sheet.
+fn rewrite(
+    d: &mut Drawing,
+    own: &str,
+    title: &str,
+    at: Option<Point2>,
+    make: &dyn Fn(Point2) -> Table,
+    glued: Option<Glued>,
+) -> Result<Vec<SheetChange>> {
+    match stands_on(d, own, title) {
+        Some(sheet) if sheet != own => refresh_stacked(d, (own, title), &sheet, at, make, glued),
+        _ => write_own(d, own, title, at, make, glued),
+    }
+}
+
+/// Moves the schedule `title` clear of the tables it overlaps, when it is stacked.
+pub(crate) fn settle(d: &mut Drawing, own: &str, title: &str) -> Result<Vec<SheetChange>> {
+    let Some(sheet) = stands_on(d, own, title).filter(|sheet| sheet != own) else { return Ok(Vec::new()) };
+    let Some((_, now)) = titled_on(d, &sheet, title) else { return Ok(Vec::new()) };
+    let make = |at: Point2| Table { insert: Vec3::new(at.x, at.y, 0.0), ..now.clone() };
+    refresh_stacked(d, (own, title), &sheet, None, &make, None)
+}
+
+/// A schedule command's write of the schedule `title` at its home, one not in the set yet on its own
+/// sheet; the other schedules then make way. With `own_asked` one stacked elsewhere moves to its own
+/// sheet. Returns whether the drawing changed.
+pub(crate) fn write_at_home(
+    d: &mut Drawing,
+    (own, title): (&str, &str),
+    own_asked: bool,
+    at: Option<Point2>,
+    make: &dyn Fn(Point2) -> Table,
+    glued: Option<Glued>,
+) -> Result<bool> {
+    let mut changed = false;
+    if own_asked
+        && let Some(sheet) = stands_on(d, own, title).filter(|sheet| sheet != own)
+        && let Some((handle, _)) = titled_on(d, &sheet, title)
+    {
+        d.remove_entity(handle);
+        left(d, own, title, &Held { layout: sheet, handle, n: 1 });
+        changed = true;
+    }
+    changed |= !rewrite(d, own, title, at, make, glued)?.is_empty();
+    for (own, other_title) in SCHEDULES.iter().filter(|(_, t)| *t != title) {
+        changed |= !settle(d, own, other_title)?.is_empty();
+    }
+    Ok(changed)
+}
+
+/// Brings the schedule `title` on the sheet `home` up to what `make` builds, in as many parts as its
 /// rows need: with part 1 at `at`, else where it stands, else at the sheet's usable top-left.
 /// Returns what changed, a sheet each: the sheets written in part order, then those the schedule
 /// left. Nothing out of date changes nothing.
-pub(crate) fn refresh(
+fn refresh_parts(
     d: &mut Drawing,
     home: &str,
     title: &str,
@@ -871,7 +1111,7 @@ mod tests {
             assert!(!text_fits(&d, &raw), "{title}: 7 mm rows do not hold it");
             let make = |at: Point2| Table { insert: Vec3::new(at.x, at.y, 0.0), ..raw.clone() };
             refresh(&mut d, home, title, None, &make, |_| false)?;
-            let t = crate::bom::titled_table(&d, home, title).ok_or("no table")?;
+            let t = crate::bom::titled_table(&d, &home_of(&d, home, title), title).ok_or("no table")?;
             assert!(text_fits(&d, t), "{title}: {:?}", t.row_heights);
             for (i, h) in t.row_heights.iter().enumerate() {
                 let is_tall = i.checked_sub(HEAD_ROWS).is_some_and(|k| tall.contains(&k));
@@ -993,6 +1233,139 @@ mod tests {
         assert_eq!(write(&mut d, 200)?, []);
         assert_eq!(write_types(&mut d)?, []);
         Ok(())
+    }
+
+    const OPENINGS: (&str, &str) = ("A602", "Opening Schedule");
+    const ROOMS: (&str, &str) = ("A603", "Room Schedule");
+
+    /// A project on ARCH D with 45 windows and `n` rooms, the first `listed` windows in the schedule and
+    /// the Room Schedule stacked under it.
+    fn stacked(listed: usize, n: usize) -> T<Session> {
+        let mut s = project("ARCH D")?;
+        windows(&mut s, 45)?;
+        rooms(&mut s, n)?;
+        let rows = crate::schedule::opening_rows(s.doc()?);
+        let d = s.doc_mut()?;
+        refresh(d, OPENINGS.0, OPENINGS.1, None, &|at| crate::schedule::opening_table(&rows[..listed], at), |_| false)?;
+        crate::rooms::refresh_room_schedule(d)?;
+        assert_eq!(home_of(d, ROOMS.0, ROOMS.1), "A602");
+        assert!(d.layout("A603").is_none());
+        Ok(s)
+    }
+
+    fn on(s: &Session, sheet: &str, title: &str) -> T<Table> {
+        Ok(titled_on(s.doc()?, sheet, title).ok_or_else(|| format!("no {title} on {sheet}"))?.1)
+    }
+
+    fn bottom(t: &Table) -> f64 {
+        t.insert.y - height(t)
+    }
+
+    #[test]
+    fn a_growing_table_pushes_the_one_under_it_down_and_one_that_no_longer_fits_moves_to_its_own_sheet() -> R {
+        let mut s = stacked(5, 5)?;
+        let was = on(&s, "A602", ROOMS.1)?.insert;
+        let undo = s.state()?.undo.len();
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo + 1, "one undo step");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A602 Opening Schedule updated, Room Schedule updated")), "{r}");
+        let (openings, room) = (on(&s, "A602", OPENINGS.1)?, on(&s, "A602", ROOMS.1)?);
+        assert!(room.insert.y < was.y && room.insert.x == was.x);
+        assert!((bottom(&openings) - room.insert.y - GAP).abs() < 1e-6, "clear by the gap");
+        assert!(s.doc()?.layout("A603").is_none());
+
+        rooms(&mut s, 60)?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A603 Room Schedule")), "{r}");
+        assert!(titled_on(s.doc()?, "A602", ROOMS.1).is_none(), "it left A602");
+        let whole = room_table(&room_rows(s.doc()?), Point2 { x: 0.0, y: 0.0 });
+        assert_eq!(check(s.doc()?, "A603", ROOMS.1, &whole)?.len(), 1, "whole");
+        assert_eq!(on(&s, "A602", OPENINGS.1)?, openings);
+
+        // It keeps that sheet when it would fit under the openings again.
+        rooms(&mut s, 3)?;
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(home_of(s.doc()?, ROOMS.0, ROOMS.1), "A603");
+        let undo = s.state()?.undo.len();
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo, "a second run changes nothing");
+        Ok(())
+    }
+
+    #[test]
+    fn the_commands_update_a_stacked_table_where_it_stands_and_make_way() -> R {
+        let mut s = stacked(5, 5)?;
+        rooms(&mut s, 7)?;
+        let at = on(&s, "A602", ROOMS.1)?.insert;
+        let undo = s.state()?.undo.len();
+        let r = s.execute("roomschedule", &json!({}))?;
+        assert_eq!((r["layout"].as_str(), s.state()?.undo.len()), (Some("A602"), undo + 1), "{r}");
+        let t = on(&s, "A602", ROOMS.1)?;
+        assert_eq!((t.insert, t.cells.len()), (at, HEAD_ROWS + 7 + 1));
+        assert!(s.doc()?.layout("A603").is_none());
+
+        s.execute("openingschedule", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo + 2);
+        assert!((bottom(&on(&s, "A602", OPENINGS.1)?) - on(&s, "A602", ROOMS.1)?.insert.y - GAP).abs() < 1e-6);
+
+        // One moved by hand, touching nothing, stays.
+        let h = titled_on(s.doc()?, "A602", ROOMS.1).ok_or("no table")?.0;
+        s.doc_mut()?.modify_entity(h, |e| {
+            if let EntityKind::Table(t) = &mut e.kind {
+                t.insert = Vec3::new(500.0, 300.0, 0.0);
+            }
+        })?;
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(on(&s, "A602", ROOMS.1)?.insert, Vec3::new(500.0, 300.0, 0.0));
+
+        // Asked for on its own sheet, it moves there: it stands once in the set.
+        let r = s.execute("roomschedule", &json!({ "layout": "A603" }))?;
+        assert_eq!(r["layout"], "A603");
+        assert!(titled_on(s.doc()?, "A602", ROOMS.1).is_none() && titled_on(s.doc()?, "A603", ROOMS.1).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn schedules_with_sheets_of_their_own_keep_them() -> R {
+        let mut s = project("ARCH D")?;
+        windows(&mut s, 3)?;
+        rooms(&mut s, 3)?;
+        // As every set was before schedules shared a sheet.
+        s.execute("openingschedule", &json!({}))?;
+        s.execute("roomschedule", &json!({}))?;
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!((home_of(s.doc()?, "A602", OPENINGS.1), home_of(s.doc()?, "A603", ROOMS.1)), ("A602".into(), "A603".into()));
+        let undo = s.state()?.undo.len();
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(s.state()?.undo.len(), undo, "a second run changes nothing");
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_schedule_stands_under_the_last_part_of_a_long_one() -> R {
+        let mut s = project("A3")?;
+        rooms(&mut s, 4)?;
+        for n in 150..200 {
+            let mut d = s.doc()?.clone();
+            write(&mut d, n)?;
+            let bom = parts(&d, HOME, TITLE);
+            crate::rooms::refresh_room_schedule(&mut d)?;
+            let home = home_of(&d, ROOMS.0, ROOMS.1);
+            if home == "A603" {
+                continue; // No room under this one.
+            }
+            let (sheet, last) = bom.last().ok_or("no parts")?;
+            assert!(bom.len() > 1 && home == *sheet && sheet.starts_with("A61"), "{home} {sheet}");
+            let t = titled_on(&d, &home, ROOMS.1).ok_or("no table")?.1;
+            assert!((t.insert.x - last.insert.x).abs() < 1e-6 && t.insert.y <= bottom(last) - GAP + 1e-6);
+            assert_eq!(crate::rooms::refresh_room_schedule(&mut d)?, [], "it is found there again");
+            assert_eq!(parts(&d, HOME, TITLE), bom);
+            // The BOM shortens: its sheet stays for the rooms.
+            write(&mut d, 5)?;
+            assert_eq!(home_of(&d, ROOMS.0, ROOMS.1), home);
+            return Ok(());
+        }
+        Err("no length left room under its last part".into())
     }
 
     #[test]

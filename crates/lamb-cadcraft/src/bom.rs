@@ -79,7 +79,8 @@
 //! layout titled `Framing BOM` is replaced; one undo step. On `A601` a table too long for the sheet
 //! continues in further parts and sheets ([`crate::longtable`], LAMB T799), part 1 staying where it
 //! stands without `at`, a level's `total` rows never first in a part, and `layout` and `handle` are
-//! part 1's; on any other layout it is one table. Nothing to count is refused, nothing
+//! part 1's; on any other layout it is one table. Without `layout`, a BOM already standing on another
+//! schedule's sheet is updated there (LAMB T828). Nothing to count is refused, nothing
 //! changed. Returns `{layout, handle, rows: [{level, item, count, eachMm, lengthMm, areaM2, view}],
 //! totals: [{level, item, count, eachMm, lengthMm, areaM2, order}], message}`, `order` a total's
 //! `{pieces, lengthMm?, widthMm?, heightMm?}` or null, the message's item count
@@ -621,8 +622,20 @@ pub(crate) enum Refreshed {
 
 /// Brings the table titled `title` on `layout` up to what `make` builds, where it stands: a table
 /// with the same cell text and row heights ([`fit_rows`]) is left alone (`None`), a different one replaced at its own corner, a
-/// missing one written at `default_at`, or else the sheet's usable top-left.
+/// missing one written at `default_at`, or else the sheet's usable top-left. One of the set's schedules, `layout` being its own
+/// sheet, is brought up to date at its home, and a missing one may share a sheet ([`longtable::refresh_home`]).
 pub(crate) fn refresh_table(
+    d: &mut Drawing,
+    layout: &str,
+    title: &str,
+    default_at: Option<Point2>,
+    make: &dyn Fn(Point2) -> Table,
+) -> Result<Option<Refreshed>> {
+    Ok(longtable::refresh_home(d, layout, title, default_at, make, None)?.first().and_then(|c| c.what))
+}
+
+/// As [`refresh_table`], on `layout` whatever the table.
+pub(crate) fn refresh_on(
     d: &mut Drawing,
     layout: &str,
     title: &str,
@@ -670,17 +683,18 @@ pub(crate) fn refresh_bom(d: &mut Drawing) -> Result<Vec<SheetChange>> {
     longtable::refresh(d, DEFAULT_LAYOUT, BOM_TITLE, None, &|at| sized_bom_table(&rows, &sizes, at), is_total)
 }
 
-/// Whether the table titled `title` on `layout` reaches below the sheet's usable area.
+/// Whether the table titled `title`, whose own sheet is `layout`, reaches below the usable area of the sheet it stands on.
 pub(crate) fn table_runs_off(d: &Drawing, layout: &str, title: &str) -> Result<bool> {
-    let Some(t) = titled_table(d, layout, title) else { return Ok(false) };
-    let area = usable_area(&layout_sheet(d, layout)?);
+    let layout = longtable::home_of(d, layout, title);
+    let Some(t) = titled_table(d, &layout, title) else { return Ok(false) };
+    let area = usable_area(&layout_sheet(d, &layout)?);
     Ok(t.insert.y - t.row_heights.iter().sum::<f64>() < area.min.y - TOLERANCE.coincidence_mm)
 }
 
 pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
-    let layout = match p.get("layout").filter(|v| !v.is_null()) {
-        None => DEFAULT_LAYOUT.to_owned(),
-        Some(v) => v.as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad("bomtable", "`layout` must be a layout name"))?.to_owned(),
+    let asked = match p.get("layout").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad("bomtable", "`layout` must be a layout name"))?),
     };
     let at = match p.get("at").filter(|v| !v.is_null()) {
         None => None,
@@ -695,15 +709,19 @@ pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
     let mut d = d0.clone();
     let sizes = read_document(&d).map_err(other)?.stock_sizes;
     let make = |at| sized_bom_table(&rows, &sizes, at);
-    let handle = if layout == DEFAULT_LAYOUT {
-        let at = match at {
-            Some(at) => Some(at),
-            None => longtable::corner_if_whole(&d, &layout, &make)?,
-        };
-        longtable::refresh(&mut d, &layout, BOM_TITLE, at, &make, is_total)?;
-        titled_on(&d, &layout, BOM_TITLE).ok_or_else(|| other("The BOM was not written"))?.0
-    } else {
-        write_table(&mut d, &layout, BOM_TITLE, at, &make)?
+    let (layout, handle) = match asked.filter(|l| *l != DEFAULT_LAYOUT) {
+        None => {
+            let own = asked.is_some() || longtable::home_of(&d, DEFAULT_LAYOUT, BOM_TITLE) == DEFAULT_LAYOUT;
+            let at = match at {
+                None if own => longtable::corner_if_whole(&d, DEFAULT_LAYOUT, &make)?,
+                at => at,
+            };
+            longtable::write_at_home(&mut d, (DEFAULT_LAYOUT, BOM_TITLE), asked.is_some(), at, &make, Some(is_total))?;
+            let home = longtable::home_of(&d, DEFAULT_LAYOUT, BOM_TITLE);
+            let handle = titled_on(&d, &home, BOM_TITLE).ok_or_else(|| other("The BOM was not written"))?.0;
+            (home, handle)
+        }
+        Some(layout) => (layout.to_owned(), write_table(&mut d, layout, BOM_TITLE, at, &make)?),
     };
     longtable::commit(s, d)?;
     let totals = level_totals(&rows);

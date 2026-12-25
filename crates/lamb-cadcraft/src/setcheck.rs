@@ -214,7 +214,7 @@ impl<'a> Checker<'a> {
         let type_rows = walltypes::wall_type_rows(d);
         let areas = floorareas::floor_areas(d);
         let notes = self.doc.sheet_info.as_ref().map(|i| i.notes.as_slice()).unwrap_or_default();
-        // (home sheet, title, what SHEETSET would write, whether it continues on other sheets)
+        // (own sheet, title, what SHEETSET would write, whether it continues on other sheets)
         let tables: [(&str, &str, Option<Table>, bool); 7] = [
             (LIST_SHEET, LIST_TITLE, list_table(d, at)?, false),
             (LIST_SHEET, NOTES_TITLE, notes_table(notes, at), true),
@@ -230,8 +230,10 @@ impl<'a> Checker<'a> {
             (floorareas::DEFAULT_LAYOUT, floorareas::FLOOR_AREAS_TITLE, (!areas.is_empty()).then(|| floorareas::floor_area_table(&areas, at)), false),
         ];
         let mut stale: Vec<(usize, String, String)> = Vec::new();
-        for (home, title, want, long) in tables {
+        for (own, title, want, long) in tables {
             let Some(want) = want else { continue };
+            let home = longtable::home_of(d, own, title);
+            let home = home.as_str();
             let now = if long { longtable::joined_text(d, home, title) } else { bom::titled_table(d, home, title).map(longtable::text_of) };
             let state = match now {
                 None => "missing",
@@ -572,11 +574,11 @@ mod tests {
     fn a_table_is_judged_by_its_text_alone() -> R {
         let (mut s, ..) = house()?;
         s.execute("room", &json!({ "at": {"x": 2500, "y": 2000}, "name": "Kitchen" }))?;
-        assert_eq!(message(&mut s)?, "A603 Room Schedule is out of date: run SHEETSET");
+        assert_eq!(message(&mut s)?, "A602 Room Schedule is out of date: run SHEETSET");
         relaid(&mut s)?;
 
         // Moved by hand.
-        let h = schedule::titled_on(s.doc()?, "A603", rooms::ROOM_TITLE).ok_or("no table")?.0;
+        let h = schedule::titled_on(s.doc()?, "A602", rooms::ROOM_TITLE).ok_or("no table")?.0;
         s.doc_mut()?.modify_entity(h, |e| {
             if let EntityKind::Table(t) = &mut e.kind {
                 t.insert.x += 40.0;
@@ -585,11 +587,11 @@ mod tests {
         })?;
         assert_eq!(message(&mut s)?, COMPLETE);
 
-        // Erased, its sheet kept.
+        // Erased, the openings above it kept.
         s.doc_mut()?.remove_entity(h);
-        // The list is behind too: a sheet is titled by its table.
+        // The list is not behind: two schedules still share the sheet.
         let stale: Vec<String> = of(&mut s, "outOfDate")?.into_iter().map(|f| f.2).collect();
-        assert_eq!(stale, ["A001 Drawing List is out of date: run SHEETSET", "A603 Room Schedule is missing: run SHEETSET"]);
+        assert_eq!(stale, ["A603 Room Schedule is missing: run SHEETSET"]);
         relaid(&mut s)?;
 
         // Reordered or renamed: only the printed list is behind, and SHEETSET keeps the user's order.
@@ -786,7 +788,7 @@ mod tests {
             [
                 "A109 has no viewport and no table",
                 "A001 Drawing List is out of date: run SHEETSET",
-                "A603 Room Schedule is out of date: run SHEETSET",
+                "A602 Room Schedule is out of date: run SHEETSET",
                 "A101: 11 rooms are in no closed space",
                 "Title strip: project name, address, drawn by and date are empty",
             ]

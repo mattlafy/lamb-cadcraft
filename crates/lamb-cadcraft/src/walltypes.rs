@@ -513,9 +513,10 @@ mod tests {
         Ok((s, [d1, sd]))
     }
 
-    /// Every cell of the A604 table below its header row.
+    /// Every cell of the table below its header row, on the sheet it stands on.
     fn body(s: &Session) -> T<Vec<Vec<String>>> {
-        let (_, t) = crate::schedule::titled_on(s.doc()?, DEFAULT_LAYOUT, WALL_TYPES_TITLE).ok_or("no table")?;
+        let home = longtable::home_of(s.doc()?, DEFAULT_LAYOUT, WALL_TYPES_TITLE);
+        let (_, t) = crate::schedule::titled_on(s.doc()?, &home, WALL_TYPES_TITLE).ok_or("no table")?;
         assert_eq!(t.cells[1].iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), HEADER);
         Ok(t.cells[2..].iter().map(|r| r.iter().map(|c| c.text.clone()).collect()).collect())
     }
@@ -726,14 +727,14 @@ mod tests {
     }
 
     #[test]
-    fn sheetset_writes_a604_lists_it_on_a001_and_a_rerun_changes_nothing() -> R {
+    fn sheetset_writes_the_wall_types_under_the_bom_lists_them_and_a_rerun_changes_nothing() -> R {
         let (mut s, _) = tagged()?;
         let r = s.execute("sheetset", &json!({}))?;
-        assert!(r["message"].as_str().is_some_and(|m| m.contains("A604 Wall Types")), "{r}");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A601 Framing BOM, Wall Types")), "{r}");
         assert_eq!(body(&s)?.len(), 2);
         let l = s.doc()?.layout("A001").ok_or("no list")?;
         let list = l.entities.iter().find_map(|e| if let EntityKind::Table(t) = &e.kind { Some(t.clone()) } else { None }).ok_or("no table")?;
-        assert!(list.cells.iter().any(|r| r[0].text == "A604" && r[1].text == WALL_TYPES_TITLE), "{list:?}");
+        assert!(list.cells.iter().any(|r| r[0].text == "A601" && r[1].text == "Schedules"), "{list:?}");
         let n = undo_len(&s)?;
         s.execute("sheetset", &json!({}))?;
         assert_eq!(undo_len(&s)?, n, "a second SHEETSET changes nothing");

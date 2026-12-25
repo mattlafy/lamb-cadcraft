@@ -96,6 +96,8 @@ const NOTE_CMD: &str = "generalnote";
 const TITLE_CMD: &str = "sheettitle";
 /// The general notes table's title, header and column widths (mm).
 pub(crate) const NOTES_TITLE: &str = "General Notes";
+/// The title of a sheet that several schedules share.
+const SCHEDULES_TITLE: &str = "Schedules";
 const NOTES_HEADER: [&str; 2] = ["No.", "Note"];
 const NOTES_COL_WIDTHS: [f64; 2] = [12.0, 160.0];
 /// The gap between the Drawing List and the notes table, mm.
@@ -440,7 +442,8 @@ pub(crate) fn typed_title<'a>(doc: &'a LambDocument, layout: &str) -> Option<&'a
 
 /// What a sheet is called in its title block: the title typed for it, else one view viewport gives the view's name; one assembly
 /// viewport `<view name> framing`; one enlarged viewport `<view name>, enlarged`; several viewports all of a kind `Elevations`, `Sections`,
-/// `Plans`, `Details` or, showing assemblies, `Framing`, otherwise `Views`; no viewports the title cell of the layout's first table (never the General Notes), else
+/// `Plans`, `Details` or, showing assemblies, `Framing`, otherwise `Views`; no viewports and several schedules `Schedules`
+/// ([`longtable::shares_schedules`]), else the title cell of the layout's first table (never the General Notes), else
 /// the layout's name.
 pub(crate) fn sheet_title(d: &Drawing, doc: &LambDocument, layout: &str) -> String {
     let Some(l) = d.layout(layout) else { return layout.to_owned() };
@@ -461,6 +464,7 @@ pub(crate) fn sheet_title(d: &Drawing, doc: &LambDocument, layout: &str) -> Stri
         .collect();
     let enlarged = l.entities.iter().any(|e| named(e).is_some() && read_entity_data(&e.common).is_ok_and(|x| x.enlarged));
     match shown.as_slice() {
+        [] if longtable::shares_schedules(d, &l.name) => SCHEDULES_TITLE.to_owned(),
         [] => l
             .entities
             .iter()

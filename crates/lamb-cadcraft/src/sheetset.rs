@@ -28,7 +28,9 @@
 //! `A602` holds the [`crate::schedule`] opening schedule (LAMB T639) likewise, when a placed plan has
 //! openings, `A603` the [`crate::rooms`] room schedule (LAMB T657) when a plan has named rooms, and
 //! `A604` the [`crate::walltypes`] Wall Types legend (LAMB T688) when a wall has an edge detail, and
-//! `A605` the [`crate::floorareas`] table (LAMB T803) when a placed plan's walls close.
+//! `A605` the [`crate::floorareas`] table (LAMB T803) when a placed plan's walls close. A schedule made
+//! here goes under the one before it instead when it fits there ([`crate::longtable`], LAMB T828), its own
+//! number then left out; a sheet with several is titled `Schedules`, and the message names it once.
 //! The set's general notes ([`crate::titleblock`], `generalnote`) go on `A001` too, as a `General
 //! Notes` table right of the Drawing List. Below the Drawing List `A001` carries a `Legend` of the generated
 //! symbols the set uses ([`crate::legend`], LAMB T696), made, updated or removed the same way. Each table is compared with what it would become and replaced, at its own corner, only when its
@@ -113,8 +115,8 @@ use crate::detailsheets::{lay_detail_sheets, next_sheet_name};
 use crate::floorareas::{self, FLOOR_AREAS_TITLE, refresh_floor_areas};
 use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
-use crate::rooms::refresh_room_schedule;
-use crate::schedule::refresh_opening_schedule;
+use crate::rooms::{self, refresh_room_schedule};
+use crate::schedule::{self, refresh_opening_schedule};
 use crate::schema::{LambDocument, assembly_block_name, read_document, read_entity_data, view_block_name, write_document};
 use crate::sheets::{
     DEFAULT_SHEET_PAPER, VPORT_LAYER, create_enlarged_sheet, create_packed_sheet, create_sheet, enlarged_area, enlarged_scale, ensure_vport_layer,
@@ -122,7 +124,7 @@ use crate::sheets::{
 };
 use crate::titleblock::{is_lamb_sheet, is_sheet_name, refresh_notes, sheet_issues, sheet_title, typed_title};
 use crate::vptitles::scale_label;
-use crate::walltypes::refresh_wall_types;
+use crate::walltypes::{self, refresh_wall_types};
 
 const PLAN_PREFIX: &str = "A1";
 const ELEVATION_PREFIX: &str = "A2";
@@ -303,14 +305,49 @@ fn report_long(group: &str, changes: Vec<SheetChange>, parts: &mut Vec<String>, 
     left
 }
 
-/// Brings the BOM, the opening schedule, the room schedule and the wall types up to date. Returns
-/// how many sheets they left.
-fn refresh_long_tables(d: &mut Drawing, parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> Result<usize> {
+/// Brings the five schedules up to date in set order, each clear of those before it. A sheet several
+/// are written on is named once, with their titles joined. Returns how many sheets they left.
+fn refresh_schedules(d: &mut Drawing, parts: &mut Vec<String>, sheets: &mut Vec<Value>) -> Result<usize> {
+    let areas = |d: &mut Drawing| -> Result<Vec<SheetChange>> {
+        let what = refresh_floor_areas(d)?;
+        let layout = longtable::home_of(d, floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE);
+        Ok(what.map(|w| SheetChange { layout, title: FLOOR_AREAS_TITLE.to_owned(), what: Some(w) }).into_iter().collect())
+    };
+    type Write<'a> = &'a dyn Fn(&mut Drawing) -> Result<Vec<SheetChange>>;
+    let all: [(&str, &str, &str, Write<'_>); 5] = [
+        ("bom", bom::DEFAULT_LAYOUT, bom::BOM_TITLE, &bom::refresh_bom),
+        ("schedule", schedule::DEFAULT_LAYOUT, schedule::OPENING_TITLE, &refresh_opening_schedule),
+        ("schedule", rooms::DEFAULT_LAYOUT, rooms::ROOM_TITLE, &refresh_room_schedule),
+        ("schedule", walltypes::DEFAULT_LAYOUT, walltypes::WALL_TYPES_TITLE, &refresh_wall_types),
+        ("schedule", floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE, &areas),
+    ];
     let mut left = 0;
-    left += report_long("bom", bom::refresh_bom(d)?, parts, sheets);
-    left += report_long("schedule", refresh_opening_schedule(d)?, parts, sheets);
-    left += report_long("schedule", refresh_room_schedule(d)?, parts, sheets);
-    left += report_long("schedule", refresh_wall_types(d)?, parts, sheets);
+    // (sheet, its part of the message), in the order the sheets were first written.
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    for (group, own, title, write) in all {
+        let mut changes = write(d)?;
+        // One with nothing left to list is not written again, but still makes way.
+        changes.extend(longtable::settle(d, own, title)?);
+        for change in changes {
+            let mut said = Vec::new();
+            let is_left = change.what.is_none();
+            let layout = change.layout.clone();
+            left += report_long(group, vec![change], &mut said, sheets);
+            for part in said {
+                if is_left {
+                    removed.push(part);
+                } else if let Some((_, text)) = named.iter_mut().find(|(l, _)| *l == layout) {
+                    text.push_str(", ");
+                    text.push_str(part.strip_prefix(&format!("{layout} ")).unwrap_or(&part));
+                } else {
+                    named.push((layout.clone(), part));
+                }
+            }
+        }
+    }
+    parts.extend(named.into_iter().map(|(_, text)| text));
+    parts.extend(removed);
     Ok(left)
 }
 
@@ -550,17 +587,12 @@ pub(crate) fn sheetset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (refit, refit_labels, unplaced) = refit_viewports(&mut d)?;
     // The BOM's row in the list needs the BOM, so the BOM goes first; set order in what is reported.
-    let mut left = refresh_long_tables(&mut d, &mut parts, &mut sheets)?;
-    if let Some(change) = refresh_floor_areas(&mut d)? {
-        let (part, sheet) = table_report(floorareas::DEFAULT_LAYOUT, "schedule", FLOOR_AREAS_TITLE, change);
-        parts.push(part);
-        sheets.push(sheet);
-    }
+    let mut left = refresh_schedules(&mut d, &mut parts, &mut sheets)?;
     left += refresh_cover(&mut d, &known, &mut parts, &mut sheets)?;
     let mut off_sheet: Vec<String> = Vec::new();
     for (layout, title) in [(LIST_SHEET, LIST_TITLE), (floorareas::DEFAULT_LAYOUT, FLOOR_AREAS_TITLE)] {
         if bom::table_runs_off(&d, layout, title)? {
-            off_sheet.push(format!("{layout} {title}"));
+            off_sheet.push(format!("{} {title}", longtable::home_of(&d, layout, title)));
         }
     }
     if crate::legend::legend_runs_off(&d) {
@@ -1557,14 +1589,14 @@ pub(crate) mod tests {
         let got = laid(&r);
         assert_eq!(got.first(), Some(&("A001".to_owned(), "list".to_owned(), vec![])), "{r}");
         // The stud room's wall carries an edge detail, so the Wall Types legend follows the BOM, and its
-        // walls close, so the Floor Areas come last.
+        // walls close, so the Floor Areas come last: all short, so all on the BOM's sheet.
         let tail: Vec<_> = got.iter().rev().take(3).rev().cloned().collect();
-        let want = [("A601", "bom"), ("A604", "schedule"), ("A605", "schedule")].map(|(l, g)| (l.to_owned(), g.to_owned(), vec![]));
+        let want = [("A601", "bom"), ("A601", "schedule"), ("A601", "schedule")].map(|(l, g)| (l.to_owned(), g.to_owned(), vec![]));
         assert_eq!(tail, want, "{r}");
 
         let names: Vec<String> = tabs(&s)?.into_iter().filter(|n| is_sheet_name(n)).collect();
         assert_eq!(names.first().map(String::as_str), Some("A001"));
-        assert_eq!(names.last().map(String::as_str), Some("A605"));
+        assert_eq!(names.last().map(String::as_str), Some("A601"));
         assert_eq!(tabs(&s)?[..names.len()], names[..], "the set leads the tabs");
         let list = table(&s, "A001", "Drawing List")?;
         assert_eq!(list.cells[1].iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Sheet", "Title", "Rev"]);
@@ -1573,9 +1605,7 @@ pub(crate) mod tests {
         let rows = body(&list);
         assert_eq!(rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), names, "every set sheet in tab order");
         assert_eq!(rows[0], row("A001", "Drawing List"));
-        assert_eq!(rows.last(), Some(&row("A605", "Floor Areas")));
-        assert!(rows.contains(&row("A604", "Wall Types")), "{rows:?}");
-        assert!(rows.contains(&row("A601", "Framing BOM")), "{rows:?}");
+        assert_eq!(rows.last(), Some(&row("A601", "Schedules")));
         assert!(rows.contains(&row("A101", "Ground")), "{rows:?}");
 
         let area = crate::sheets::usable_area(&cadcraft_render::sheet(s.doc()?, "A001").ok_or("no sheet")?);
@@ -1598,13 +1628,61 @@ pub(crate) mod tests {
         let n = undo_len(&s)?;
         let r = s.execute("sheetset", &json!({}))?;
         assert_eq!(undo_len(&s)?, n + 1, "one undo step");
-        assert_eq!(laid(&r), [("A601".to_owned(), "bom".to_owned(), vec![]), ("A604".to_owned(), "schedule".to_owned(), vec![])], "{r}");
-        assert!(r["message"].as_str().is_some_and(|m| m.contains("A601 Framing BOM updated")), "{r}");
+        assert_eq!(laid(&r), [("A601".to_owned(), "bom".to_owned(), vec![]), ("A601".to_owned(), "schedule".to_owned(), vec![])], "{r}");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A601 Framing BOM updated, Wall Types updated")), "{r}");
         assert_eq!(table(&s, "A001", "Drawing List")?, list_before, "the list holds");
         let bom = table(&s, "A601", "Framing BOM")?;
         assert_ne!(body(&bom), body(&bom_before), "the count moved");
         s.undo()?;
         assert_eq!(table(&s, "A601", "Framing BOM")?, bom_before, "undo restores the old count");
+        Ok(())
+    }
+
+    #[test]
+    fn short_schedules_share_a_sheet_titled_schedules_in_order() -> R {
+        let (mut s, _) = stud_room()?;
+        s.execute("room", &json!({ "at": {"x": 2500, "y": 2000}, "name": "Living" }))?;
+        let before = s.doc()?.layouts.clone();
+        let n = undo_len(&s)?;
+        let dir = crate::testdir::TempDir::new("shared")?;
+        let path = dir.join("set.pdf");
+        set_io(IoHooks {
+            read: |b, n| cadcraft_io::read(b, n).map_err(|e| e.to_string()),
+            write: |d, n| cadcraft_io::write(d, n).map_err(|e| e.to_string()),
+            plot: Some(|d, space, opts| cadcraft_io::plotter::plot(d, space, opts).map_err(|e| e.to_string())),
+        });
+        let r = s.execute("sheetset", &json!({ "pdf": path.to_string_lossy() }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        let message = r["message"].as_str().unwrap_or_default();
+        assert!(message.contains("A601 Framing BOM, Room Schedule, Wall Types, Floor Areas"), "{message}");
+        assert_eq!(message.matches("A601").count(), 1, "{message}");
+
+        let area = crate::sheets::usable_area(&cadcraft_render::sheet(s.doc()?, "A601").ok_or("no sheet")?);
+        let mut top = area.max.y;
+        for title in ["Framing BOM", "Room Schedule", "Wall Types", "Floor Areas"] {
+            let t = table(&s, "A601", title)?;
+            let (w, h): (f64, f64) = (t.col_widths.iter().sum(), t.row_heights.iter().sum());
+            assert!((t.insert.x - area.min.x).abs() < 1e-6 && (t.insert.y - top).abs() < 1e-6, "{title} at {:?}", t.insert);
+            assert!(t.insert.x + w <= area.max.x && t.insert.y - h >= area.min.y, "{title} inside the usable area");
+            top = t.insert.y - h - 10.0;
+        }
+        for gone in ["A602", "A603", "A604", "A605"] {
+            assert!(s.doc()?.layout(gone).is_none(), "{gone}");
+        }
+        let listed = body(&table(&s, "A001", "Drawing List")?);
+        assert_eq!(listed.iter().filter(|r| r[0].starts_with("A6")).collect::<Vec<_>>(), [&row("A601", "Schedules")]);
+        assert!(listed.iter().all(|r| s.doc().is_ok_and(|d| d.layout(&r[0]).is_some())), "{listed:?}");
+        let marks = bookmarks(&std::fs::read(&path)?)?;
+        assert!(marks.contains(&"A601 Schedules".to_owned()), "{marks:?}");
+        let mut doc = read_document(s.doc()?)?;
+        assert_eq!(sheet_title(s.doc()?, &doc, "A601"), "Schedules", "the strip's");
+        doc.sheet_info.get_or_insert_with(Default::default).titles.push(crate::schema::SheetTitle { sheet: "A601".into(), title: "Lists".into() });
+        assert_eq!(sheet_title(s.doc()?, &doc, "A601"), "Lists", "a typed title wins");
+
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(undo_len(&s)?, n + 1, "a second run changes nothing");
+        s.undo()?;
+        assert_eq!(s.doc()?.layouts, before, "undo takes it all back");
         Ok(())
     }
 

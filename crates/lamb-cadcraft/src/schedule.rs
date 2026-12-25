@@ -45,7 +45,8 @@
 //! where a table of that title already stands, else the top-left corner of the sheet's usable area).
 //! A table on that layout with that title is replaced; one undo step. On `A602` a table too long for
 //! the sheet continues in further parts and sheets ([`crate::longtable`], LAMB T799), and `layout`
-//! and `handle` are part 1's; on any other layout it is one table. No openings is refused,
+//! and `handle` are part 1's; on any other layout it is one table. Without `layout`, a schedule sharing another's
+//! sheet is updated there (LAMB T828). No openings is refused,
 //! nothing changed. When an opening has a typed type or remarks the table is `Mark | Kind | Type |
 //! Level | Width | Height | Sill | Jamb detail | Remarks`. Returns `{layout, handle, rows: [{mark,
 //! type, typeMark, level, width, height, sill, jambDetail, remarks}], message}`: `type` is the kind,
@@ -845,10 +846,10 @@ pub(crate) fn titled_on(d: &Drawing, layout: &str, title: &str) -> Option<(Handl
 }
 
 /// A schedule command's `{layout?, at?}`: writes the table `make` builds, titled `title`, on
-/// `layout` (default `default_layout`) at `at` (default where it stands, else the sheet's usable
+/// `layout` (default its home, [`longtable::home_of`] of `default_layout`, its own sheet) at `at` (default where it stands, else the sheet's usable
 /// top-left), replacing one of that title. With `split`, on `default_layout`, a table too long for
-/// the sheet continues in further parts ([`crate::longtable`]). One undo step, none when nothing
-/// changes. Returns the layout and the table's handle, part 1's.
+/// the sheet continues in further parts ([`crate::longtable`]). Asked for on `default_layout`, one that
+/// shares another schedule's sheet moves there. One undo step, none when nothing changes. Returns the layout and the table's handle, part 1's.
 pub(crate) fn write_schedule(
     s: &mut Session,
     cmd: &str,
@@ -858,9 +859,9 @@ pub(crate) fn write_schedule(
     make: &dyn Fn(Point2) -> Table,
     split: Option<Glued>,
 ) -> Result<(String, Handle)> {
-    let layout = match p.get("layout").filter(|v| !v.is_null()) {
-        None => default_layout.to_owned(),
-        Some(v) => v.as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, "`layout` must be a layout name"))?.to_owned(),
+    let asked = match p.get("layout").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, "`layout` must be a layout name"))?),
     };
     let at = match p.get("at").filter(|v| !v.is_null()) {
         None => None,
@@ -868,9 +869,12 @@ pub(crate) fn write_schedule(
     };
     // Build on a copy and assign it back once: one undo step, and none when nothing changes.
     let mut d = s.doc()?.clone();
-    let mut changed = match split.filter(|_| layout == default_layout) {
-        Some(glued) => !longtable::refresh(&mut d, &layout, title, at, make, glued)?.is_empty(),
-        None => bom::refresh_table(&mut d, &layout, title, None, make)?.is_some(),
+    let (layout, mut changed) = match asked.filter(|l| *l != default_layout) {
+        None => {
+            let changed = longtable::write_at_home(&mut d, (default_layout, title), asked.is_some(), at, make, split)?;
+            (longtable::home_of(&d, default_layout, title), changed)
+        }
+        Some(layout) => (layout.to_owned(), bom::refresh_on(&mut d, layout, title, None, make)?.is_some()),
     };
     let (handle, table) = titled_on(&d, &layout, title).ok_or_else(|| other("The schedule was not written"))?;
     if let Some(at) = at.filter(|at| (table.insert.x, table.insert.y) != (at.x, at.y)) {
@@ -1279,7 +1283,7 @@ pub(crate) mod tests {
         assert_eq!(t.cells[1].iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), HEADER);
         let l = s.doc()?.layout("A001").ok_or("no list")?;
         let list = l.entities.iter().find_map(|e| if let EntityKind::Table(t) = &e.kind { Some(t.clone()) } else { None }).ok_or("no table")?;
-        assert!(list.cells.iter().any(|r| r[0].text == "A602" && r[1].text == OPENING_TITLE), "{list:?}");
+        assert!(list.cells.iter().any(|r| r[0].text == "A602" && r[1].text == "Schedules"), "{list:?}");
 
         let n = undo_len(&s)?;
         let r = s.execute("sheetset", &json!({}))?;
@@ -1352,8 +1356,8 @@ pub(crate) mod tests {
         let before = s.execute("sheetset", &json!({ "pdf": path }))?["pdf"]["pages"].as_u64().ok_or("no pages")?;
         opening(&mut s, "WINDOW", (2000.0, 100.0), (3000.0, 100.0))?;
         let after = s.execute("sheetset", &json!({ "pdf": path }))?["pdf"]["pages"].as_u64().ok_or("no pages")?;
-        // The window also closes the room, which adds the Floor Areas sheet.
-        assert_eq!(after, before + 2);
+        // The window also closes the room: the Floor Areas share the schedule's sheet.
+        assert_eq!(after, before + 1);
         Ok(())
     }
 

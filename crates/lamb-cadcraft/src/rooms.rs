@@ -629,9 +629,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Every cell of the A603 table below its header row.
+    /// Every cell of the schedule below its header row, on the sheet it stands on.
     pub(crate) fn schedule_body(s: &Session) -> T<Vec<Vec<String>>> {
-        let (_, t) = crate::schedule::titled_on(s.doc()?, DEFAULT_LAYOUT, ROOM_TITLE).ok_or("no schedule")?;
+        let home = longtable::home_of(s.doc()?, DEFAULT_LAYOUT, ROOM_TITLE);
+        let (_, t) = crate::schedule::titled_on(s.doc()?, &home, ROOM_TITLE).ok_or("no schedule")?;
         Ok(t.cells[2..].iter().map(|r| r.iter().map(|c| c.text.clone()).collect()).collect())
     }
 
@@ -700,7 +701,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sheetset_writes_a603_after_a602_lists_it_and_follows_a_rename() -> R {
+    fn sheetset_writes_the_schedule_under_the_openings_and_follows_a_rename() -> R {
         let (mut s, _plan) = two_levels()?;
         // A third ground room, unnamed, with a window in a gap of its south wall: the set's A602.
         for (a, b) in [(-100.0, 5100.0), (100.0, 4900.0)] {
@@ -717,25 +718,24 @@ pub(crate) mod tests {
             .iter()
             .map(|x| (x["layout"].as_str().unwrap_or(""), x["group"].as_str().unwrap_or("")))
             .collect();
-        assert!(laid.contains(&("A603", "schedule")), "{r}");
-        assert!(r["message"].as_str().is_some_and(|m| m.contains("A603 Room Schedule")), "{r}");
+        assert_eq!(laid.iter().filter(|l| **l == ("A602", "schedule")).count(), 3, "{r}");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A602 Opening Schedule, Room Schedule, Floor Areas")), "{r}");
         assert_eq!(schedule_body(&s)?.len(), 4);
         let mut tabs: Vec<_> = s.doc()?.layouts.iter().map(|l| (l.tab_order, l.name.clone())).collect();
         tabs.sort();
         let names: Vec<&str> = tabs.iter().map(|(_, n)| n.as_str()).collect();
-        let (a602, a603) = (names.iter().position(|n| *n == "A602"), names.iter().position(|n| *n == "A603"));
-        assert!(a602.is_some() && a603 == a602.map(|i| i + 1), "{names:?}");
+        assert!(names.contains(&"A602") && !names.contains(&"A603"), "{names:?}");
         let l = s.doc()?.layout("A001").ok_or("no list")?;
         let list = l
             .entities
             .iter()
             .find_map(|e| if let cadcraft_doc::EntityKind::Table(t) = &e.kind { Some(t.clone()) } else { None })
             .ok_or("no table")?;
-        assert!(list.cells.iter().any(|r| r[0].text == "A603" && r[1].text == ROOM_TITLE), "{list:?}");
+        assert!(list.cells.iter().any(|r| r[0].text == "A602" && r[1].text == "Schedules"), "{list:?}");
 
         s.execute("room", &json!({ "at": {"x": 8500, "y": 2000}, "name": "Bedroom" }))?;
         let r = s.execute("sheetset", &json!({}))?;
-        assert!(r["message"].as_str().is_some_and(|m| m.contains("A603 Room Schedule updated")), "{r}");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("A602 Room Schedule updated")), "{r}");
         assert_eq!(schedule_body(&s)?[1], ["102", "Bedroom", "Level 1", "18.2"]);
         Ok(())
     }
