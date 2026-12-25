@@ -24,13 +24,16 @@
 //!
 //! Bands have a running length (LAMB T649), plans only: in a section a band's length is its height
 //! or its run across the cut. For each laid run of a placed plan, each layer among its bands
-//! (`lines[..bands]`) adds the length of its longest line in that run, once: a band is drawn as
-//! face lines, so summing would double it, and two separate bands on one layer in one run therefore
-//! count once. An arc line's length is its radius times its sweep. A placed corner, jamb or end adds
+//! (`lines[..bands]`) adds the length of its longest line in that run, as many times as the build-up of
+//! the run's detail lists the layer ([`detail_layers`], which Wall Types prints; LAMB T844): a partition's
+//! gypsum on both faces counts twice. A band is drawn as face lines, so summing those would double it.
+//! Sheets that build-up merges into one thicker layer count once, and so does every layer of a detail
+//! it cannot read. An arc line's length is its radius times its sweep. A placed corner, jamb or end adds
 //! its part too (LAMB T843), since runs stop where it starts: for each layer the drawing's plan runs
 //! lay as a band, and each wall it stands at (a corner's arms, each jamb, an end), its longest line
 //! running along that wall. Lines across the wall add nothing, and where two of them cover the same
-//! part of a wall (the jambs either side of a narrow pier) it counts once. A layer that has both members and a
+//! part of a wall (the jambs either side of a narrow pier) it counts once. That part takes the factor of
+//! the wall's own detail, so a wall does not change its factor at a corner. A layer that has both members and a
 //! band gets its count and its length on one row.
 //!
 //! A band is a sheet good, so it also has an area per level (LAMB T708): each run's band length
@@ -120,7 +123,7 @@ use lamb_core::geometry::tolerance::{TOLERANCE, rad_to_deg};
 use lamb_core::model::{AnyView, Id, Level, Placement, VerticalIntent};
 use serde_json::{Value, json};
 
-use crate::assembly::{RunAssembly, assembly_lines, corner_assembly, end_assembly, opening_assembly};
+use crate::assembly::{RunAssembly, assembly_lines, corner_assembly, detail_layers, end_assembly, opening_assembly};
 use crate::commands::{bad, name_input, other, point_param};
 use crate::detailtags::{graph_and_sides, wall_params};
 use crate::floorareas::{FloorArea, floor_areas};
@@ -340,6 +343,15 @@ impl Cover {
         }
         total
     }
+}
+
+/// How many times the build-up of `detail` lists each layer; none for a detail it cannot read.
+fn layer_counts(d: &Drawing, detail: Id) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for l in detail_layers(d, detail).unwrap_or_default() {
+        *counts.entry(l.layer).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// The covers of a plan's walls: (run, layer).
@@ -672,6 +684,8 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
     let mut floors: HashMap<(String, String, usize), (f64, f64)> = HashMap::new();
     let mut shown: HashSet<(Id, String)> = HashSet::new();
     let measured: OnceCell<Vec<FloorArea>> = OnceCell::new();
+    // Per detail, how many times its build-up lists each layer.
+    let mut listed: HashMap<Id, HashMap<String, usize>> = HashMap::new();
     for (vi, v) in doc.views.iter().enumerate() {
         let id = v.id();
         // The level of a point in this view's local space: a plan's fixed one, or by height.
@@ -699,6 +713,8 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
         let (graph, _) = graph_and_sides(&p, id);
         // What a plan's bands cover of its walls, by its runs and its placed details.
         let mut covers = Covers::new();
+        // The detail each of a plan's runs is laid from.
+        let mut detail_of: HashMap<usize, Id> = HashMap::new();
         if let Some(runs) = laid.get(vi).and_then(Option::as_ref) {
             let mut side = Cuts::new();
             if let Some(vr) = &vertical {
@@ -740,6 +756,7 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                         }
                     }
                 } else {
+                    detail_of.extend(r.detail.map(|detail| (r.run, detail)));
                     for (layer, (length, l)) in band_lines(r) {
                         cover(&mut covers, &graph, r.run, layer, (l.from, l.to), length);
                     }
@@ -757,8 +774,9 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                 bump(level, layer.to_owned(), vi, c, 0.0, 0.0);
             }
         }
-        for ((_, layer), c) in covers {
-            let length = c.length();
+        for ((run, layer), c) in covers {
+            let times = detail_of.get(&run).and_then(|&id| listed.entry(id).or_insert_with(|| layer_counts(d, id)).get(&layer));
+            let length = c.length() * times.map_or(1.0, |&n| n as f64);
             bump(fixed, layer, vi, 0, length, storey.map_or(0.0, |h| length * h / 1e6));
         }
     }
@@ -2439,6 +2457,91 @@ pub(crate) mod tests {
         assert_eq!(count_of(&rows, "STUD"), copies(d, plan)? + 3 * 4 + 2 * 2, "{rows:?}");
         assert!(close(length_of(&rows, "STUD"), 0.0), "a member layer that is no band has no length: {rows:?}");
         assert!(!rows.iter().any(|r| r.item.starts_with("CRN") || r.item == "JAMB"), "{rows:?}");
+        Ok(())
+    }
+
+    /// A 4000 x 3000 room to its outside faces on `Level 1`, 3000 high, whose walls are as thick as the
+    /// last of `bands` (offset, layer) of its detail; with a corner detail whose `GYP` stands on the outside
+    /// face when `corner`. Returns the length and area of `GYP` and the detail's build-up.
+    fn boarded(bands: &[(f64, &str)], corner: bool) -> T<(f64, f64, Vec<String>)> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        let plan = Id(s.execute("newplan", &json!({ "name": "Ground" }))?["viewId"].as_u64().ok_or("no id")?);
+        let detail = Id(s.execute("newdetail", &json!({ "name": "P1" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        let r = line(&mut s, [0.0, 0.0], [1000.0, 0.0])?;
+        s.execute("detailref", &json!({ "handle": r.hex(), "kind": "exterior_face" }))?;
+        for &(offset, layer) in bands {
+            use_layer(&mut s, layer)?;
+            line(&mut s, [0.0, offset], [1000.0, offset])?;
+        }
+        let t = bands.last().ok_or("no bands")?.0;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        use_layer(&mut s, "WALL-EXT")?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [4000, 0], [4000, 3000], [0, 3000]], "closed": true }))?;
+        let (x, y) = (4000.0 - t, 3000.0 - t);
+        s.execute("pline", &json!({ "vertices": [[t, t], [x, t], [x, y], [t, y]], "closed": true }))?;
+        use_layer(&mut s, "TAGS")?;
+        s.execute("detailtag", &json!({ "detailViewId": detail.0, "tip": {"x": 2000.0, "y": 0.0}, "bubble": {"x": 1500.0, "y": -1000.0} }))?;
+        without_assembly(&mut s)?;
+        let l1 = add_level(&mut s, "Level 1", 0.0)?;
+        add_level(&mut s, "Level 2", 3000.0)?;
+        place(&mut s, plan, l1)?;
+        if corner {
+            let cd = corner_detail(&mut s, plan, "exterior_face", false, (0.0, 3000.0))?;
+            s.execute("editview", &json!({ "viewId": cd.0 }))?;
+            use_layer(&mut s, "GYP")?;
+            line(&mut s, [-1000.0, 0.0], [0.0, 0.0])?;
+            line(&mut s, [0.0, 0.0], [0.0, 1000.0])?;
+            s.execute("editview", &json!({ "viewId": plan.0 }))?;
+            let placed = corner_assembly(s.doc()?, plan)?;
+            assert!(placed.len() == 4 && placed.iter().all(|c| c.skipped.is_none() && c.detail == Some(cd)), "{placed:?}");
+        }
+        let rows = bom_rows(s.doc()?);
+        let area = rows.iter().filter(|r| r.item == "GYP").map(|r| r.area_m2).sum();
+        let build_up = detail_layers(s.doc()?, detail)?.iter().map(|l| l.text(&l.layer)).collect();
+        Ok((length_of(&rows, "GYP"), area, build_up))
+    }
+
+    const BOTH_FACES: [(f64, &str); 3] = [(13.0, "GYP"), (102.0, "PLATE"), (115.0, "GYP")];
+    const ONE_FACE: [(f64, &str); 2] = [(102.0, "PLATE"), (115.0, "GYP")];
+
+    #[test]
+    fn a_layer_on_both_faces_of_a_wall_is_ordered_twice_and_on_one_face_once() -> R {
+        // Between the inner corners.
+        let walls = 2.0 * (4000.0 + 3000.0 - 4.0 * 115.0);
+        for (bands, times) in [(&BOTH_FACES[..], 2.0), (&ONE_FACE[..], 1.0)] {
+            let (length, area, build_up) = boarded(bands, false)?;
+            assert!(close(length, times * walls), "{length} of {walls}: {build_up:?}");
+            assert!(close(area, times * walls * 3000.0 / 1e6), "{area}: {build_up:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_sheets_on_one_face_are_ordered_as_often_as_the_build_up_lists_them() -> R {
+        let walls = 2.0 * (4000.0 + 3000.0 - 4.0 * 115.0);
+        // A membrane between the sheets keeps them apart.
+        let (length, _, build_up) = boarded(&[(89.0, "PLATE"), (89.0, "GYP"), (102.0, "GYP"), (102.0, "MEMBRANE"), (115.0, "GYP")], false)?;
+        assert_eq!(build_up, ["89 PLATE", "13 GYP", "13 GYP"]);
+        assert!(close(length, 2.0 * walls), "{length} of {walls}");
+        // Sheets with nothing between them are one 26 mm layer in the build-up, and one here.
+        let (length, _, build_up) = boarded(&[(89.0, "PLATE"), (102.0, "GYP"), (115.0, "GYP")], false)?;
+        assert_eq!(build_up, ["89 PLATE", "26 GYP"]);
+        assert!(close(length, walls), "{length} of {walls}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_corner_s_part_of_a_wall_takes_the_wall_s_factor() -> R {
+        // The corners carry the gypsum on to the outside corners.
+        let walls = 2.0 * (4000.0 + 3000.0);
+        for (bands, times) in [(&BOTH_FACES[..], 2.0), (&ONE_FACE[..], 1.0)] {
+            let (length, area, build_up) = boarded(bands, true)?;
+            assert!(close(length, times * walls), "{length} of {walls}: {build_up:?}");
+            assert!(close(area, times * walls * 3000.0 / 1e6), "{area}: {build_up:?}");
+        }
         Ok(())
     }
 
