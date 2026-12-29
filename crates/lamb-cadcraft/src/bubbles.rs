@@ -1,6 +1,6 @@
 //! Detail-tag bubbles (LAMB's `docs/07-architecture/cadcraft-integration.md` §9, LAMB T395): a
 //! detail tag is a leader ([`crate::detailtags`]) plus a bubble — an `Insert` of the shared block
-//! [`BUBBLE_BLOCK`] at the leader's last vertex, on the leader's layer, with a `DETAIL` attribute
+//! [`BUBBLE_BLOCK`] whose circle the leader's last vertex touches, on the leader's layer, with a `DETAIL` attribute
 //! holding the detail view's name (`?` when that view is gone) and a `SHEET` attribute naming the
 //! sheet that shows the detail (`<n>/<layout>`, [`crate::sheets::sheet_refs`]; empty when none).
 //! DXF/DWG see an ordinary callout.
@@ -16,7 +16,9 @@
 //! section view's bubbles with its tag leaders after every command, updating a leader's bubble in
 //! place (same handle), and writes the drawing back only when something changed, so the bubble
 //! change lands in the command's own undo step. A bubble moved on its own (its grip) drags the
-//! leader's last vertex with it; otherwise the bubble goes to the leader's last vertex. The
+//! leader's end with it; a leader's end moved on its own carries the bubble ([`middle_wanted`]).
+//! The leader stops at the circle, its last segment aimed at the bubble's middle ([`end_on_circle`],
+//! LAMB T848); a last segment too short to reach out of the circle ends on the middle. The
 //! bubble's attributes have Lock position set, so they have no grips: the text can't be dragged
 //! off the bubble. A detail name of one word and up to four characters stands inside the circle, a
 //! longer one above it, and text wider than the circle there is narrowed (LAMB T824). A name above the
@@ -26,13 +28,14 @@
 //! A bubble is the same size on paper at any scale (LAMB T644): the block and the lengths here are
 //! their values at 1:50, the `Insert` takes the uniform scale of its view's
 //! [`crate::sheets::view_scale`] over 50, and its attributes, which hold world positions, take
-//! that scale's heights and offsets. A leader's geometry is not touched.
+//! that scale's heights and offsets. At a new scale the middle stays and the leader's end moves to
+//! the new circle.
 
 use std::sync::Arc;
 
 use cadcraft_doc::{
-    Attrib, AttribModes, Block, Circle, Common, Drawing, Entity, EntityKind, Group, HAlign, Handle, Insert, Line, Lineweight, LwPolyline, Space,
-    Text, VAlign,
+    Attrib, AttribModes, Block, Circle, Common, Drawing, Entity, EntityKind, Group, HAlign, Handle, Insert, Leader, Line, Lineweight, LwPolyline,
+    Space, Text, VAlign,
 };
 use cadcraft_engine::Session;
 use cadcraft_fonts::{TextFont, text_width};
@@ -118,6 +121,46 @@ fn near(a: Vec3, b: Vec3) -> bool {
     (a.x - b.x).hypot(a.y - b.y) <= TOLERANCE.coincidence_mm
 }
 
+/// Where a leader coming from `prev` to a bubble with its middle at `middle` ends: on the circle of
+/// radius `r`, or on the middle when `prev` is not outside the circle. [`middle_past`] is its inverse.
+fn end_on_circle(prev: Vec3, middle: Vec3, r: f64) -> Vec3 {
+    let (dx, dy) = (prev.x - middle.x, prev.y - middle.y);
+    let len = dx.hypot(dy);
+    if len <= r + TOLERANCE.coincidence_mm {
+        return middle;
+    }
+    Vec3::new(middle.x + dx / len * r, middle.y + dy / len * r, middle.z)
+}
+
+/// The middle of the bubble of radius `r` that a leader's last segment `prev`–`end` stops at.
+fn middle_past(prev: Vec3, end: Vec3, r: f64) -> Vec3 {
+    let (dx, dy) = (end.x - prev.x, end.y - prev.y);
+    let len = dx.hypot(dy);
+    if len <= TOLERANCE.coincidence_mm {
+        return end;
+    }
+    Vec3::new(end.x + dx / len * r, end.y + dy / len * r, end.z)
+}
+
+/// The middle a leader's bubble wants: `now` is where the bubble is (`None` when it is gone), `was`
+/// the leader's end and its bubble's middle before the command. The bubble stays where it is unless
+/// the leader's end moved without it.
+fn middle_wanted(prev: Vec3, end: Vec3, r: f64, now: Option<Vec3>, was: Option<(Vec3, Vec3)>) -> Vec3 {
+    let end_moved = was.is_some_and(|(e, _)| !near(e, end));
+    if let Some(now) = now {
+        let together = was.is_some_and(|(e, b)| near(now, Vec3::new(b.x + end.x - e.x, b.y + end.y - e.y, b.z)));
+        if !end_moved || together || near(now, end) || near(end_on_circle(prev, now, r), end) {
+            return now;
+        }
+    }
+    match was {
+        Some((_, b)) if !end_moved => b,
+        // The leader ended on the middle: too short to trim, or an old drawing's.
+        Some((e, b)) if near(e, b) => end,
+        _ => middle_past(prev, end, r),
+    }
+}
+
 fn same_size(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * b.abs().max(1.0)
 }
@@ -168,6 +211,23 @@ fn insert_of(w: &Wanted) -> Insert {
         col_spacing: 0.0,
         row_spacing: 0.0,
     }
+}
+
+/// Adds a new tag's two-vertex `leader`, its last vertex the bubble's middle, to `view`'s block with
+/// its bubble there, and stops it at the circle. [`bubble_observer`] groups the two and fills in the sheet.
+pub(crate) fn add_tag(d: &mut Drawing, view: Id, common: Common, mut leader: Leader, detail: &str) -> Result<Handle, String> {
+    let doc = read_document(d).map_err(|e| e.to_string())?;
+    let k = view_scale(d, &doc, view) / BASE_SCALE;
+    let space = Space::Block(view_block_name(view));
+    let [prev, end] = leader.vertices.as_mut_slice() else { return Err("a tag's leader has two vertices".into()) };
+    let middle = *end;
+    *end = end_on_circle(*prev, middle, BUBBLE_RADIUS_MM * k);
+    let bubble = bubble_insert(&text_font(d), middle, detail, "", k);
+    let layer = common.layer.clone();
+    let h = d.add(&space, common, EntityKind::Leader(leader)).map_err(|e| e.to_string())?;
+    ensure_block(d)?;
+    d.add(&space, Common { layer, ..Common::default() }, EntityKind::Insert(bubble)).map_err(|e| e.to_string())?;
+    Ok(h)
 }
 
 #[cfg(test)]
@@ -255,7 +315,7 @@ struct BlockPlan {
     /// Bubbles rewritten in place.
     update: Vec<(Handle, Wanted)>,
     add: Vec<Wanted>,
-    /// Leaders whose last vertex moves to their dragged bubble.
+    /// Leaders whose last vertex moves to their bubble's circle.
     leader_ends: Vec<(Handle, Vec3)>,
 }
 
@@ -296,6 +356,12 @@ fn leader_end(d: &Drawing, h: Handle) -> Option<Vec3> {
     }
 }
 
+/// The bubble in `h`'s tag group.
+fn grouped_bubble(d: &Drawing, h: Handle) -> Option<Handle> {
+    let mut members = d.groups.iter().filter(|g| is_tag_group(g) && g.members.contains(&h)).flat_map(|g| g.members.iter().copied());
+    members.find(|m| *m != h && d.entity(*m).is_some_and(|e| is_bubble(e)))
+}
+
 /// Where a callout box's bubble goes: its circle passes through the box's upper-right corner
 /// (the vertex with the largest `x + y`), outside the box, for a bubble scaled by `k`.
 fn box_bubble_at(pl: &LwPolyline, k: f64) -> Option<Vec3> {
@@ -309,9 +375,9 @@ fn is_bubble(e: &Entity) -> bool {
 }
 
 /// The changes that make every plan and section view's bubbles and tag groups equal what its tag
-/// leaders want. `before` (the drawing before the command) decides who drives: a bubble that moved
-/// while its leader's last vertex did not drags that vertex; otherwise the bubble follows the
-/// leader.
+/// leaders want. `before` (the drawing before the command) decides who drives ([`middle_wanted`]): a
+/// leader's end that moved without its bubble carries the bubble; otherwise the bubble's middle
+/// stays and the leader's end goes to its circle.
 fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
     let doc = read_document(d).map_err(|e| e.to_string())?;
     let name_of = |id| doc.views.iter().find(|v| matches!(v, AnyView::Detail(_)) && v.id() == id).map(|v| v.name().to_owned());
@@ -329,29 +395,34 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
         let k = view_scale(d, &doc, v.id()) / BASE_SCALE;
         let mut bp = BlockPlan { block: block_name, ..BlockPlan::default() };
         let mut claimed: Vec<Handle> = Vec::new();
-        let mut orphans = Vec::new();
         for e in block.entities.iter() {
             if !matches!(e.kind, EntityKind::Leader(_) | EntityKind::LwPolyline(_)) {
                 continue;
             }
             let Some(tag) = read_entity_data(&e.common).map_err(|e| e.to_string())?.detail_tag else { continue };
-            // A leader's bubble sits on its last vertex; a callout box's on its upper-right corner.
-            let (end, leader) = match &e.kind {
-                EntityKind::Leader(l) => match l.vertices.last() {
-                    Some(&v) => (v, true),
-                    None => continue,
+            // A callout box's bubble is on its upper-right corner; a leader's is past its last vertex.
+            let r = BUBBLE_RADIUS_MM * k;
+            let (ends, corner) = match &e.kind {
+                EntityKind::Leader(l) => match l.vertices.as_slice() {
+                    [.., prev, end] => (Some((*prev, *end)), *end),
+                    [end] => (Some((*end, *end)), *end),
+                    [] => continue,
                 },
                 EntityKind::LwPolyline(pl) if tag.anchor.is_some() => match box_bubble_at(pl, k) {
-                    Some(v) => (v, false),
+                    Some(v) => (None, v),
                     None => continue,
                 },
                 _ => continue,
             };
-            // The leader as it will run: its last vertex on the bubble.
+            let was = before.and_then(|b| Some((leader_end(b, e.handle)?, insert_at(b, grouped_bubble(b, e.handle)?)?)));
+            let middle = |now: Option<Vec3>| ends.map_or(corner, |(prev, end)| middle_wanted(prev, end, r, now, was));
+            // The leader's end for a bubble at `at`, when it is not there yet.
+            let new_end = |at: Vec3| ends.map(|(prev, end)| (end_on_circle(prev, at, r), end)).filter(|(to, end)| !near(*to, *end)).map(|(to, _)| to);
+            // The leader as it will run: its last vertex on the bubble's circle.
             let run_to = |at: Vec3| -> Vec<Vec2> {
-                let EntityKind::Leader(l) = &e.kind else { return Vec::new() };
-                let before_end = l.vertices.iter().take(l.vertices.len().saturating_sub(1));
-                before_end.map(|p| (p.xy() - at.xy()) * (1.0 / k)).chain([Vec2::ZERO]).collect()
+                let (EntityKind::Leader(l), Some((prev, _))) = (&e.kind, ends) else { return Vec::new() };
+                let before_end = l.vertices.iter().copied().take(l.vertices.len().saturating_sub(1));
+                before_end.chain([end_on_circle(prev, at, r)]).map(|p| (p.xy() - at.xy()) * (1.0 / k)).collect()
             };
             let wanted_at = |at: Vec3| Wanted {
                 at,
@@ -367,20 +438,38 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
                 .flat_map(|g| g.members.iter().copied())
                 .find(|h| *h != e.handle && !claimed.contains(h) && block.entities.get(*h).is_some_and(|e| is_bubble(e)));
             let Some(hb) = mine else {
-                orphans.push((e.handle, wanted_at(end)));
+                // An ungrouped bubble the leader ends at, on its middle or its circle, is adopted.
+                let at_end = |p: Vec3| ends.map_or(near(p, corner), |(prev, end)| near(p, end) || near(p, middle_past(prev, end, r)));
+                let adopt = block
+                    .entities
+                    .iter()
+                    .filter(|be| is_bubble(be) && !claimed.contains(&be.handle) && !grouped(be.handle))
+                    .find_map(|be| insert_at(d, be.handle).filter(|p| at_end(*p)).map(|p| (be.handle, p)));
+                let at = middle(adopt.map(|(_, p)| p));
+                bp.leader_ends.extend(new_end(at).map(|to| (e.handle, to)));
+                let w = wanted_at(at);
+                match adopt {
+                    Some((hb, _)) => {
+                        claimed.push(hb);
+                        if let Some(be) = block.entities.get(hb)
+                            && let EntityKind::Insert(i) = &be.kind
+                            && !matches(be, i, &w)
+                        {
+                            bp.update.push((hb, w));
+                        }
+                        out.pairs.push((bi, e.handle, Bubble::Kept(hb)));
+                    }
+                    None => {
+                        out.pairs.push((bi, e.handle, Bubble::Added(bp.add.len())));
+                        bp.add.push(w);
+                    }
+                }
                 continue;
             };
             claimed.push(hb);
-            let at = insert_at(d, hb).unwrap_or(end);
-            let dragged = leader
-                && before
-                    .is_some_and(|b| insert_at(b, hb).is_some_and(|was| !near(was, at)) && leader_end(b, e.handle).is_some_and(|was| near(was, end)));
-            let w = if dragged && !near(at, end) {
-                bp.leader_ends.push((e.handle, at));
-                wanted_at(at)
-            } else {
-                wanted_at(end)
-            };
+            let at = middle(insert_at(d, hb));
+            bp.leader_ends.extend(new_end(at).map(|to| (e.handle, to)));
+            let w = wanted_at(at);
             if let Some(be) = block.entities.get(hb)
                 && let EntityKind::Insert(i) = &be.kind
                 && !matches(be, i, &w)
@@ -388,27 +477,6 @@ fn plan(d: &Drawing, before: Option<&Drawing>) -> Result<Plan, String> {
                 bp.update.push((hb, w));
             }
             out.pairs.push((bi, e.handle, Bubble::Kept(hb)));
-        }
-        // A leader without a grouped bubble adopts an ungrouped one at its last vertex, or gets one.
-        for (hl, w) in orphans {
-            let adopt = block.entities.iter().find(|be| {
-                is_bubble(be) && !claimed.contains(&be.handle) && !grouped(be.handle) && insert_at(d, be.handle).is_some_and(|p| near(p, w.at))
-            });
-            match adopt {
-                Some(be) => {
-                    claimed.push(be.handle);
-                    if let EntityKind::Insert(i) = &be.kind
-                        && !matches(be, i, &w)
-                    {
-                        bp.update.push((be.handle, w));
-                    }
-                    out.pairs.push((bi, hl, Bubble::Kept(be.handle)));
-                }
-                None => {
-                    out.pairs.push((bi, hl, Bubble::Added(bp.add.len())));
-                    bp.add.push(w);
-                }
-            }
         }
         bp.remove = block.entities.iter().filter(|e| is_bubble(e) && !claimed.contains(&e.handle)).map(|e| e.handle).collect();
         out.blocks.push(bp);
@@ -592,7 +660,7 @@ mod tests {
         let leader = tag(&mut s, detail, (2500.0, 0.0))?;
         s.execute("move", &json!({ "handles": [leader], "delta": [500, 0] }))?;
         let b = bubbles(&s, plan)?;
-        assert_eq!(b.iter().map(|b| b.1).collect::<Vec<_>>(), [(2000.0, -1000.0)]);
+        assert_eq!(b.iter().map(|b| (b.1.0.round(), b.1.1.round())).collect::<Vec<_>>(), [(2000.0, -1000.0)]);
 
         s.execute("viewprops", &json!({ "mode": "rename", "viewId": detail.0, "name": "Eaves" }))?;
         assert_eq!(bubbles(&s, plan)?.iter().map(|b| b.3.clone()).collect::<Vec<_>>(), ["Eaves"]);
@@ -761,11 +829,12 @@ mod tests {
         let vp = out["viewports"][0].as_str().ok_or("no viewport")?.to_owned();
         s.execute("line", &json!({ "points": [[0, 500], [40000, 500]] }))?;
         assert_eq!(size(&s)?, at_50, "the viewport has not changed");
-        let before: Vec<_> = leader_points(&s, &leader)?;
+        assert!(touches(&s, &leader, plan, 250.0)?);
         s.execute("vpview", &json!({ "handle": vp, "viewId": plan.0 }))?;
         let at_100 = (Vec3::new(2.0, 2.0, 2.0), 2.0 * BUBBLE_TEXT_MM, Some(Vec3::new(1500.0, -1200.0, 0.0)));
         assert_eq!(size(&s)?, at_100);
-        assert_eq!(leader_points(&s, &leader)?, before, "the leader is not touched");
+        assert!(touches(&s, &leader, plan, 500.0)?, "the leader's end is on the new circle");
+        assert_eq!(bubbles(&s, plan)?[0].1, (1500.0, -1000.0), "the middle stays");
         let EntityKind::Insert(i) = &s.doc()?.entity(bubbles(&s, plan)?[0].0).ok_or("gone")?.kind else { return Err("not an insert".into()) };
         assert_eq!(i.attribs[0].text.align_pt, Some(Vec3::new(1500.0, -800.0, 0.0)));
 
@@ -776,6 +845,7 @@ mod tests {
 
         s.undo()?;
         assert_eq!(size(&s)?, at_50);
+        assert!(touches(&s, &leader, plan, 250.0)?);
         let back = cadcraft_io::read(&cadcraft_io::write(s.doc()?, "t.dxf").map_err(|e| format!("{e:?}"))?, "t.dxf").map_err(|e| format!("{e:?}"))?;
         assert!(plan_for(&back)?.is_empty());
         Ok(())
@@ -784,6 +854,16 @@ mod tests {
     fn leader_points(s: &Session, leader: &str) -> T<Vec<Vec3>> {
         let EntityKind::Leader(l) = &s.doc()?.entity(hx(leader)?).ok_or("gone")?.kind else { return Err("not a leader".into()) };
         Ok(l.vertices.clone())
+    }
+
+    /// Whether `leader`'s end is `r` from the middle of `view`'s only bubble, its last segment aimed at it.
+    fn touches(s: &Session, leader: &str, view: Id, r: f64) -> T<bool> {
+        let b = bubbles(s, view)?;
+        let points = leader_points(s, leader)?;
+        let ([b], [.., prev, end]) = (b.as_slice(), points.as_slice()) else { return Err("not one tag".into()) };
+        let m = Vec2::new(b.1.0, b.1.1);
+        let (long, short) = (prev.xy().dist(m), prev.xy().dist(end.xy()));
+        Ok((end.xy().dist(m) - r).abs() < 1e-6 && (long - short - r).abs() < 1e-6)
     }
 
     fn hx(h: &str) -> T<Handle> {
@@ -879,24 +959,33 @@ mod tests {
         let (mut s, plan, detail) = room()?;
         let leader = hx(&tag(&mut s, detail, (2500.0, 0.0))?)?;
         let hb = bubbles(&s, plan)?[0].0;
+        let placed = end_of(&s, leader)?;
         s.set_selection(Vec::new());
         let n = undo_len(&s)?;
         s.grip_edit(hb, 0, cadcraft_geom::Vec2::new(1900.0, -1250.0), cadcraft_engine::grips::GripMode::Stretch)?;
         assert_eq!(undo_len(&s)?, n + 1);
-        assert_eq!(end_of(&s, leader)?, (1900.0, -1250.0), "the leader's end follows the bubble");
+        assert!(touches(&s, &leader.hex(), plan, 250.0)?, "the leader's end follows the bubble");
         let b = bubbles(&s, plan)?;
         assert_eq!((b.len(), b[0].0, b[0].1), (1, hb, (1900.0, -1250.0)), "same bubble, where it was dragged");
         let EntityKind::Insert(i) = &s.doc()?.entity(hb).ok_or("gone")?.kind else { return Err("not an insert".into()) };
         assert_eq!(i.attribs[0].text.align_pt, Some(Vec3::new(1900.0, -1150.0, 0.0)), "the attributes went with it");
         s.undo()?;
-        assert_eq!((end_of(&s, leader)?, bubbles(&s, plan)?[0].1), ((1500.0, -1000.0), (1500.0, -1000.0)));
+        assert_eq!((end_of(&s, leader)?, bubbles(&s, plan)?[0].1), (placed, (1500.0, -1000.0)));
 
         // The leader's last-vertex grip carries the bubble.
         let g = s.grips_of(leader)?;
-        let k = g.iter().position(|p| p.near(cadcraft_geom::Vec2::new(1500.0, -1000.0), 1e-6)).ok_or("no end grip")?;
+        let k = g.iter().position(|p| p.near(cadcraft_geom::Vec2::new(placed.0, placed.1), 1e-6)).ok_or("no end grip")?;
         s.grip_edit(leader, k, cadcraft_geom::Vec2::new(1000.0, -800.0), cadcraft_engine::grips::GripMode::Stretch)?;
         let b = bubbles(&s, plan)?;
-        assert_eq!((b.len(), b[0].0, b[0].1), (1, hb, (1000.0, -800.0)));
+        assert_eq!((b.len(), b[0].0, end_of(&s, leader)?), (1, hb, (1000.0, -800.0)), "the end stays where it was put");
+        assert!(touches(&s, &leader.hex(), plan, 250.0)?);
+        s.undo()?;
+        assert_eq!((end_of(&s, leader)?, bubbles(&s, plan)?[0].1), (placed, (1500.0, -1000.0)), "one undo restores both");
+
+        // The tip moved: the bubble stays and the end goes round its circle.
+        s.grip_edit(leader, 0, cadcraft_geom::Vec2::new(1000.0, 0.0), cadcraft_engine::grips::GripMode::Stretch)?;
+        assert_eq!(bubbles(&s, plan)?[0].1, (1500.0, -1000.0));
+        assert!(touches(&s, &leader.hex(), plan, 250.0)?);
         Ok(())
     }
 
@@ -908,7 +997,7 @@ mod tests {
         s.execute("move", &json!({ "handles": [leader.hex(), hb.hex()], "delta": [300, 200] }))?;
         let b = bubbles(&s, plan)?;
         assert_eq!((b.len(), b[0].0, b[0].1), (1, hb, (1800.0, -800.0)), "moved, not re-created");
-        assert_eq!(end_of(&s, leader)?, (1800.0, -800.0));
+        assert!(touches(&s, &leader.hex(), plan, 250.0)?);
         assert_eq!(tag_groups(&s)?.len(), 1);
         s.execute("erase", &json!({ "handles": [leader.hex()] }))?;
         assert!(bubbles(&s, plan)?.is_empty());
@@ -976,6 +1065,7 @@ mod tests {
         let b = bubbles(&s, sec)?;
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!((b[0].1, b[0].2.as_str(), b[0].3.as_str(), b[0].4.as_str()), ((-800.0, 2500.0), "TAGS", "SD", ""));
+        assert!(touches(&s, &leader.hex(), sec, 250.0)?);
         assert_eq!(tag_groups(&s)?.iter().map(|g| g.members.clone()).collect::<Vec<_>>(), [vec![leader, b[0].0]]);
 
         let out = s.execute("newsheet", &json!({ "name": "A300", "viewIds": [sd.0] }))?;
@@ -989,6 +1079,74 @@ mod tests {
         assert!(bubbles(&s, sec)?.is_empty());
         assert!(s.doc()?.block(&view_block_name(sec)).ok_or("no block")?.entities.iter().all(|e| !matches!(e.kind, EntityKind::Leader(_))));
         assert!(tag_groups(&s)?.is_empty());
+        Ok(())
+    }
+
+    fn set_end(s: &mut Session, view: Id, leader: Handle, to: (f64, f64)) -> R {
+        s.doc_mut()?.space_mut(&Space::Block(view_block_name(view))).ok_or("no block")?.modify(leader, |e| {
+            if let EntityKind::Leader(l) = &mut e.kind
+                && let Some(v) = l.vertices.last_mut()
+            {
+                *v = Vec3::new(to.0, to.1, 0.0);
+            }
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_drawings_leader_is_trimmed_once_and_its_bubble_stays() -> R {
+        for grouped in [true, false] {
+            let (mut s, plan, detail) = room()?;
+            let leader = hx(&tag(&mut s, detail, (2500.0, 0.0))?)?;
+            let b = bubbles(&s, plan)?;
+            set_end(&mut s, plan, leader, (1500.0, -1000.0))?;
+            if !grouped {
+                s.doc_mut()?.groups.clear();
+            }
+            s.execute("line", &json!({ "points": [[9000, 9000], [9500, 9000]] }))?;
+            assert_eq!(bubbles(&s, plan)?, b, "same bubble, same place");
+            assert!(touches(&s, &leader.hex(), plan, 250.0)?);
+            assert!(plan_for(s.doc()?)?.is_empty(), "settled");
+            let end = end_of(&s, leader)?;
+            s.execute("line", &json!({ "points": [[9000, 9100], [9500, 9100]] }))?;
+            assert_eq!((end_of(&s, leader)?, bubbles(&s, plan)?), (end, b), "a rebuild with nothing changed writes nothing");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bubble_placed_close_stays_where_it_was_clicked() -> R {
+        // Closer than the radius the leader keeps running to the middle; closer than twice it a short piece is left.
+        for (away, trimmed) in [(150.0, false), (400.0, true)] {
+            let (mut s, plan, detail) = room()?;
+            let at = (2500.0, -away);
+            let r = s.execute("detailtag", &json!({ "detailViewId": detail.0, "tip": {"x": 2500, "y": 0}, "bubble": {"x": at.0, "y": at.1} }))?;
+            let leader = hx(r["handle"].as_str().ok_or("no handle")?)?;
+            let end = if trimmed { (2500.0, 250.0 - away) } else { at };
+            assert_eq!((bubbles(&s, plan)?[0].1, end_of(&s, leader)?), (at, end));
+            assert!(plan_for(s.doc()?)?.is_empty(), "settled");
+            // Erased alone, the bubble comes back in the same place.
+            let hb = bubbles(&s, plan)?[0].0;
+            s.execute("erase", &json!({ "handles": [hb.hex()] }))?;
+            assert_eq!((bubbles(&s, plan)?[0].1, end_of(&s, leader)?), (at, end));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotating_or_copying_the_pair_keeps_it_as_it_is() -> R {
+        let (mut s, plan, detail) = room()?;
+        let leader = hx(&tag(&mut s, detail, (2500.0, 0.0))?)?;
+        let hb = bubbles(&s, plan)?[0].0;
+        s.execute("rotate", &json!({ "handles": [leader.hex(), hb.hex()], "base": [2500, 0], "angle": 90 }))?;
+        let b = bubbles(&s, plan)?;
+        assert!(b.len() == 1 && b[0].0 == hb && Vec2::new(b[0].1.0, b[0].1.1).dist(Vec2::new(3500.0, -1000.0)) < 1e-6, "{b:?}");
+        assert!(touches(&s, &leader.hex(), plan, 250.0)?);
+        s.execute("copy", &json!({ "handles": [leader.hex(), hb.hex()], "delta": [500, 0] }))?;
+        let mut at: Vec<f64> = bubbles(&s, plan)?.iter().map(|b| b.1.0.round()).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at, [3500.0, 4000.0]);
+        assert!(plan_for(s.doc()?)?.is_empty(), "settled");
         Ok(())
     }
 
