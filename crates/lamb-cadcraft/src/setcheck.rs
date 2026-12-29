@@ -710,7 +710,7 @@ mod tests {
     }
 
     /// `window_south` with its frame drawn as an outline on the plan, WINDOW lines of `role`, drawn 900
-    /// to 2100 on the South elevation, the plan cut at `cut` when given, and laid out.
+    /// to 2100 on the South elevation, the plan cut at `cut` or else where a new one cuts, and laid out.
     fn window_on_both(role: &str, cut: Option<f64>) -> T<(Session, Id)> {
         let (mut s, plan) = window_south()?;
         s.execute("layerrole", &json!({ "layer": "WINDOW", "role": role }))?;
@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn a_window_drawn_but_not_linked_says_what_links_it() -> R {
-        let (mut s, plan) = window_on_both("seen", None)?;
+        let (mut s, plan) = window_on_both("seen", Some(0.0))?;
         let both = "it is drawn on South but not linked. Cut Ground Floor through it with CUTLINE, and give its lines on the plan the role Cut (SETROLE or LAYERROLE)";
         assert_eq!(opening_cells(&s)?, [("—".to_owned(), "—".to_owned())]);
         assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, both));
@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, role), "one undo of the role");
 
         // The other way round: the role first, then the cut.
-        let (mut s, plan) = window_on_both("cut", None)?;
+        let (mut s, plan) = window_on_both("cut", Some(0.0))?;
         let cut = "it is drawn on South but not linked. Cut Ground Floor through it with CUTLINE";
         assert_eq!(of(&mut s, "openingSize")?, unread_text(plan, cut));
         s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": 1200 }))?;
@@ -759,7 +759,7 @@ mod tests {
 
     #[test]
     fn a_window_unlinked_by_hand_is_told_to_link() -> R {
-        let (mut s, plan) = window_on_both("cut", Some(1200.0))?;
+        let (mut s, plan) = window_on_both("cut", None)?;
         assert!(of(&mut s, "openingSize")?.is_empty());
         for id in read_document(s.doc()?)?.links.iter().map(|l| l.id.0).collect::<Vec<_>>() {
             s.execute("unlink", &json!({ "linkId": id }))?;

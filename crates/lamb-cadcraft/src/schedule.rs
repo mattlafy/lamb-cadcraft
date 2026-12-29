@@ -1516,11 +1516,10 @@ pub(crate) mod tests {
         only_the_window_faces_out(&mut s, plan)
     }
 
-    /// `window_south` cut at 1200 with WALL-EXT caps closing both jambs, and a South elevation
+    /// `window_south`, cut at 1200 as a new plan is (LAMB T849), with WALL-EXT caps closing both jambs, and a South elevation
     /// (u = x + 500) with a WALL-EXT line at each `(plan x, sill, head)`. The plan edited.
     fn jambs_in_elevation(jambs: &[(f64, f64, f64)]) -> T<(Session, Id, Id)> {
         let (mut s, plan) = window_south()?;
-        s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": 1200 }))?;
         layer(&mut s, "WALL-EXT")?;
         for x in [2000.0, 3000.0] {
             s.execute("line", &json!({ "points": [[x, 0.0], [x, 200.0]] }))?;
@@ -1643,6 +1642,7 @@ pub(crate) mod tests {
     /// elevation. The plan is cut at its floor.
     fn leaf_and_elevation() -> T<(Session, Id, Id)> {
         let (mut s, plan) = door_south()?;
+        s.execute("cutline", &json!({ "planViewId": plan.0, "elevation": 0 }))?;
         s.execute("layerrole", &json!({ "layer": "DOOR", "role": "seen" }))?;
         opening(&mut s, "DOOR", (2000.0, 100.0), (2000.0, 1100.0))?;
         let south = elevation(&mut s, plan, "South", (-500.0, -1000.0), (5500.0, -1000.0))?;
