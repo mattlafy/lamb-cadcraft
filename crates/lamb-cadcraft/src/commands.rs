@@ -279,7 +279,7 @@ fn newdetail(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Why a section or elevation line is refused in a site plan.
-const SITE_HOST: &str = "A site plan stands on no level: draw the line in a floor plan";
+pub(crate) const SITE_HOST: &str = "A site plan stands on no level: draw the line in a floor plan";
 
 fn new_vertical(s: &mut Session, p: &Value, cmd: &str, intent: VerticalIntent) -> Result<Value> {
     let name = str_param(cmd, p, "name")?.to_owned();
