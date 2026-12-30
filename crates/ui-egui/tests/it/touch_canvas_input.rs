@@ -313,7 +313,7 @@ fn the_start_page_takes_taps_where_the_finger_is() {
 fn a_native_touch_screen_drives_the_crosshair_and_a_pen_points_where_it_is() {
     let mut t = Touches::new(true);
     t.h.state_mut().touch = TouchMouse::native();
-    t.h.state_mut().services.is_pen = Some(Box::new(|id| id == 9));
+    t.h.state_mut().services.is_pen = Some(Box::new(|id| Some(id == 9)));
     let tap = |t: &mut Touches, id: u64, at: Pos2| {
         t.frame(vec![touch(id, TouchPhase::Start, at), Event::PointerMoved(at), press(at, true)]);
         t.frame(vec![touch(id, TouchPhase::End, at), press(at, false), Event::PointerGone]);
@@ -474,4 +474,33 @@ fn a_press_held_when_the_start_page_opens_leaves_no_selection_window() {
     t.frame(vec![Event::PointerMoved(at)]);
     t.wait(0.2);
     assert!(t.h.state().session.pending_window.is_none());
+}
+
+/// A Shift+drag that begins on one drawing is no Zoom Window on the next, also when the drawing
+/// changes before the pointer has moved; one that begins on the drawing is.
+#[test]
+fn a_shift_press_from_another_drawing_never_zooms_this_one() {
+    for (another, before_the_drag) in [(true, true), (true, false), (false, true)] {
+        let mut t = Touches::new(true);
+        let (a, b) = (t.screen_of(Vec2::new(30.0, 30.0)), t.screen_of(Vec2::new(60.0, 60.0)));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+        t.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::PointerMoved(a), button(a, true)]);
+        if !before_the_drag {
+            t.frame(vec![Event::PointerMoved(a + vec2(30.0, -30.0))]);
+            t.frame(Vec::new());
+        }
+        if another {
+            t.h.state_mut().session.open_drawing(Drawing::new_imperial(), "Another", None);
+        }
+        t.wait(0.1);
+        let view = t.view();
+        for i in 1..=4 {
+            t.frame(vec![Event::PointerMoved(a + (b - a) * (i as f32 / 4.0))]);
+        }
+        t.frame(vec![button(b, false)]);
+        t.wait(0.2);
+        let now = t.view();
+        let same = now.center.near(view.center, 1e-9) && (now.height - view.height).abs() < 1e-9;
+        assert_eq!(same, another, "before the drag: {before_the_drag}");
+    }
 }

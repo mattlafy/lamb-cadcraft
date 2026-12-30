@@ -308,8 +308,9 @@ pub struct Services {
     /// Pick a `.pgp` alias file, starting in the folder given (the last import's).
     pub pick_pgp: Option<Box<dyn Fn(Option<&str>) -> Option<String>>>,
     /// Whether the touch with this id ([`egui::TouchId`]) is a pen's, where the backend reports
-    /// pens as touches. A pen points where it is; a finger drives the virtual mouse ([`touch`]).
-    pub is_pen: Option<Box<dyn Fn(u64) -> bool>>,
+    /// pens as touches; `None` when the system no longer knows the touch. A pen points where it is;
+    /// a finger drives the virtual mouse ([`touch`]).
+    pub is_pen: Option<Box<dyn Fn(u64) -> Option<bool>>>,
     /// Show a folder in the system's file manager, creating it first if needed. `None` where
     /// there is no file manager to open (the web).
     pub open_folder: Option<Box<dyn Fn(&str) -> Result<(), Box<dyn std::error::Error>>>>,
@@ -1711,7 +1712,7 @@ impl CadApp {
             touch.classify(&raw.events, is_pen);
         }
         let drawing = self.session.state().ok().map(|st| (st.uid, st.space.clone()));
-        canvas::keep_press_on(self, drawing.clone().filter(|_| canvas.is_some()));
+        canvas::keep_press_on(self, drawing.clone().filter(|_| canvas.is_some()), ctx.input(|i| i.time));
         touch.set_drawing(drawing);
         // The canvas may have shrunk under the crosshair (an on-screen keyboard opened).
         touch.fit(canvas);
