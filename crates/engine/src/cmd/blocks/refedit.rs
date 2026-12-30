@@ -746,8 +746,9 @@ fn keeps_new(s: &Session, r: &RefEdit, d: &Drawing) -> Option<&'static str> {
 fn close(s: &mut Session, save: bool) -> Result<Value> {
     let mut r = active(s, "refclose")?;
     // Neither Save nor Discard can remove working copies or unhide the reference while it sits in
-    // the parked model space or inside another named block definition.
-    if s.doc()?.entity(r.insert).is_none() {
+    // the parked model space or inside another named block definition. (LAMB fork: a block's objects
+    // are entities of the drawing too, so this asks where the reference is, not whether it is there.)
+    if crate::blockedit::edit_is_elsewhere(s.state()?, r.insert).is_some() {
         if s.doc()?.blocks.get(crate::blockedit::OUTSIDE).is_some_and(|b| b.entities.contains(r.insert)) {
             return Err(bad("refclose", "Close the Block Editor with BCLOSE before saving or discarding this drawing's reference edit."));
         }

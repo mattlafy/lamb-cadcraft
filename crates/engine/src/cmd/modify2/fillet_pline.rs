@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use cadcraft_doc::{Entity, EntityKind, Handle, LwPolyline};
-use cadcraft_geom::{Circle, EPS, Line, PolyVertex, Polyline, Segment, Vec2, Vec3, arc_to_bulge, bulge_to_arc, line_circle, line_line_infinite};
+use cadcraft_geom::{Circle, Line, PolyVertex, Polyline, Segment, Vec2, Vec3, arc_to_bulge, bulge_to_arc, line_circle, line_line_infinite};
 
 use super::{curves, other, push_entity, set_kind};
 use crate::cmd::helpers::arc_at;
@@ -475,8 +475,9 @@ pub(crate) fn fillet_pline(
         return Err(other("The object is on a locked layer."));
     }
     // LAMB (fork): what lies in a plane turned another way doesn't join, rather than being moved into this one.
+    // Within 1e-6 it is the same way, as for the heights below.
     let joins = |k: &EntityKind| matches!(k, EntityKind::Line(_) | EntityKind::LwPolyline(_));
-    if h1 != h2 && joins(&e1.kind) && joins(&e2.kind) && (normal(&e1) - normal(&e2)).len() > EPS {
+    if h1 != h2 && joins(&e1.kind) && joins(&e2.kind) && (normal(&e1) - normal(&e2)).len() > 1e-6 {
         return Err(other("The objects are not in the same plane."));
     }
     // Trimmed, the two become one polyline, which has one height.

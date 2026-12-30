@@ -1328,7 +1328,7 @@ fn two_object_polyline_chamfer_no_trim_and_refusals() {
     for (q, why) in [
         (json!({ "h1": arc, "p1": [21, 3], "h2": open, "p2": [2, 3], "radius": 1 }), "arc segment"),
         (json!({ "h1": open, "p1": [2, 3], "h2": flat, "p2": [25, 3], "radius": 0 }), "parallel"),
-        (json!({ "h1": open, "p1": [2, 3], "h2": high, "p2": [12, 8], "radius": 0 }), "plane"),
+        (json!({ "h1": open, "p1": [2, 3], "h2": high, "p2": [12, 8], "radius": 0 }), "different heights"),
     ] {
         let err = s.execute("fillet", &q).expect_err(why);
         assert!(err.to_string().contains(why), "{q} {err}");
