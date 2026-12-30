@@ -362,6 +362,20 @@ fn grouped_bubble(d: &Drawing, h: Handle) -> Option<Handle> {
     members.find(|m| *m != h && d.entity(*m).is_some_and(|e| is_bubble(e)))
 }
 
+/// The middle of tag leader `h`'s bubble in `view`: the one in its group, else (a new tag not grouped yet)
+/// one whose circle the leader's end touches. `None` while it has neither.
+pub(crate) fn bubble_middle(d: &Drawing, view: Id, h: Handle) -> Option<Vec3> {
+    if let Some(b) = grouped_bubble(d, h) {
+        return insert_at(d, b);
+    }
+    let EntityKind::Leader(l) = &d.entity(h)?.kind else { return None };
+    let [.., prev, end] = l.vertices.as_slice() else { return None };
+    d.block(&view_block_name(view))?.entities.iter().filter(|e| is_bubble(e)).find_map(|e| match &e.kind {
+        EntityKind::Insert(i) if near(end_on_circle(*prev, i.insert, BUBBLE_RADIUS_MM * i.scale.x), *end) => Some(i.insert),
+        _ => None,
+    })
+}
+
 /// Where a callout box's bubble goes: its circle passes through the box's upper-right corner
 /// (the vertex with the largest `x + y`), outside the box, for a bubble scaled by `k`.
 fn box_bubble_at(pl: &LwPolyline, k: f64) -> Option<Vec3> {
