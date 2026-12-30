@@ -26,8 +26,8 @@ use lamb_core::derivation::markers::compute_cut_lines_for_view;
 use lamb_core::derivation::read::{ProjectRead, ViewKind};
 
 use crate::annotations::{
-    CUT_TEXT_MM, Item, LEVEL_TEXT_MM, common_of, cut_symbol, elevation_marker, ensure_grid_linetype, entity_of, grid_bubble, is_elevation,
-    item_bounds, k, level_mark, room_tag_items, text_font, wall_tag_symbol,
+    CUT_TEXT_MM, Item, LEVEL_TEXT_MM, common_of, cut_symbol, elevation_marker, ensure_linetypes, entity_of, grid_bubble, is_elevation, item_bounds,
+    k, level_mark, room_tag_items, text_font, wall_tag_symbol,
 };
 use crate::bom::{self, Refreshed};
 use crate::bubbles::{BUBBLE_BLOCK, BUBBLE_RADIUS_MM, bubble_insert};
@@ -153,6 +153,7 @@ fn shifted(i: &Item, dx: f64, dy: f64) -> Item {
     match i {
         Item::Line(a, b) => Item::Line(m(a), m(b)),
         Item::CenterLine(a, b) => Item::CenterLine(m(a), m(b)),
+        Item::LevelLine(a, b) => Item::LevelLine(m(a), m(b)),
         Item::Outline(a, b) => Item::Outline(m(a), m(b)),
         Item::Text(at, s, h) => Item::Text(m(at), s.clone(), *h),
         Item::GridText(at, s, h) => Item::GridText(m(at), s.clone(), *h),
@@ -255,7 +256,7 @@ pub(crate) fn refresh_legend(d: &mut Drawing) -> Result<Option<Refreshed>> {
     }
     d.blocks.insert(LEGEND_BLOCK.into(), Arc::new(Block::new(LEGEND_BLOCK)));
     let space = Space::Block(LEGEND_BLOCK.into());
-    ensure_grid_linetype(d, samples.iter());
+    ensure_linetypes(d, samples.iter());
     for (common, kind) in want {
         d.add(&space, common, kind).map_err(other)?;
     }
@@ -485,6 +486,8 @@ mod tests {
         assert_eq!(center.len(), 2, "the grid sample line and its bubble stem");
         assert!(center.iter().all(|e| matches!(e.kind, EntityKind::Line(_)) && e.common.ltscale == crate::annotations::GRID_LTSCALE));
         assert!(s.doc()?.linetype(crate::annotations::GRID_LINETYPE).is_some());
+        let dashed: Vec<_> = b.entities.iter().filter(|e| e.common.linetype == crate::annotations::LEVEL_LINETYPE).collect();
+        assert!(matches!(dashed[..], [e] if e.common.ltscale == crate::annotations::LEVEL_LTSCALE), "the level sample's line");
         let count = |s: &Session, n: u16| -> T<usize> {
             let b = s.doc()?.block(LEGEND_BLOCK).ok_or("no block")?;
             Ok(b.entities.iter().filter(|e| e.common.lineweight == Lineweight::Mm100(n)).count())

@@ -665,8 +665,8 @@ fn bring_in(to: &mut Drawing, view: Id, path: &str) -> std::result::Result<Id, S
     crate::detaillib::copy_detail(&saved.drawing, saved.view, to, &saved.name)
 }
 
-/// DETAILTAG's JSON form: a two-vertex leader from `tip` to `bubble`, or a dashed callout `box`
-/// around `tip`, in the edited plan or section view.
+/// DETAILTAG's JSON form: a two-vertex leader from `tip` to the circle of the bubble with its middle at `bubble`,
+/// or a dashed callout `box` around `tip`, in the edited plan or section view.
 pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let source = match (given("detailViewId"), given("library")) {
@@ -729,17 +729,18 @@ pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
         &EntityData { detail_tag: Some(DetailTag { detail_view_id: detail, corner, anchor, flip }), ..EntityData::default() },
     )
     .map_err(other)?;
-    let space = s.space();
-    let kind = match shape {
+    let h = match shape {
         Shape::Bubble(bubble) => {
             let style = after.header.str("DIMSTYLE", "Standard");
-            EntityKind::Leader(Leader {
+            let leader = Leader {
                 vertices: vec![Vec2::new(tip.x, tip.y).to3(0.0), Vec2::new(bubble.x, bubble.y).to3(0.0)],
                 arrow: true,
                 spline: false,
                 style,
                 overrides: Default::default(),
-            })
+            };
+            let name = detail_name()?;
+            crate::bubbles::add_tag(&mut after, view, common, leader, &name).map_err(other)?
         }
         Shape::Box(a, b) => {
             if after.linetype("DASHED").is_none()
@@ -748,10 +749,10 @@ pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
                 after.linetypes.push(lt);
             }
             common.linetype = "DASHED".into();
-            EntityKind::LwPolyline(LwPolyline { vertices: box_vertices(a, b), closed: true, const_width: 0.0, elevation: 0.0, plinegen: false })
+            let pl = LwPolyline { vertices: box_vertices(a, b), closed: true, const_width: 0.0, elevation: 0.0, plinegen: false };
+            after.add(&s.space(), common, EntityKind::LwPolyline(pl))?
         }
     };
-    let h = after.add(&space, common, kind)?;
     let mut notes = Vec::new();
     if after.block(&assembly_block_name(view)).is_none()
         && let Err(e) = crate::assembly::write_assembly_block(&mut after, view)

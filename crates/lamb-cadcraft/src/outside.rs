@@ -17,8 +17,8 @@
 //!
 //! Detail-tag sides (LAMB T615) override outside points: [`apply_tag_sides`], called from
 //! [`crate::detailtags::graph_and_sides`] after `wall_sides`, gives every edge tag's run the tag's
-//! side — the run's automatic side where its structure closes, else the side its bubble sits on (a leader's last
-//! vertex, a callout box's centre), inverted by [`DetailTag::flip`](crate::schema::DetailTag) — and
+//! side — the run's automatic side where its structure closes, else the side its bubble sits on (a tag
+//! bubble's middle, a callout box's centre), inverted by [`DetailTag::flip`](crate::schema::DetailTag) — and
 //! carries it run to run through every two-arm junction and opening bridge (stopping at T/X
 //! junctions and free ends), each run taking the nearest tag by hops (ties: the earlier tag). The
 //! result is written into `RunSides::open_outside_left`, which `outside_on_left` reads first.
@@ -29,7 +29,7 @@
 //! OUTSIDEPOINT stays typed-only for courtyards and saved projects; it is off the Details menu.
 
 use cadcraft_color::{Color, Rgb};
-use cadcraft_doc::{Drawing, EntityKind, Handle, Point, Space};
+use cadcraft_doc::{Drawing, Entity, EntityKind, Handle, Point, Space};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::{Bounds2, Vec2};
 use cadcraft_render::{DisplayList, Kind, Options};
@@ -44,6 +44,7 @@ use lamb_core::model::Id;
 use serde_json::{Value, json};
 
 use crate::assembly::run_midpoint;
+use crate::bubbles::bubble_middle;
 use crate::commands::{other, point_param};
 use crate::detailtags::{attach_run, edited_wall_view, exterior_layer_ids, graph_and_sides, tags_in};
 use crate::overlays::{push, view_id};
@@ -165,10 +166,11 @@ fn point_side(c: &RunCurve, width: f64, p: Point2) -> Option<bool> {
     }
 }
 
-/// Where a tag's bubble sits: a leader's last vertex, a callout box's centre.
-fn bubble_of(kind: &EntityKind) -> Option<Point2> {
-    match kind {
-        EntityKind::Leader(l) => l.vertices.last().map(|v| Point2 { x: v.x, y: v.y }),
+/// Where tag `e`'s bubble sits: the middle of a leader's bubble (the leader itself stops at the circle, LAMB
+/// T848; its last vertex stands in while it has no bubble), a callout box's centre.
+fn bubble_of(d: &Drawing, view: Id, e: &Entity) -> Option<Point2> {
+    match &e.kind {
+        EntityKind::Leader(l) => bubble_middle(d, view, e.handle).or_else(|| l.vertices.last().copied()).map(|v| Point2 { x: v.x, y: v.y }),
         EntityKind::LwPolyline(pl) if !pl.vertices.is_empty() => {
             let xs = pl.vertices.iter().map(|v| v.p.x);
             let ys = pl.vertices.iter().map(|v| v.p.y);
@@ -195,7 +197,7 @@ fn tag_sources(d: &Drawing, view: Id, graph: &WallGraph, sides: &WallSides) -> V
             let side = auto.or_else(|| {
                 let e = block.entities.iter().find(|e| e.handle == h)?;
                 let r = &graph.runs[run];
-                point_side(&r.centreline, r.width, bubble_of(&e.kind)?)
+                point_side(&r.centreline, r.width, bubble_of(d, view, e)?)
             })?;
             Some((run, side != t.flip))
         })
@@ -741,6 +743,24 @@ mod tests {
         let detail = add_detail(&mut s, plan)?;
         edge_tag(&mut s, detail, (2500.0, 0.0), (2600.0, 150.0), false)?;
         assert_eq!(l_faces(s.doc()?, plan)?, [None, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bubble_whose_circle_overlaps_the_wall_still_decides_by_its_middle() -> R {
+        // With no observers the pair is not grouped yet, as while the command that adds it still runs.
+        for observers in [false, true] {
+            let (mut s, plan) = l_chain()?;
+            if observers {
+                crate::maintain::install(&mut s);
+            }
+            let detail = add_detail(&mut s, plan)?;
+            // The leader stops at (2500, 50), inside the wall; the bubble's middle is 200 mm outside it.
+            let h = edge_tag(&mut s, detail, (2500.0, 100.0), (2500.0, -200.0), false)?;
+            let Some(EntityKind::Leader(l)) = s.doc()?.entity(h).map(|e| &e.kind) else { return Err("no leader".into()) };
+            assert!(l.vertices.last().is_some_and(|v| (v.y - 50.0).abs() < 1e-6));
+            assert_eq!(l_faces(s.doc()?, plan)?, [Some(true), Some(true)], "observers {observers}");
+        }
         Ok(())
     }
 

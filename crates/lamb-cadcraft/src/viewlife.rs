@@ -12,13 +12,14 @@
 //!   as the other kind converts it. Interactively (LAMB T506, alias `pv`): name, `Place it as
 //!   [Plan/Section/Elevation]`, then a level, cut height and base/target point pairs (translation
 //!   and rotation, no scale), or a cut line clicked in a placed plan plus a base point's elevation.
-//!   A site plan placed is an ordinary view from then on, unplaced again or not.
+//!   A site plan placed is an ordinary view from then on, unplaced again or not; it hosts no cut line.
 //! - `unplaceview {viewId?}`: back to floating, dropping every link with an end on one of the
 //!   view's entities. Returns `{droppedLinks}`.
 //! - `level {mode:"create", name, floorElevationMm, order?}` | `{mode:"rename", levelId, name}` |
 //!   `{mode:"elevation", levelId, floorElevationMm}`: moving a level moves every placed plan on it,
 //!   each keeping its own cut height above the floor. LEVEL begun in a floating plan places it
-//!   first ([`place_floating_plan`]).
+//!   first ([`place_floating_plan`]); in a site plan it refuses ([`SITE_LEVEL`], LAMB T840), as do
+//!   `rename` and `elevation` without a `levelId`. Forms that name their level work from anywhere.
 //! - [`place_floating_plan`] (LAMB T507): a floating plan placed on the first level by `order`
 //!   (`Level 1` at 0 created when there is none) at that floor plus the default cut height, identity
 //!   transform, inside the caller's undo step — NEWSECTIONLINE, NEWPLANLINE and LEVEL repair a
@@ -37,10 +38,13 @@ use lamb_core::geometry::{Point2, Transform2D};
 use lamb_core::model::{Actor, AnyView, Id, Level, Placement, PlanView, VerticalIntent, VerticalView, authored_field};
 use serde_json::{Value, json};
 
-use crate::commands::{bad, echo_created, edited_view, id_value, kind_word, name_input, other};
+use crate::commands::{SITE_HOST, bad, echo_created, edited_view, id_value, kind_word, name_input, other};
 use crate::maintain::now;
 use crate::schema::{LambDocument, read_document, view_block_name, write_document};
 use crate::views::create_view;
+
+/// Why LEVEL is refused in a site plan.
+const SITE_LEVEL: &str = "A site plan stands on no level: open a floor plan, or add one with NEWPLAN";
 
 /// What an interactive command echoes when it starts without the view it works in: `name` is the
 /// command, `what` the view it needs ("a placed view").
@@ -163,6 +167,9 @@ pub(crate) fn placeview(s: &mut Session, p: &Value) -> Result<Value> {
             if !doc.views.iter().any(|v| v.id() == host) {
                 return Err(other(format!("No such host view: {}", host.0)));
             }
+            if doc.is_site_plan(host) {
+                return Err(other(SITE_HOST));
+            }
             let intent = intent_param(CMD, p)?.or(previous_intent).unwrap_or(VerticalIntent::Section);
             let placement = Placement::Vertical { cut_line: cut_line(CMD, p)?, host_view_id: host, transform: transform(CMD, p)?, flipped: None };
             AnyView::Vertical(VerticalView { id, name, intent, entities: Vec::new(), placement: Some(placement) })
@@ -219,7 +226,16 @@ pub(crate) fn unplaceview(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------------- LEVEL ----------------
 
-fn level_id_param(cmd: &str, p: &Value) -> Result<Id> {
+/// Whether the edited view is a site plan.
+fn in_site_plan(s: &Session, doc: &LambDocument) -> bool {
+    edited_view(s).is_some_and(|v| doc.is_site_plan(v))
+}
+
+/// `p.levelId`; left out in a site plan, the refusal says why there is no level to mean.
+fn level_id_param(s: &Session, doc: &LambDocument, cmd: &str, p: &Value) -> Result<Id> {
+    if p.get("levelId").is_none_or(Value::is_null) && in_site_plan(s, doc) {
+        return Err(other(SITE_LEVEL));
+    }
     p.get("levelId").and_then(id_value).ok_or_else(|| bad(cmd, "`levelId` is required"))
 }
 
@@ -247,7 +263,7 @@ pub(crate) fn level(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(json!({ "levelId": id.0 }))
         }
         Some("rename") => {
-            let id = level_id_param(CMD, p)?;
+            let id = level_id_param(s, &doc, CMD, p)?;
             let name = str_of(CMD, p, "name")?.to_owned();
             let level = doc.levels.iter_mut().find(|l| l.id == id).ok_or_else(|| no_level(p))?;
             level.name = name;
@@ -255,7 +271,7 @@ pub(crate) fn level(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
         Some("elevation") => {
-            let id = level_id_param(CMD, p)?;
+            let id = level_id_param(s, &doc, CMD, p)?;
             let new_floor = finite(CMD, p, "floorElevationMm")?;
             let old_floor = doc.levels.iter().find(|l| l.id == id).ok_or_else(|| no_level(p))?.floor_elevation.value;
             let mut first_plan = None;
@@ -423,6 +439,10 @@ impl Interactive for LevelMachine {
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         s.echo("LEVEL: names this plan's level, moves its floor, or adds a level.");
+        if in_site_plan(s, &doc_of(s)?) {
+            s.echo(SITE_LEVEL);
+            return Ok(Step::Done);
+        }
         // A floating plan is placed first, in this command's undo step (LAMB T507).
         if let Some(id) = edited_view(s)
             && doc_of(s)?.views.iter().any(|v| v.id() == id && matches!(v, AnyView::Plan(PlanView { placement: None, .. })))
@@ -787,6 +807,10 @@ impl Interactive for PlaceViewMachine {
             }
             PvStep::Cut1 | PvStep::Cut2 => {
                 let Some(p) = point_of(&i) else { return Ok(Step::Continue) };
+                if in_site_plan(s, &doc_of(s)?) {
+                    s.echo(SITE_HOST);
+                    return Ok(Step::Continue);
+                }
                 let host = edited_placed_plan(s).map(|(id, _)| id);
                 if host.is_none() || (self.step == PvStep::Cut2 && host != self.host) {
                     s.echo("Pick the cut line in a placed plan");
@@ -1245,6 +1269,71 @@ mod tests {
         let intro = "LEVEL: names this plan's level, moves its floor, or adds a level.";
         said::starts_with(&mut s, "level", intro, "Change this level or add a new one [Name/Elevation/New] <Elevation>:")?;
         said::refuses_with_no_view(&mut s, "level", intro, "LEVEL needs a plan: open one from the Views palette or with EDITVIEW.")
+    }
+
+    #[test]
+    fn level_in_a_site_plan_refuses_unless_the_level_is_named() -> E<()> {
+        let (mut s, level, ..) = two_plans()?;
+        let site = Id(s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
+        s.execute("pline", &json!({ "vertices": [[-6000, 2000], [24000, 2000], [24000, 42000]], "closed": true }))?;
+        let (before, steps) = (read_document(s.doc()?)?, undo_len(&s)?);
+
+        let n = s.log.len();
+        s.start("level")?;
+        assert!(s.running.is_none(), "refused at once");
+        assert_eq!(&s.log[n + 1..], ["LEVEL: names this plan's level, moves its floor, or adds a level.", SITE_LEVEL]);
+        for p in [json!({ "mode": "rename", "name": "x" }), json!({ "mode": "elevation", "levelId": null, "floorElevationMm": 1 })] {
+            let e = s.execute("level", &p).err().ok_or("accepted")?;
+            assert!(e.to_string().contains(SITE_LEVEL), "{e}");
+        }
+        assert_eq!((read_document(s.doc()?)?, undo_len(&s)?), (before, steps), "nothing changed");
+
+        s.execute("level", &json!({ "mode": "rename", "levelId": level.0, "name": "Ground" }))?;
+        s.execute("level", &json!({ "mode": "elevation", "levelId": level.0, "floorElevationMm": 300 }))?;
+        let l = level_of(&s, level)?;
+        assert_eq!((l.name.as_str(), l.floor_elevation.value), ("Ground", 300.0));
+        assert!(read_document(s.doc()?)?.is_site_plan(site));
+
+        let r = s.execute("sheetset", &json!({}))?;
+        let sheets = r["sheets"].as_array().ok_or("no sheets")?;
+        let on: Vec<&Value> = sheets.iter().filter(|x| x["viewIds"].as_array().is_some_and(|l| l.contains(&json!(site.0)))).collect();
+        assert!(on.len() == 1 && on[0].to_string().contains("A100"), "{r}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_site_plan_hosts_no_cut_line_in_placeview() -> E<()> {
+        let (mut s, p, f) = floating_and_placed()?;
+        let site = Id(s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?["viewId"].as_u64().ok_or("no id")?);
+        let steps = undo_len(&s)?;
+        let cut = json!({ "start": { "x": 0, "y": 0 }, "segments": [{ "to": { "x": 4000, "y": 0 } }] });
+        let t = json!({ "originX": 0, "originY": 0, "rotation": 0 });
+        for intent in ["section", "elevation"] {
+            let q = json!({ "viewId": f.0, "kind": "vertical", "cutLine": cut, "hostViewId": site.0, "transform": t, "intent": intent });
+            let e = s.execute("placeview", &q).err().ok_or("accepted")?;
+            assert!(e.to_string().contains(SITE_HOST), "{e}");
+        }
+        assert_eq!(undo_len(&s)?, steps);
+
+        s.execute("editview", &json!({ "viewId": f.0 }))?;
+        s.start("placeview")?;
+        s.input(Input::Enter)?;
+        s.input(Input::Text("s".into()))?;
+        enter_space(&mut s, Space::Block(view_block_name(site)))?;
+        s.input(pt(0.0, 0.0))?;
+        assert_eq!(s.log.iter().filter(|l| *l == SITE_HOST).count(), 1, "{:?}", s.log);
+        assert_eq!(shown(&s).as_deref(), Some("Specify first point of cut line:"));
+        enter_space(&mut s, Space::Block(view_block_name(p)))?;
+        s.input(pt(0.0, 0.0))?;
+        enter_space(&mut s, Space::Block(view_block_name(site)))?;
+        s.input(pt(4000.0, 0.0))?;
+        assert_eq!(s.log.iter().filter(|l| *l == SITE_HOST).count(), 2, "{:?}", s.log);
+        assert_eq!(shown(&s).as_deref(), Some("Specify second point of cut line:"));
+        s.input(Input::Cancel)?;
+        assert!(view_by_id(&s, f)?.placement().is_none());
+        assert!(read_document(s.doc()?)?.is_site_plan(site));
+        Ok(())
     }
 
     #[test]

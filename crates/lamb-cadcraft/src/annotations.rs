@@ -166,6 +166,10 @@ pub const GRID_LINETYPE: &str = "CENTER";
 /// A generated grid line's entity linetype scale. The plot scales a viewport's model-space dashes
 /// by 1/scale (PSLTSCALE), so this one value gives the same dash on paper at every view scale.
 pub const GRID_LTSCALE: f64 = 0.5;
+/// The linetype of every level line in a section or elevation ([`Item::LevelLine`]).
+pub const LEVEL_LINETYPE: &str = "DASHED";
+/// A level line's entity linetype scale: a dash of 3.2 on paper and a gap of 1.6, at every view scale as [`GRID_LTSCALE`].
+pub const LEVEL_LTSCALE: f64 = 0.25;
 
 /// One generated entity, in view-local coordinates.
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +177,8 @@ pub(crate) enum Item {
     Line(Vec3, Vec3),
     /// A grid line or bubble stem: a LINE in [`GRID_LINETYPE`] at [`GRID_LTSCALE`].
     CenterLine(Vec3, Vec3),
+    /// A level's line, at its finished floor: a LINE in [`LEVEL_LINETYPE`] at [`LEVEL_LTSCALE`].
+    LevelLine(Vec3, Vec3),
     /// A cut symbol's name and its height: centred.
     Text(Vec3, String, f64),
     /// A centred text, its height and its width factor: one narrowed to stay in its circle.
@@ -363,10 +369,10 @@ pub(crate) fn elevation_marker(font: &TextFont, centre: Vec3, gaze: (f64, f64), 
     out
 }
 
-/// A level's line from `from` to `to` at `y`, and `label`, `height` high, standing on it from `start`
+/// A level's dashed line from `from` to `to` at `y`, and `label`, `height` high, standing on it from `start`
 /// with its baseline half its height above.
 pub(crate) fn level_mark((from, start, to): (f64, f64, f64), y: f64, label: String, height: f64) -> [Item; 2] {
-    [Item::Line(v(from, y), v(to, y)), Item::Label(v(start, y + height), label, height)]
+    [Item::LevelLine(v(from, y), v(to, y)), Item::Label(v(start, y + height), label, height)]
 }
 
 /// What `i` covers: a text its measured width in `font` by its height.
@@ -377,7 +383,7 @@ pub(crate) fn item_bounds(font: &TextFont, i: &Item) -> Bounds2 {
         points(&[v(at.x + start * w, at.y - 0.5 * h), v(at.x + (start + 1.0) * w, at.y + 0.5 * h)])
     };
     match i {
-        Item::Line(a, b) | Item::CenterLine(a, b) | Item::Outline(a, b) => points(&[*a, *b]),
+        Item::Line(a, b) | Item::CenterLine(a, b) | Item::LevelLine(a, b) | Item::Outline(a, b) => points(&[*a, *b]),
         Item::Text(at, s, h) | Item::GridText(at, s, h) => text(at, s, *h, 1.0, -0.5),
         Item::Narrow(at, s, h, factor) => text(at, s, *h, *factor, -0.5),
         Item::Label(at, s, h) => text(at, s, *h, 1.0, 0.0),
@@ -885,7 +891,7 @@ struct Stops {
 
 /// How many of the first of [`level_lines`]' items are level lines and their names: all before the dimensions.
 fn level_items(items: &[Item]) -> usize {
-    items.iter().take_while(|i| matches!(i, Item::Line(..) | Item::Label(..))).count()
+    items.iter().take_while(|i| matches!(i, Item::LevelLine(..) | Item::Label(..))).count()
 }
 
 /// A section's, elevation's or their framing sheet's `items`, each level line (those among `levels`) and grid
@@ -910,9 +916,9 @@ fn broken_round_texts(d: &Drawing, name: &str, items: Vec<Item>, levels: std::op
     stops.boxes.extend(names);
     let for_levels = Stops { boxes: stops.boxes.iter().take(others).copied().collect(), circles: stops.circles.clone() };
     let mut out = Vec::with_capacity(items.len());
-    for (n, i) in items.into_iter().enumerate() {
+    for i in items {
         match i {
-            Item::Line(a, b) if levels.contains(&n) => out.extend(broken_line(a, b, &for_levels, f).into_iter().map(|(a, b)| Item::Line(a, b))),
+            Item::LevelLine(a, b) => out.extend(broken_line(a, b, &for_levels, f).into_iter().map(|(a, b)| Item::LevelLine(a, b))),
             Item::CenterLine(a, b) => out.extend(broken_line(a, b, &stops, f).into_iter().map(|(a, b)| Item::CenterLine(a, b))),
             other => out.push(other),
         }
@@ -960,7 +966,7 @@ pub(crate) fn shape_of(font: &TextFont, items: &[Item]) -> Shape {
     let mut out = Shape::default();
     for i in items {
         match i {
-            Item::Line(a, b) | Item::CenterLine(a, b) | Item::Outline(a, b) => out.lines.push((a.xy(), b.xy())),
+            Item::Line(a, b) | Item::CenterLine(a, b) | Item::LevelLine(a, b) | Item::Outline(a, b) => out.lines.push((a.xy(), b.xy())),
             Item::Text(..) | Item::Narrow(..) | Item::Label(..) | Item::GridText(..) => out.boxes.extend(Turned::upright(&item_bounds(font, i))),
             Item::Circle(c, r) | Item::GridCircle(c, r) => out.boxes.push(Turned::circle(c.xy(), *r)),
             Item::Dim(..) => {}
@@ -1426,7 +1432,9 @@ fn weight_of(i: &Item) -> Lineweight {
     let role = match i {
         Item::CenterLine(..) | Item::GridCircle(..) | Item::GridText(..) => LineRole::Datum,
         Item::Outline(..) => LineRole::Seen,
-        Item::Line(..) | Item::Text(..) | Item::Narrow(..) | Item::Label(..) | Item::Dim(..) | Item::Circle(..) => LineRole::Annotation,
+        Item::Line(..) | Item::LevelLine(..) | Item::Text(..) | Item::Narrow(..) | Item::Label(..) | Item::Dim(..) | Item::Circle(..) => {
+            LineRole::Annotation
+        }
     };
     role_lineweight(role).unwrap_or(Lineweight::ByLayer)
 }
@@ -1437,24 +1445,35 @@ fn weight_chosen(d: &Drawing, of: Holder) -> bool {
     d.layer(&of.shown_with()).is_some_and(|l| l.lineweight != Lineweight::Default)
 }
 
-/// The common properties item `i` is written with: layer `0`, its lineweight, and a grid line's
-/// linetype and scale.
-pub(crate) fn common_of(i: &Item) -> Common {
-    let common = Common { layer: LAYER.into(), lineweight: weight_of(i), ..Common::default() };
+/// The linetype and linetype scale of a generated line that is not continuous.
+fn linetype_of(i: &Item) -> Option<(&'static str, f64)> {
     match i {
-        Item::CenterLine(..) => Common { linetype: GRID_LINETYPE.into(), ltscale: GRID_LTSCALE, ..common },
-        _ => common,
+        Item::CenterLine(..) => Some((GRID_LINETYPE, GRID_LTSCALE)),
+        Item::LevelLine(..) => Some((LEVEL_LINETYPE, LEVEL_LTSCALE)),
+        _ => None,
     }
 }
 
-/// Loads [`GRID_LINETYPE`] into `d` from the standard library when any of `items` is an
-/// [`Item::CenterLine`] and `d` lacks it.
-pub(crate) fn ensure_grid_linetype<'a>(d: &mut Drawing, mut items: impl Iterator<Item = &'a Item>) {
-    if !items.any(|i| matches!(i, Item::CenterLine(..))) || d.linetype(GRID_LINETYPE).is_some() {
-        return;
+/// The common properties item `i` is written with: layer `0`, its lineweight, and its linetype and
+/// scale ([`linetype_of`]).
+pub(crate) fn common_of(i: &Item) -> Common {
+    let common = Common { layer: LAYER.into(), lineweight: weight_of(i), ..Common::default() };
+    match linetype_of(i) {
+        Some((linetype, ltscale)) => Common { linetype: linetype.into(), ltscale, ..common },
+        None => common,
     }
-    if let Some(lt) = cadcraft_doc::library::standard_linetypes_for(d).into_iter().find(|l| l.name.eq_ignore_ascii_case(GRID_LINETYPE)) {
-        d.linetypes.push(lt);
+}
+
+/// Loads into `d` from the standard library each linetype `items` are written in ([`linetype_of`])
+/// that `d` lacks.
+pub(crate) fn ensure_linetypes<'a>(d: &mut Drawing, items: impl Iterator<Item = &'a Item>) {
+    for (name, _) in items.filter_map(linetype_of) {
+        if d.linetype(name).is_some() {
+            continue;
+        }
+        if let Some(lt) = cadcraft_doc::library::standard_linetypes_for(d).into_iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
+            d.linetypes.push(lt);
+        }
     }
 }
 
@@ -1472,7 +1491,7 @@ fn current_dim_style(d: &Drawing) -> String {
 /// [`entity_of`], a dimension taking style `dim_style`.
 fn entity_in(i: &Item, dim_style: &str) -> EntityKind {
     match i {
-        Item::Line(a, b) | Item::CenterLine(a, b) | Item::Outline(a, b) => EntityKind::Line(Line { a: *a, b: *b }),
+        Item::Line(a, b) | Item::CenterLine(a, b) | Item::LevelLine(a, b) | Item::Outline(a, b) => EntityKind::Line(Line { a: *a, b: *b }),
         Item::Text(at, s, h) | Item::GridText(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Center)),
         Item::Narrow(at, s, h, factor) => EntityKind::Text(Text { width_factor: *factor, ..text(*at, s, *h, HAlign::Center) }),
         Item::Label(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Left)),
@@ -1540,9 +1559,14 @@ fn same_size(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * b.abs().max(1.0)
 }
 
-/// `true` when `e` is in [`GRID_LINETYPE`], whatever its case.
-fn is_grid_linetype(e: &Entity) -> bool {
-    e.common.linetype.eq_ignore_ascii_case(GRID_LINETYPE)
+/// `true` when `e` has the linetype and scale item `i` is written with ([`linetype_of`]), a continuous one's
+/// being any but those the block generates.
+fn same_linetype(e: &Entity, i: &Item) -> bool {
+    let is = |name: &str| e.common.linetype.eq_ignore_ascii_case(name);
+    match linetype_of(i) {
+        Some((name, ltscale)) => is(name) && same_size(e.common.ltscale, ltscale),
+        None => !is(GRID_LINETYPE) && !is(LEVEL_LINETYPE),
+    }
 }
 
 /// `true` when `block` holds exactly `want`, in order: each on layer `0` with its own lineweight
@@ -1556,9 +1580,8 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str, chosen: bool) ->
             e.common.layer == LAYER
                 && e.common.lineweight == if chosen { Lineweight::ByLayer } else { weight_of(w) }
                 && match (&e.kind, w) {
-                    (EntityKind::Line(l), Item::Line(a, b) | Item::Outline(a, b)) => !is_grid_linetype(e) && near(l.a, *a) && near(l.b, *b),
-                    (EntityKind::Line(l), Item::CenterLine(a, b)) => {
-                        is_grid_linetype(e) && same_size(e.common.ltscale, GRID_LTSCALE) && near(l.a, *a) && near(l.b, *b)
+                    (EntityKind::Line(l), Item::Line(a, b) | Item::CenterLine(a, b) | Item::LevelLine(a, b) | Item::Outline(a, b)) => {
+                        same_linetype(e, w) && near(l.a, *a) && near(l.b, *b)
                     }
                     (EntityKind::Text(t), Item::Text(at, s, h) | Item::GridText(at, s, h)) => {
                         t.halign == HAlign::Center
@@ -1624,7 +1647,7 @@ fn replace_block(d: &mut Drawing, of: Holder, items: &[Item]) -> Result<(), Stri
     let name = of.block();
     d.blocks.insert(name.clone(), Arc::new(Block::new(&name)));
     let space = Space::Block(name);
-    ensure_grid_linetype(d, items.iter());
+    ensure_linetypes(d, items.iter());
     let dim_style = current_dim_style(d);
     let chosen = weight_chosen(d, of);
     for i in items {
@@ -1774,7 +1797,8 @@ pub(crate) mod tests {
                 }
                 let datum = Some(e.common.lineweight) == role_lineweight(LineRole::Datum);
                 match &e.kind {
-                    EntityKind::Line(l) if is_grid_linetype(e) => Ok(Item::CenterLine(l.a, l.b)),
+                    EntityKind::Line(l) if e.common.linetype == GRID_LINETYPE => Ok(Item::CenterLine(l.a, l.b)),
+                    EntityKind::Line(l) if e.common.linetype == LEVEL_LINETYPE => Ok(Item::LevelLine(l.a, l.b)),
                     EntityKind::Line(l) if e.common.lineweight == Lineweight::ByLayer => Ok(Item::Outline(l.a, l.b)),
                     EntityKind::Circle(c) if datum => Ok(Item::GridCircle(c.center, c.radius)),
                     EntityKind::Text(t) if datum => Ok(Item::GridText(t.align_pt.unwrap_or(t.insert), t.value.clone(), t.height)),
@@ -2030,7 +2054,7 @@ pub(crate) mod tests {
         let it: Vec<Item> = items(s, view)?.into_iter().filter(|i| !matches!(i, Item::Dim(..))).collect();
         it.chunks(2)
             .map(|c| match c {
-                [Item::Line(a, b), Item::Label(at, t, _)] => {
+                [Item::LevelLine(a, b), Item::Label(at, t, _)] => {
                     assert!((a.y - b.y).abs() < 1e-9 && (at.y - a.y - LEVEL_TEXT_MM).abs() < 1e-9, "{c:?}");
                     let end = at.x + text_width(&text_font(s.doc()?), t, LEVEL_TEXT_MM, 1.0);
                     assert!(b.x > end - 1e-6, "the line runs under the whole label: {c:?}");
@@ -3082,6 +3106,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn level_lines_are_dashed_at_the_finished_floor_in_sections_and_elevations() -> R {
+        let (mut s, plan, sec, ..) = levelled()?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let r = s.execute(
+            "newelevationline",
+            &json!({ "name": "East", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": -3000}, "cutTo": {"x": 8000, "y": -3000} }),
+        )?;
+        let east = Id(r["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": east.0 }))?;
+        s.execute("line", &json!({ "points": [[0, 0], [8000, 4000]] }))?;
+        assert!(s.doc()?.linetype(LEVEL_LINETYPE).is_some(), "DASHED is loaded");
+        for view in [sec, east] {
+            let dashed: Vec<_> = lines_of(&s, view)?.into_iter().filter(|l| l.0 == LEVEL_LINETYPE).collect();
+            let want = [local_y(&s, view, 0.0)?, local_y(&s, view, 3000.0)?];
+            assert_eq!(dashed.len(), 2, "{dashed:?}");
+            assert!(dashed.iter().zip(want).all(|(l, y)| l.1 == LEVEL_LTSCALE && near(l.2, v(l.2.x, y)) && near(l.3, v(l.3.x, y))), "{dashed:?}");
+        }
+        // The cut symbol's lines in the plan are continuous.
+        let plain = lines_of(&s, plan)?;
+        assert!(!plain.is_empty() && plain.iter().all(|l| l.0 == "ByLayer"), "{plain:?}");
+
+        // A block saved with solid level lines is rebuilt by the next command, and only once.
+        let name = annotation_block_name(sec);
+        let new = items(&s, sec)?;
+        let d = s.doc_mut()?;
+        let mut old = (**d.blocks.get(&name).ok_or("no block")?).clone();
+        for h in old.entities.handles() {
+            old.entities.modify(h, |e| (e.common.linetype, e.common.ltscale) = (Common::default().linetype, 1.0));
+        }
+        d.blocks.insert(name, Arc::new(old));
+        assert!(!settled(s.doc()?)?, "solid level lines are out of date");
+        s.execute("line", &json!({ "points": [[100, 300], [200, 300]] }))?;
+        assert_eq!(items(&s, sec)?, new);
+        assert!(settled(s.doc()?)?);
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "nor after a round trip");
+        Ok(())
+    }
+
+    #[test]
     fn a_block_with_continuous_grid_lines_regenerates_once() -> R {
         let (mut s, _plan, upper, _sec, _ns) = gridded()?;
         let name = annotation_block_name(upper);
@@ -3800,7 +3864,7 @@ pub(crate) mod tests {
 
         // The grid lines come too: the plan's own block, where they are drawn, is not on the sheet.
         let block = d.block(&framing_annotation_block_name(plan)).ok_or("no block")?;
-        assert_eq!(block.entities.iter().filter(|e| is_grid_linetype(e)).count(), 5 + 10, "five lines, a stem at each end");
+        assert_eq!(block.entities.iter().filter(|e| e.common.linetype == GRID_LINETYPE).count(), 5 + 10, "five lines, a stem at each end");
         assert!(matches!(block.entities.iter().next().map(|e| &e.kind), Some(EntityKind::Line(_))), "the grids first");
 
         // On the framing sheet only.
@@ -3994,7 +4058,7 @@ pub(crate) mod tests {
         for i in items(s, view)? {
             match i {
                 Item::CenterLine(a, b) if (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6 => grid.push((a.y.min(b.y), a.y.max(b.y))),
-                Item::Line(a, b) if (a.y - y).abs() < 1e-6 && (b.y - y).abs() < 1e-6 => level.push((a.x, b.x)),
+                Item::LevelLine(a, b) if (a.y - y).abs() < 1e-6 && (b.y - y).abs() < 1e-6 => level.push((a.x, b.x)),
                 _ => {}
             }
         }
@@ -4011,7 +4075,7 @@ pub(crate) mod tests {
         let (ours, placed) = (of(annotation_block_name(view)), of(view_block_name(view)));
         let lines: Vec<(Vec2, Vec2)> = items(s, view)?
             .iter()
-            .filter_map(|i| if let Item::Line(a, b) | Item::CenterLine(a, b) = i { Some((a.xy(), b.xy())) } else { None })
+            .filter_map(|i| if let Item::Line(a, b) | Item::CenterLine(a, b) | Item::LevelLine(a, b) = i { Some((a.xy(), b.xy())) } else { None })
             .collect();
         let texts = drawn(d, &ours).0.into_iter().chain(drawn(d, &placed).0).filter(|t| t.0 != "dimension");
         Ok(texts.filter(|(_, b)| lines.iter().any(|(p, q)| crosses(&b.expand(-1e-6), *p, *q))).map(|t| t.0).collect())
@@ -4078,7 +4142,7 @@ pub(crate) mod tests {
         assert!(broken.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 0.01 && (g.1 - w.1).abs() < 0.01), "{broken:?} {want:?}");
         // The name still follows the piece it stands on.
         let now = items(&s, sec)?;
-        assert!(now.windows(2).any(|w| matches!(w, [Item::Line(a, b), Item::Label(at, t, _)]
+        assert!(now.windows(2).any(|w| matches!(w, [Item::LevelLine(a, b), Item::Label(at, t, _)]
             if t == "Level 2 +3000" && a.y == b.y && a.x < at.x && at.x < b.x)));
         assert_eq!(now.len(), before.len() + 1, "nothing else changed");
         assert_eq!(struck(&s, sec)?, Vec::<String>::new());
@@ -4106,7 +4170,7 @@ pub(crate) mod tests {
                 .filter_map(|i| if let Item::CenterLine(a, b) = i { (a.x == x).then_some((a.y.round() as i64, b.y.round() as i64)) } else { None });
             at.collect()
         };
-        let flat = |y: f64| got.iter().filter(|i| matches!(i, Item::Line(a, _) if a.y == y)).count();
+        let flat = |y: f64| got.iter().filter(|i| matches!(i, Item::LevelLine(a, _) if a.y == y)).count();
         assert_eq!(upright(1000.0), [(-1000, 1950), (2650, 6000)]);
         // From under Level 1's name to over Level 2's.
         assert_eq!(upright(5100.0), [(-1000, 75), (575, 6000)]);

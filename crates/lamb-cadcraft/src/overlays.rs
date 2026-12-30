@@ -483,6 +483,26 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// LAMB T849: a new plan's cut line lies across a section 1200 above its floor, on screen only.
+    #[test]
+    fn a_new_plans_cut_line_shows_in_a_section_and_a_sheet_does_not_plot_it() -> T<()> {
+        let _g = crate::refpane::tests::lock();
+        let (mut s, plan, a, _) = crate::refpane::tests::project()?;
+        s.execute("editview", &json!({ "viewId": a.0 }))?;
+        s.execute("line", &json!({ "points": [[1000, 0], [1000, 2500]] }))?;
+        let l = lamb_overlay(s.doc()?, &Space::Block(view_block_name(a)), &Options::default());
+        let of_plan: Vec<_> = l.prims.iter().filter(|p| p.handle == Handle(plan.0) && p.color == CUT_LINE_COLOR).collect();
+        let [line] = of_plan.as_slice() else { return Err(format!("{of_plan:?}").into()) };
+        assert_eq!(line.kind, Kind::Infinite { ray: false });
+        let ends = l.verts.get(line.start as usize..(line.start + line.len) as usize);
+        assert_eq!(ends, Some([Vec2::new(0.0, 1200.0), Vec2::new(1.0, 0.0)].as_slice()), "level, 1200 above the floor");
+
+        s.execute("newsheet", &json!({ "name": "S1", "viewIds": [a.0] }))?;
+        let plot = cadcraft_render::build_plot(s.doc()?, &Space::Paper("S1".into()), &Options::default());
+        assert!(!plot.prims.is_empty() && plot.prims.iter().all(|p| p.color != CUT_LINE_COLOR), "never plotted");
+        Ok(())
+    }
+
     /// LAMB T765: section C on the upper plan crosses A-A on the ground plan at u 3000: each shows
     /// the other as one vertical line with a name and arrow at both ends, on screen only.
     #[test]

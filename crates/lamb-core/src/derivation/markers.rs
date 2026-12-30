@@ -801,8 +801,9 @@ pub fn compute_solid_cuts_for_view(doc: &impl ProjectRead, view_id: Id, solids: 
 
 #[cfg(test)]
 mod floor_cut_tests {
-    //! LAMB T516: a new plan cuts at its level's floor, so a section's wall lines drawn from the floor
-    //! up end on the cut plane and link there, and an unlinked wall spans floor → floor + 2700.
+    //! LAMB T849: a new plan cuts 1200 above its level's floor, and its links to sections are there.
+    //! LAMB T516: an unlinked wall spans floor → floor + 2700 wherever the plan cuts, and in a plan cut
+    //! at its floor a section's wall lines drawn from the floor up end on the cut plane and link there.
     use super::*;
     use crate::geometry::transform2d::IDENTITY_TRANSFORM;
     use crate::geometry::{PolySegment, Polyline2};
@@ -884,6 +885,17 @@ mod floor_cut_tests {
         p
     }
 
+    /// [`project`] with the plan cut at its floor.
+    fn project_cut_at_the_floor(plan: Vec<DrawingEntity>, sec: Vec<DrawingEntity>) -> Project {
+        let mut p = project(plan, sec);
+        for v in &mut p.views {
+            if let AnyView::Plan(PlanView { id: PLAN, placement: Some(Placement::Plan { cut_elevation, .. }), .. }) = v {
+                *cut_elevation = FLOOR;
+            }
+        }
+        p
+    }
+
     fn at(markers: &[Marker]) -> Vec<(f64, f64, usize)> {
         let mut v: Vec<_> = markers.iter().map(|m| (m.position.x, m.position.y, m.source_segment_index)).collect();
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -891,16 +903,25 @@ mod floor_cut_tests {
     }
 
     #[test]
-    fn the_default_cut_height_is_the_floor() {
-        assert_eq!(DEFAULT_CUT_HEIGHT_MM, 0.0);
-        assert_eq!(crate::model::default_project_defaults().default_cut_height_mm, 0.0);
+    fn the_default_cut_height_is_1200_above_the_floor() {
+        assert_eq!(DEFAULT_CUT_HEIGHT_MM, 1200.0);
+        assert_eq!(crate::model::default_project_defaults().default_cut_height_mm, 1200.0);
     }
 
     #[test]
-    fn a_plan_line_marks_the_section_on_the_floor_line() -> Result<(), String> {
+    fn a_plan_line_marks_the_section_1200_above_the_floor() -> Result<(), String> {
         let p = project(vec![ent(1, PLAN, "layer-wall-ext", pl(&[(1000.0, -500.0), (1000.0, 500.0)], false))], vec![]);
         let m = compute_markers_for_view(&p, SEC)?;
-        assert_eq!(at(&m), [(1000.0, FLOOR, 0)]);
+        assert_eq!(at(&m), [(1000.0, FLOOR + 1200.0, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_leaning_wall_line_marks_the_plan_where_it_stands_at_1200() -> Result<(), String> {
+        let lean = ent(2, SEC, "layer-wall-ext", pl(&[(1000.0, FLOOR), (1540.0, FLOOR + 2700.0)], false));
+        let m = compute_markers_for_view(&project(vec![], vec![lean]), PLAN)?;
+        let [m] = m.as_slice() else { return Err(format!("{m:?}")) };
+        assert!((m.position.x - 1240.0).abs() < 1e-6 && m.position.y.abs() < 1e-6, "{m:?}");
         Ok(())
     }
 
@@ -908,7 +929,7 @@ mod floor_cut_tests {
     fn a_wall_line_from_the_floor_up_marks_the_plan_at_its_end() -> Result<(), String> {
         let up = ent(2, SEC, "layer-wall-ext", pl(&[(1000.0, FLOOR), (1000.0, FLOOR + 2700.0)], false));
         let down = ent(3, SEC, "layer-wall-ext", pl(&[(2000.0, FLOOR + 2700.0), (2000.0, FLOOR)], false));
-        let p = project(vec![], vec![up, down]);
+        let p = project_cut_at_the_floor(vec![], vec![up, down]);
         let m = compute_markers_for_view(&p, PLAN)?;
         assert_eq!(at(&m), [(1000.0, 0.0, 0), (2000.0, 0.0, 0)], "{m:?}");
         assert_eq!(m.iter().find(|m| m.position.x == 1000.0).map(|m| m.source_segment_param), Some(0.0));
@@ -924,7 +945,7 @@ mod floor_cut_tests {
             "layer-wall-ext",
             pl(&[(500.0, FLOOR), (1500.0, FLOOR), (1500.0, FLOOR + 2700.0), (500.0, FLOOR + 2700.0), (500.0, FLOOR)], true),
         );
-        let p = project(vec![], vec![lp]);
+        let p = project_cut_at_the_floor(vec![], vec![lp]);
         let m = compute_markers_for_view(&p, PLAN)?;
         // Only the two uprights, each where it ends on the floor; the bottom edge (segment 0) none.
         assert_eq!(at(&m), [(500.0, 0.0, 3), (1500.0, 0.0, 1)], "{m:?}");
