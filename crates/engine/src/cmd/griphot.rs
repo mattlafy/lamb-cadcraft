@@ -6,6 +6,7 @@
 //! The UI starts it with [`Session::start_grip_edit`]; typed, `GRIP` asks for the grips first.
 //! The whole grip edit, copies included, is one undo step.
 
+use crate::cmd::own_undo::OwnUndo;
 use std::sync::Arc;
 
 use cadcraft_doc::{Drawing, EntityKind, Handle};
@@ -15,8 +16,8 @@ use super::gripcmds::stretch_grips;
 use super::helpers::line;
 use super::machines::number;
 use super::modify::{
-    at_elevation, change_preview, extents_size, scale_drag_factor, scale_entities, scale_point_unit, scale_preview_factor, selection_extents,
-    transform_entities, transformed,
+    at_elevation, change_preview, extents_size, mirror_size, scale_drag_factor, scale_entities, scale_point_unit, scale_preview_factor,
+    selection_extents, transform_entities, transform_reading_forward, transformed,
 };
 use crate::grips::{GripAction, GripMode, grip_action, grip_action_hint, grip_actions, grip_steps, mode_matrix};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Running, Session, Step};
@@ -63,7 +64,7 @@ pub(crate) struct GripEdit {
     /// The option asked for came by Tab, and the prompt names it as a step.
     stepped: bool,
     /// The drawing before each edit made in Copy mode (Undo).
-    undo: Vec<Arc<Drawing>>,
+    undo: OwnUndo<()>,
     /// SCALE: the extents of what the scale changes ([`Self::measure`]), measured when the mode
     /// becomes SCALE and again when Copy is chosen there.
     extents: Option<cadcraft_geom::Bounds2>,
@@ -107,7 +108,7 @@ impl GripEdit {
             copy: false,
             ask: Ask::Mode,
             stepped: false,
-            undo: Vec::new(),
+            undo: OwnUndo::default(),
             extents: None,
             relative: false,
         };
@@ -328,7 +329,7 @@ impl GripEdit {
         }
         self.ask = Ask::Mode;
         if self.copy {
-            self.undo.push(before);
+            self.undo.push(before, ());
             Ok(Step::Continue)
         } else {
             Ok(Step::Done)
@@ -386,15 +387,11 @@ impl GripEdit {
                     Ok(Step::Continue)
                 }
                 "Undo" => match self.undo.pop() {
-                    Some(doc) => {
-                        // Settings changed meanwhile stay. The drawing put back is an earlier
-                        // one: names of INSERT records end with it.
-                        let header = s.doc()?.header.clone();
-                        s.state_mut()?.restore_drawing(doc);
-                        s.doc_mut()?.header = header;
+                    Ok((doc, ())) => {
+                        crate::cmd::own_undo::put_back(s, doc)?;
                         Ok(Step::Continue)
                     }
-                    None => Err(other("Nothing to undo.")),
+                    Err(why) => Err(other(why)),
                 },
                 "Reference" if matches!(self.mode, GripMode::Rotate | GripMode::Scale) => {
                     self.ask = Ask::RefFirst;
@@ -414,7 +411,7 @@ impl GripEdit {
             },
             // Enter cycles the modes; after copies it ends the edit.
             Input::Enter => {
-                if !self.undo.is_empty() {
+                if self.undo.made_steps() {
                     return Ok(Step::Done);
                 }
                 self.next_mode(s);
@@ -567,6 +564,12 @@ impl Interactive for GripEdit {
         p
     }
 
+    fn before_input(&mut self, s: &Session) {
+        self.undo.enter(s);
+    }
+    fn after_input(&mut self, s: &Session) {
+        self.undo.leave(s);
+    }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         if self.picking {
             return match i {
@@ -631,7 +634,7 @@ impl Interactive for GripEdit {
         };
         let Ok(d) = s.doc() else { return Vec::new() };
         let mut out: Vec<EntityKind> = if self.mode == GripMode::Stretch {
-            super::gripcmds::stretched(s, &self.hot, &self.targets, c - base)
+            super::gripcmds::stretched(s, &self.hot, &self.targets, c - base, self.copy)
                 .into_iter()
                 .take(500)
                 .map(|(_, e)| d.anno_shown_in(&e, s.anno_view()))
@@ -645,7 +648,8 @@ impl Interactive for GripEdit {
                     .filter_map(|h| d.entity(*h))
                     .map(|e| {
                         let mut k = e.kind.clone();
-                        k.transform(&m);
+                        // Only a reflection lays text out: MOVE, ROTATE and SCALE skip that.
+                        transform_reading_forward(&mut k, &m, mirror_size(d, &e.kind, &m).as_ref());
                         k
                     })
                     .collect(),
@@ -675,7 +679,7 @@ impl Interactive for GripEdit {
             Ask::Base | Ask::RefFirst | Ask::RefSecond(_) => return Vec::new(),
             Ask::Action(a) => return self.acted(s, a, Some(c), None).filter(|(h, _)| !super::curves::is_locked(s, *h)).into_iter().collect(),
             _ if self.mode == GripMode::Stretch => {
-                let edits = super::gripcmds::stretched(s, &self.hot, &self.targets, c - self.base);
+                let edits = super::gripcmds::stretched(s, &self.hot, &self.targets, c - self.base, false);
                 return edits.into_iter().map(|(h, e)| (h, e.kind)).collect();
             }
             // Scaled by the factor a pick is applied at, not the preview's fallback.
@@ -752,7 +756,20 @@ impl Session {
         let machine = crate::guard::Guarded::wrap(Box::new(g));
         let st = self.state()?;
         let (before, selection_before) = (st.doc.clone(), st.selection.clone());
-        self.running = Some(Running { id: "grip".into(), machine, before, selection_before, view: crate::panes::ViewHold::Fixed });
+        let started = before.clone();
+        let points_in = Some((st.uid, st.shown_drawing_id, st.edit_space()));
+        self.running = Some(Running {
+            id: "grip".into(),
+            machine,
+            before,
+            started,
+            selection_before,
+            doc_uid: st.uid,
+            drawing: st.shown_drawing_id,
+            points_in,
+            mods_in: None,
+            view: crate::panes::ViewHold::Fixed,
+        });
         self.pending_window = None;
         self.point_mods.clear();
         self.seed_grip_links(moved);

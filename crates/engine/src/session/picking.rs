@@ -1,4 +1,6 @@
-use super::{Bounds2, Drawing, Entity, Handle, Input, PendingWindow, Result, Session, Space, Vec2, cmd, idle_pick, select, travel};
+use super::{Bounds2, Drawing, Entity, Handle, Input, PendingWindow, Result, Session, Space, Vec2, Vec3, cmd, idle_pick, select, travel};
+use cadcraft_doc::EntityKind;
+use cadcraft_geom::Mat4;
 
 impl Session {
     // ---------------- picking without a command ----------------
@@ -12,6 +14,8 @@ impl Session {
         // prompt first, and may be the corner of a window of its own or end the command.
         self.lisp_settle_answer();
         let during_command = self.running.is_some();
+        // A release still to come from an earlier press is not for this window.
+        self.idle_press_state = None;
         if !self.settings.pickdrag || !corner.is_finite() || (during_command && !self.current_prompt().is_some_and(|p| p.accept.select)) {
             return false;
         }
@@ -34,18 +38,6 @@ impl Session {
         [Vec2::new(0.0, 0.0), Vec2::new(d.x, 0.0), d, Vec2::new(0.0, d.y)].map(|v| corner + v.rotate(-twist))
     }
 
-    /// The objects a selection window dragged from `corner` to `p` takes. At a twist that is a
-    /// whole number of quarter turns the window on screen is exactly the box between the two
-    /// corners, so it takes what the box takes; at any other twist it is a turned rectangle.
-    pub(super) fn drag_window_hits(&self, corner: Vec2, p: Vec2) -> Result<Vec<Handle>> {
-        let crossing = self.window_is_crossing(corner, p);
-        let (space, frozen) = (self.space(), self.viewport_frozen());
-        Ok(match self.turned_corners(corner, p) {
-            None => select::select_window_in(self.doc()?, &space, frozen, Bounds2::new(corner, p), crossing),
-            Some(corners) => select::select_turned_window_in(self.doc()?, &space, frozen, &corners, crossing),
-        })
-    }
-
     /// [`Self::window_corners`] when the window is turned in the drawing; `None` at a whole number
     /// of quarter turns, where it is the box between the two corners.
     pub(super) fn turned_corners(&self, corner: Vec2, p: Vec2) -> Option<[Vec2; 4]> {
@@ -56,11 +48,57 @@ impl Session {
         (!square).then(|| self.window_corners(corner, p))
     }
 
-    /// A click with no command running: pick/toggle objects or start a selection window.
+    /// The area of a selection window dragged from `corner` to `p`: the box between the two
+    /// corners, or a turned rectangle ([`Self::turned_corners`]).
+    fn drag_window_area(&self, corner: Vec2, p: Vec2) -> select::SelectArea {
+        match self.turned_corners(corner, p) {
+            None => select::SelectArea::Box(Bounds2::new(corner, p)),
+            Some(corners) => select::SelectArea::Polygon(corners.to_vec()),
+        }
+    }
+
+    /// The objects a selection window dragged from `corner` to `p` takes: what its area
+    /// ([`Self::drag_window_area`]) takes.
+    pub(super) fn drag_window_hits(&self, corner: Vec2, p: Vec2) -> Result<Vec<Handle>> {
+        let crossing = self.window_is_crossing(corner, p);
+        let (space, frozen) = (self.space(), self.viewport_frozen());
+        Ok(match self.drag_window_area(corner, p) {
+            select::SelectArea::Box(bx) => select::select_window_in(&*self.pick_doc()?, &space, frozen, bx, crossing),
+            select::SelectArea::Polygon(_) => {
+                select::select_turned_window_in(&*self.pick_doc()?, &space, frozen, &self.window_corners(corner, p), crossing)
+            }
+        })
+    }
+
+    /// A click with no command running: [`Self::idle_press`], then [`Self::idle_release`].
+    pub fn idle_click(&mut self, p: Vec2, shift: bool) -> Result<()> {
+        self.idle_press(p, shift)?;
+        self.idle_release();
+        Ok(())
+    }
+
+    /// The press that opened a selection window with no command running came up as a click and not
+    /// as a drag. The window waits for its other corner; with PICKDESELECT on, no Shift at the press
+    /// and objects selected, the click clears the selection instead. Nothing is cleared when input
+    /// since the press changed the selection or the active document, or another press or drag came.
+    pub fn idle_release(&mut self) {
+        let Some((uid, selected)) = self.idle_press_state.take() else { return };
+        if self.settings.pickdeselect
+            && self.state().is_ok_and(|st| st.uid == uid && st.selection == selected)
+            && self.running.is_none()
+            && self.pending_window.as_ref().is_some_and(|w| !w.during_command)
+            && !self.selection().is_empty()
+        {
+            self.pending_window = None;
+            self.set_selection(Vec::new());
+        }
+    }
+
+    /// A press with no command running: pick/toggle objects or start a selection window.
     ///
     /// PICKADD on (the default): picks add to the selection and Shift removes. PICKADD off: each pick
     /// replaces the selection and Shift adds (Shift+pick on a selected object removes it).
-    pub fn idle_click(&mut self, p: Vec2, shift: bool) -> Result<()> {
+    pub fn idle_press(&mut self, p: Vec2, shift: bool) -> Result<()> {
         // A click comes after the value the frames are working out, as every input does.
         self.lisp_settle_answer();
         let r = self.idle_click_inner(p, shift);
@@ -69,6 +107,7 @@ impl Session {
     }
 
     fn idle_click_inner(&mut self, p: Vec2, shift: bool) -> Result<()> {
+        self.idle_press_state = None;
         let space = self.space();
         let pickadd = self.settings.pickadd;
         if let Ok(st) = self.state_mut() {
@@ -77,22 +116,33 @@ impl Session {
         if let Some(pw) = self.pending_window.take() {
             let crossing = self.window_is_crossing(pw.corner, p);
             let (bounds, corners) = (Bounds2::new(pw.corner, p), self.turned_corners(pw.corner, p));
-            let hs = self.drag_window_hits(pw.corner, p)?;
-            let hs = cmd::groups::expand(self, hs);
-            let mut sel = self.selection_to_add_to(shift);
+            let hits = self.drag_window_hits(pw.corner, p)?;
+            let hs = cmd::groups::expand(self, hits.clone());
+            let before = self.selection_to_add_to(shift);
+            let mut sel = before.clone();
             let removing = shift && pickadd;
             if removing {
                 sel.retain(|h| !hs.contains(h));
             } else {
                 sel.extend(hs.iter().copied());
             }
-            self.set_selection(sel);
+            if pickadd || shift {
+                self.select_keeping_windows(sel);
+            } else {
+                self.set_selection(sel);
+            }
+            // STRETCH stretches only the objects the window hit; the rest of their groups come
+            // into the selection and move whole.
+            if !removing {
+                let area = self.drag_window_area(pw.corner, p);
+                self.state_mut()?.add_window(area, hits, &before);
+            }
             // LAMB fork patch 19: the adapter's box observer ([`travel`]).
             self.tell_box(&hs, travel::SelBox { bounds, corners, crossing, removing });
             return Ok(());
         }
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
-        match select::pick_in(self.doc()?, &space, self.viewport_frozen(), p, ap) {
+        match select::pick_in(&*self.pick_doc()?, &space, self.viewport_frozen(), p, ap) {
             Some(h) => self.idle_pick(h, shift),
             None => {
                 // LAMB fork: an adapter's idle-pick hook may claim an empty click ([`idle_pick`]).
@@ -113,6 +163,9 @@ impl Session {
                     return Ok(());
                 }
                 self.pending_window = Some(PendingWindow { corner: p, during_command: false });
+                if !shift {
+                    self.idle_press_state = self.state().ok().map(|st| (st.uid, st.selection.clone()));
+                }
             }
         }
         Ok(())
@@ -128,7 +181,7 @@ impl Session {
         Vec::new()
     }
 
-    /// An idle click that picked `h`, with [`Self::idle_click`]'s PICKADD and Shift rules.
+    /// An idle click that picked `h`, with [`Self::idle_press`]'s PICKADD and Shift rules.
     fn idle_pick(&mut self, h: Handle, shift: bool) {
         let pickadd = self.settings.pickadd;
         // With group selection the object's selectable groups come (or go) with it.
@@ -140,7 +193,11 @@ impl Session {
         } else if !had {
             sel.extend(hs);
         }
-        self.set_selection(sel);
+        if pickadd || shift {
+            self.select_keeping_windows(sel);
+        } else {
+            self.set_selection(sel);
+        }
     }
 
     /// Whether a click at `p` selects objects by picking: no command running, or a command at
@@ -171,7 +228,7 @@ impl Session {
         }
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
         let _locked = select::LockedPicking::allow(self.prompt_takes_locked());
-        self.doc().map(|d| select::pick_all_in(d, &self.space(), self.viewport_frozen(), p, ap)).unwrap_or_default()
+        self.pick_doc().map(|d| select::pick_all_in(&d, &self.space(), self.viewport_frozen(), p, ap)).unwrap_or_default()
     }
 
     /// Whether selection cycling marks `p` with its badge (SELECTIONCYCLING 1 or 2): overlapping
@@ -190,7 +247,7 @@ impl Session {
     }
 
     /// Pick `h` from the selection cycling list, as a click on it alone would have: into the
-    /// command at "Select objects", else into the selection (Shift as for [`Self::idle_click`]).
+    /// command at "Select objects", else into the selection (Shift as for [`Self::idle_press`]).
     pub fn pick_cycled(&mut self, h: Handle, shift: bool) -> Result<()> {
         // Whether a command takes the pick is known once the value the frames are working out
         // has answered its prompt: that value can end the command.
@@ -223,7 +280,7 @@ impl Session {
     pub fn pick_under(&self, p: Vec2, aperture: f64) -> Option<Handle> {
         let st = self.state().ok()?;
         let _locked = select::LockedPicking::allow(self.prompt_takes_locked());
-        select::pick_in(&st.doc, &st.edit_space(), st.viewport_frozen(), p, aperture)
+        select::pick_in(&st.pick_doc(), &st.edit_space(), st.viewport_frozen(), p, aperture)
     }
 
     /// Remember the selection used by a command as "Previous".
@@ -269,16 +326,49 @@ impl Session {
         }
         // The viewport shows model space only: its frozen layers hide nothing on the sheet.
         let frozen = if *space == Space::Model { self.viewport_frozen() } else { &[] };
-        Ok(select::pick_in(d, space, frozen, p, aperture))
+        Ok(select::pick_in(&*self.pick_doc()?, space, frozen, p, aperture))
     }
 }
 
 /// An object's DXF group 10 point: the first point of its entity list, or its first grip where
-/// entity lists are not built in.
+/// entity lists are not built in. An arc's is its centre as the drawing holds it: the writer gives
+/// one facing down as seen from below, which is not where the arc lies.
 pub(crate) fn group_10(d: &Drawing, e: &Entity) -> Option<Vec2> {
+    if let cadcraft_doc::EntityKind::Arc(a) = &e.kind {
+        return Some(a.center.xy());
+    }
     let Some(codec) = cmd::file::entity_codec() else { return e.kind.grips().first().copied() };
     let (_, tags) = (codec.groups)(d, e);
     let i = tags.iter().position(|t| t.code == 10)?;
     let y = tags.get(i + 1).filter(|t| t.code == 20)?;
-    Some(Vec2::new(tags[i].value.as_f64(), y.value.as_f64()))
+    let p = Vec2::new(tags[i].value.as_f64(), y.value.as_f64());
+    // A circle, arc, solid or trace in a tilted plane is listed in that plane's own coordinates, with
+    // its normal (210): the point the pick stands at is the world one.
+    if !matches!(e.kind, EntityKind::Circle(_) | EntityKind::Arc(_) | EntityKind::Solid(_) | EntityKind::Trace(_)) {
+        return Some(p);
+    }
+    let get = |code: i32| tags.iter().find(|t| t.code == code).map(|t| t.value.as_f64());
+    let (Some(nx), Some(ny), Some(nz)) = (get(210), get(220), get(230)) else { return Some(p) };
+    let z = tags.get(i + 2).filter(|t| t.code == 30).map_or(0.0, |t| t.value.as_f64());
+    let w = Mat4::ocs(Vec3::new(nx, ny, nz)).apply(Vec3::new(p.x, p.y, z));
+    Some(Vec2::new(w.x, w.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::file::{EntityCodec, set_entity_codec};
+
+    #[test]
+    fn a_tilted_circle_is_named_at_its_world_centre() {
+        set_entity_codec(EntityCodec { groups: cadcraft_io::entity_groups, entity: cadcraft_io::entity_from_groups });
+        let mut s = Session::new();
+        let h = s.add_entity(EntityKind::Circle(cadcraft_doc::Circle { center: Vec3::new(3.0, -5.0, 4.0), radius: 2.0 })).unwrap();
+        let d = s.doc().unwrap();
+        let mut e = (**d.entity(h).unwrap()).clone();
+        // Plane normal (0,-1,0): object (3,4,5) is world (3,-5,4).
+        e.common.extrusion = Vec3::new(0.0, -1.0, 0.0);
+        let p = group_10(d, &e).unwrap();
+        assert!((p.x - 3.0).abs() < 1e-9 && (p.y + 5.0).abs() < 1e-9, "{p:?}");
+    }
 }

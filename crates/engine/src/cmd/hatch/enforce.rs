@@ -54,17 +54,6 @@ pub(super) enum Why {
     NoOuter,
 }
 
-impl Why {
-    /// What is said, with HATCHENFORCE off, about the boundary of a hatch that lost it.
-    pub(super) fn note(self) -> Option<&'static str> {
-        match self {
-            Why::Erased => Some("was erased"),
-            Why::Open => Some("no longer encloses an area"),
-            Why::Moved | Why::New | Why::NoOuter => None,
-        }
-    }
-}
-
 /// What the pass does to a hatch to keep it tied.
 pub(super) enum Fix {
     /// It becomes this hatch, still linked.
@@ -129,11 +118,9 @@ pub(super) fn unlinked(before: &Drawing, after: &Drawing, handle: Handle, h: &Ha
     Some(Ok(linked))
 }
 
-/// The height of an object that lies at one height, along its own normal for a flat curve.
+/// The height of an object that lies at one height.
 pub(super) fn height(e: &Entity) -> Option<f64> {
-    let z = elevation_of(&e.kind)??;
-    let turned = matches!(e.kind, EntityKind::LwPolyline(_) | EntityKind::Hatch(_)) && e.common.extrusion.z < 0.0;
-    Some(if turned { -z } else { z })
+    elevation_of(e)?
 }
 
 /// Whether the command set `h` at another height than its boundary: neither at the height of its

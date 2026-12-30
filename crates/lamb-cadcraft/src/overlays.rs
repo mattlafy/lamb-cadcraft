@@ -201,6 +201,10 @@ fn same_options(a: &Options, b: &Options) -> bool {
         transparency,
         on_screen,
         cancel,
+        coarser_hatches,
+        plot_scale,
+        clip_frames,
+        thin_text,
     } = a;
     let plain = plot_style_table.is_none() && b.plot_style_table.is_none() && cancel.is_none() && b.cancel.is_none();
     plain
@@ -208,6 +212,7 @@ fn same_options(a: &Options, b: &Options) -> bool {
         && (*view_twist, *view_center) == (b.view_twist, b.view_center)
         && (*text, *linetypes, *fill, *lineweights) == (b.text, b.linetypes, b.fill, b.lineweights)
         && (*transparency, *on_screen) == (b.transparency, b.on_screen)
+        && (*coarser_hatches, *plot_scale, *clip_frames, *thin_text) == (b.coarser_hatches, b.plot_scale, b.clip_frames, b.thin_text)
         && *view == b.view
         && *skip_viewport == b.skip_viewport
 }

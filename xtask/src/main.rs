@@ -7,6 +7,7 @@ mod assets;
 mod dwg_dependency_targets;
 mod ico;
 mod layers;
+mod licences;
 mod parity;
 mod stats;
 mod version;
@@ -21,6 +22,8 @@ usage: cargo xtask <command>
 commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
   layers          enforce the crate dependency layering (plan/architecture.md §3)
+  licences        every dependency's licence expression has an option whose every licence is on
+                  deny.toml's allowlist; prints the licence elected from each `OR`
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates
   test            cargo nextest run (cargo test without nextest) plus the doctests
   i18n            print the strings each interface language shows in English (never fails)
@@ -43,6 +46,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("assets") => assets::run(&root()),
         Some("layers") => cmd_layers(),
+        Some("licences") => licences::run(&root()),
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test(),
         Some("i18n") => cmd_i18n(),
@@ -127,8 +131,8 @@ fn cmd_layers() -> Result<(), String> {
     }
 }
 
-/// Workspace packages that must build for wasm32: all L0–L5 crates plus
-/// the egui shell and `lamb-cadcraft` (which the egui shell will depend on).
+/// Workspace packages that must build for wasm32: the L0–L4 and standalone
+/// crates, the egui shell, `lamb-cadcraft` (which the egui shell depends on) and the web app.
 fn wasm_set() -> Result<Vec<String>, String> {
     let crates = layers::from_metadata(&metadata()?)?;
     Ok(crates
@@ -136,7 +140,7 @@ fn wasm_set() -> Result<Vec<String>, String> {
         .filter(|c| match layers::classify(&c.name) {
             Some(layers::Class::Layer(l)) => l <= 4 || matches!(layers::short_name(&c.name), "ui-egui" | "lamb-cadcraft"),
             Some(layers::Class::Standalone) => true,
-            _ => false,
+            _ => c.name == "cadcraft-web",
         })
         .map(|c| c.name)
         .collect())

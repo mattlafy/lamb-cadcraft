@@ -51,6 +51,12 @@ enum Done {
     Cancel,
 }
 
+/// An attribute's prompt in the interface language. The tag shows unchanged when the prompt is empty or
+/// matches it exactly: a stored prompt doesn't say whether ATTDEF supplied it or the author did.
+pub(crate) fn prompt_label<'a>(tag: &'a str, prompt: &'a str) -> &'a str {
+    if prompt.is_empty() || prompt == tag { tag } else { crate::i18n::t(prompt) }
+}
+
 /// Show the dialog while INSERT waits for attribute values with ATTDIA 1.
 pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     let Some(entry) = app.session.attribute_entry() else {
@@ -97,7 +103,7 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         // LAMB (fork, T762): on a phone one column, scrolled by the window.
         let mut rows = |ui: &mut egui::Ui| {
             for (i, (row, value)) in entry.rows.iter().zip(st.values.iter_mut()).enumerate() {
-                let shown = if row.prompt.is_empty() { row.tag.as_str() } else { row.prompt.as_str() };
+                let shown = prompt_label(&row.tag, &row.prompt);
                 let label = ui.label(shown).on_hover_text(crate::tf!("Tag: {tag}", tag = row.tag));
                 let field = egui::TextEdit::singleline(value)
                     .id(egui::Id::unique(("attentry_value", entry.drawing, entry.command, i)))

@@ -144,7 +144,7 @@ const GROSS_FLOORS: &str = "Floor areas are gross: openings are not deducted.";
 const TEXT_HEIGHT: f64 = 2.5;
 const ROW_HEIGHT: f64 = 7.0;
 const HEADER: [&str; 7] = ["Level", "Item", "Count", "Each", "Length", "Area", "View"];
-const COL_WIDTHS: [f64; 7] = [30.0, 38.0, 12.0, 15.0, 20.0, 15.0, 25.0];
+const COL_WIDTHS: [f64; 7] = [30.0, 37.0, 13.0, 15.0, 20.0, 15.0, 25.0];
 /// The `Order` column's place, just before `View`, and its width.
 const ORDER_COL: usize = 6;
 const ORDER_WIDTH: f64 = 42.0;

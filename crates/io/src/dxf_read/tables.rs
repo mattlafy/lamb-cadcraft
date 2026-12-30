@@ -6,6 +6,7 @@ use super::{
     Vec3, VportConfig, VportTile, record_slices,
 };
 use crate::dxf_ext::ByName;
+use cadcraft_doc::View3d;
 use cadcraft_fonts::windows::windows_font;
 use craft_dxf::lin_pat::MAX_LINETYPE_ELEMENTS;
 
@@ -93,6 +94,40 @@ fn style_font(tags: &[Tag], file: String) -> String {
     }
 }
 
+/// The layer a LAYER record describes.
+fn layer_record(name: &str, tg: &[Tag], rx: &Rx) -> Layer {
+    let t = T(tg);
+    let aci = t.i(62).unwrap_or(7);
+    let flags = t.i(70).unwrap_or(0);
+    let mut l = Layer {
+        name: name.to_owned(),
+        color: Color::Index(aci.unsigned_abs().clamp(1, 255) as u8),
+        linetype: t.s(6).unwrap_or_else(|| "Continuous".into()),
+        lineweight: t.i(370).map(|v| Lineweight::from_dxf(v as i16)).unwrap_or(Lineweight::Default),
+        on: aci >= 0,
+        frozen: flags & 1 != 0,
+        locked: flags & 4 != 0,
+        vp_freeze_new: flags & 2 != 0,
+        plot: t.i(290).unwrap_or(1) != 0,
+        ext: crate::dxf_ext::read_ext(tg),
+        ..Layer::default()
+    };
+    if let Some(tc) = t.i(420) {
+        l.color = Color::True(Rgb::from_u32(tc as u32));
+    }
+    if let Some(n) = t.s(390).and_then(|h| rx.pstyles.get(&h.trim().to_ascii_uppercase())) {
+        l.plot_style = n.clone();
+    }
+    let alpha = crate::dxf_ext::xdata(tg, crate::dxf_ext::LAYER_TRANSPARENCY_APP).iter().find(|x| x.code == 1071);
+    if let Some(pct) = alpha.and_then(|x| crate::dxf_ext::transparency_from_dxf(x.i64())) {
+        l.transparency = pct;
+    }
+    if let Some(desc) = crate::dxf_ext::xdata(tg, crate::dxf_ext::LAYER_DESCRIPTION_APP).iter().filter(|x| x.code == 1000).nth(1) {
+        l.description = desc.str();
+    }
+    l
+}
+
 /// Load symbol tables and resolve handle references, indexing layer names for case-insensitive updates.
 pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Result<()> {
     let recs = record_slices(tags);
@@ -135,34 +170,7 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
                     count_skipped(&mut rx.skipped, "LAYER", 1);
                     continue;
                 }
-                let aci = t.i(62).unwrap_or(7);
-                let flags = t.i(70).unwrap_or(0);
-                let mut l = Layer {
-                    name: name.clone(),
-                    color: Color::Index(aci.unsigned_abs().clamp(1, 255) as u8),
-                    linetype: t.s(6).unwrap_or_else(|| "Continuous".into()),
-                    lineweight: t.i(370).map(|v| Lineweight::from_dxf(v as i16)).unwrap_or(Lineweight::Default),
-                    on: aci >= 0,
-                    frozen: flags & 1 != 0,
-                    locked: flags & 4 != 0,
-                    vp_freeze_new: flags & 2 != 0,
-                    plot: t.i(290).unwrap_or(1) != 0,
-                    ext: crate::dxf_ext::read_ext(tg),
-                    ..Layer::default()
-                };
-                if let Some(tc) = t.i(420) {
-                    l.color = Color::True(Rgb::from_u32(tc as u32));
-                }
-                if let Some(n) = t.s(390).and_then(|h| rx.pstyles.get(&h.trim().to_ascii_uppercase())) {
-                    l.plot_style = n.clone();
-                }
-                let alpha = crate::dxf_ext::xdata(tg, crate::dxf_ext::LAYER_TRANSPARENCY_APP).iter().find(|x| x.code == 1071);
-                if let Some(pct) = alpha.and_then(|x| crate::dxf_ext::transparency_from_dxf(x.i64())) {
-                    l.transparency = pct;
-                }
-                if let Some(desc) = crate::dxf_ext::xdata(tg, crate::dxf_ext::LAYER_DESCRIPTION_APP).iter().filter(|x| x.code == 1000).nth(1) {
-                    l.description = desc.str();
-                }
+                let l = layer_record(&name, tg, rx);
                 match layer_index.get(&name.to_ascii_lowercase()) {
                     Some(&i) => {
                         if let Some(x) = d.layers.get_mut(i) {
@@ -263,7 +271,8 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
                 };
                 // 70 bit 1: a paper space view; its layout is CADCraft xdata.
                 let layout = (t.i(70).unwrap_or(0) & 1 != 0).then(|| field("LAYOUT").unwrap_or_default());
-                let v = NamedView { name: name.clone(), center, height: h, width: w, layer_state: field("LAYERSTATE"), twist, layout };
+                let layer_state = field("LAYERSTATE");
+                let v = NamedView { name: name.clone(), center, height: h, width: w, layer_state, twist, layout, view3d: view3d(&t) };
                 view_names.put(&mut d.views, &name, v);
             }
             "UCS" => {
@@ -296,7 +305,20 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
                         fields.insert(field.to_string(), v);
                     }
                 }
-                fields.extend(crate::dxf_ext::read_newer_dimvars(tg, &rx.styles, &rx.brs, &rx.ltypes));
+                // The xdata overrides the group: the DWG bridge supplies a zero group for what a
+                // DWG has no field for (DIMFXL before 2007), and our xdata has the value. Not the
+                // jog angle, which our files can carry in both (for older CADCraft versions):
+                // another editor may have changed the group but left the xdata as it was, so there
+                // the xdata only stands in for a missing or unusable group.
+                for (field, v) in crate::dxf_ext::read_newer_dimvars(tg, &rx.styles, &rx.brs, &rx.ltypes) {
+                    if field == "jogAngle" {
+                        fields.entry(field).or_insert(v);
+                    } else {
+                        fields.insert(field, v);
+                    }
+                }
+                crate::dxf_ext::restore_true_colors(tg, &mut fields);
+                rx.set_dim_colors.insert(name.to_ascii_uppercase(), crate::dxf_ext::read_set_dim_colors(tg));
                 let mut st = DimStyle { name: name.clone(), annotative: annotative(tg), ..DimStyle::default() };
                 st.apply_fields(&fields);
                 dim_style_names.put(&mut d.dim_styles, &name, st);
@@ -313,9 +335,26 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
     Ok(())
 }
 
+/// The 3D view a VIEW record gives; `None` for a plan view, or when its direction, target or
+/// centre is unusable.
+fn view3d(t: &T) -> Option<View3d> {
+    let f = |code: i32, absent: f64| t.0.iter().find(|x| x.code == code).map_or(Some(absent), Tag::checked_f64);
+    let p = |code: i32| Some(Vec3::new(f(code, 0.0)?, f(code + 10, 0.0)?, f(code + 20, 0.0)?));
+    let (direction, target, center) = (p(11)?, p(12)?, Vec2::new(f(10, 0.0)?, f(20, 0.0)?));
+    let unit = direction.normalized();
+    if unit == Vec3::ZERO || (unit.z > 0.0 && unit.xy().len() < cadcraft_geom::EPS) {
+        return None;
+    }
+    // Perspective and clipping mean nothing without their lens and distances.
+    let camera = || Some((f(42, 50.0).filter(|l| *l > 0.0)?, f(43, 0.0)?, f(44, 0.0)?, t.i(71).unwrap_or(0) & 0b1_0111));
+    let (lens_length, front_clip, back_clip, mode) = camera().unwrap_or((50.0, 0.0, 0.0, 0));
+    Some(View3d { direction, target, center, lens_length, front_clip, back_clip, mode })
+}
+
 fn index_table_handles(recs: &[(String, &[Tag])], rx: &mut Rx) {
     // Per-handle counters for generated blank-record names (see below).
     let mut generated_seq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut array_handles: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for (kind, tags) in recs {
         let table = T(tags);
         // Proxy graphics count every LAYER and LTYPE record, so one without a handle or a name
@@ -362,8 +401,9 @@ fn index_table_handles(recs: &[(String, &[Tag])], rx: &mut Rx) {
                     name
                 };
                 rx.block_props.insert(name.to_ascii_uppercase(), props);
-                if let Some(array) = crate::dxf_ext::read_array(tags) {
+                if let Some((array, handles)) = crate::dxf_ext::read_array(tags) {
                     rx.block_arrays.insert(name.to_ascii_uppercase(), array);
+                    array_handles.insert(name.to_ascii_uppercase(), handles);
                 }
                 rx.brs.insert(handle.trim().to_ascii_uppercase(), name);
             }
@@ -382,6 +422,12 @@ fn index_table_handles(recs: &[(String, &[Tag])], rx: &mut Rx) {
                 rx.ucss.insert(handle.trim().to_ascii_uppercase(), name);
             }
             _ => {}
+        }
+    }
+    // Once every block record is known.
+    for (block, handles) in array_handles {
+        if let Some(array) = rx.block_arrays.get_mut(&block) {
+            crate::dxf_ext::follow_array_blocks(array, &handles, |h| rx.brs.get(h));
         }
     }
 }

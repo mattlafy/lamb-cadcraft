@@ -436,7 +436,7 @@ impl Session {
                         | Frame::Mid { first: Some(_), .. }
                         | Frame::Filter { first: Some(_), .. }
                         | Frame::Angle { .. }
-                        | Frame::Track { last: Some(_) }
+                        | Frame::Track { last: Some(_), .. }
                 )
             });
         let held = if begun { Some(run) } else { Some(run).filter(holds).or(self.suspended.as_ref().filter(holds)) };

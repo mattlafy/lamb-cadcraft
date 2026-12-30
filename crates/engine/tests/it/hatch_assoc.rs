@@ -1704,3 +1704,112 @@ fn importing_a_file_ties_its_unbound_hatches() {
     s.execute("u", &json!({})).unwrap();
     assert!(model(&s).is_empty());
 }
+
+/// #4635: the hatch on a copied layout is filled from the boundary on the copy, not from the one
+/// it was copied with.
+#[test]
+fn a_hatch_on_a_copied_layout_follows_the_boundary_there() {
+    let mut s = Session::new();
+    s.execute("layout.set", &json!({ "name": "Layout1" })).unwrap();
+    let outer = handle(&s.execute("rectang", &json!({ "p1": [20, 20], "p2": [60, 40] })).unwrap());
+    s.execute("circle", &json!({ "center": [30, 30], "radius": 5 })).unwrap();
+    let h = handle(&s.execute("hatch", &json!({ "points": [[50, 30]] })).unwrap());
+    let original = hatch(&s, &h);
+    assert_eq!(original.loops.len(), 2, "an outline and an island");
+    s.execute("layout.copy", &json!({ "from": "Layout1", "to": "Copy" })).unwrap();
+    let find = |s: &Session, want: fn(&EntityKind) -> bool| {
+        let d = s.doc().unwrap();
+        d.layout("Copy").unwrap().entities.iter().find(|e| want(&e.kind)).unwrap().handle.hex()
+    };
+    let copy = find(&s, |k| matches!(k, EntityKind::Hatch(_)));
+    let copied_outer = find(&s, |k| matches!(k, EntityKind::LwPolyline(_)));
+
+    // The source layout's boundary moves its own hatch and leaves the copy's alone.
+    s.execute("move", &json!({ "handles": [outer], "delta": [0, 5] })).unwrap();
+    assert!(close(bounds(&hatch(&s, &h)).min.y, 25.0));
+    let on_copy = hatch(&s, &copy);
+    assert!(on_copy.associative);
+    assert_eq!(bounds(&on_copy), bounds(&original), "the copy stays with its own boundary");
+
+    // The copy's hatch follows the copied boundary, also without the source layout.
+    s.execute("layout.delete", &json!({ "name": "Layout1" })).unwrap();
+    s.execute("layout.set", &json!({ "name": "Copy" })).unwrap();
+    s.execute("move", &json!({ "handles": [copied_outer], "delta": [0, -5] })).unwrap();
+    let on_copy = hatch(&s, &copy);
+    assert!(on_copy.associative);
+    assert!(close(bounds(&on_copy).min.y, 15.0), "{:?}", bounds(&on_copy));
+    assert_eq!(on_copy.loops.len(), 2, "the island is still there");
+}
+
+/// A hatch read from a file can have an MTEXT as an island. Filled again, it goes around the box of
+/// the text in the drawing, not around the tighter outline a click picks the text by.
+#[test]
+fn a_hatch_around_an_mtext_keeps_to_the_box_of_the_text() {
+    let mut s = Session::new();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [-10, -10], "p2": [30, 10] })).unwrap());
+    s.execute("mtext", &json!({ "at": [0, 0], "text": "SECTION A-A", "height": 1, "width": 10 })).unwrap();
+    let text = s.doc().unwrap().model.last().unwrap().handle;
+    let h = handle(&s.execute("hatch", &json!({ "handles": [r] })).unwrap());
+    let island = [[-1.0, -3.0], [11.0, -3.0], [11.0, 1.0], [-1.0, 1.0]].map(|[x, y]| PolyVertex::new(Vec2::new(x, y)));
+    s.doc_mut()
+        .unwrap()
+        .modify_entity(Handle::parse_hex(&h).unwrap(), |e| {
+            let EntityKind::Hatch(x) = &mut e.kind else { panic!() };
+            x.loops.push(HatchLoop { vertices: island.to_vec(), outer: false, boundary_flags: None, sources: vec![text] });
+        })
+        .unwrap();
+    s.execute("move", &json!({ "handles": [text.hex()], "delta": [3, 0] })).unwrap();
+    let hh = hatch(&s, &h);
+    assert!(hh.associative && hh.loops.len() == 2, "{hh:?}");
+    let around = Bounds2::from_points(outline(&hh.loops[1]));
+    let d = s.doc().unwrap();
+    let text_box = cadcraft_engine::doc::entity_bounds(d, d.entity(text).unwrap(), 0);
+    assert!(around.min.dist(text_box.min) < 1e-6 && around.max.dist(text_box.max) < 1e-6, "{around:?}, the text {text_box:?}");
+}
+
+/// A hatch lies at the height of its boundary, picked or selected, associative or not; between
+/// objects at different heights it lies on the ground.
+#[test]
+fn a_hatch_lies_at_the_height_of_its_boundary() {
+    let at = |z: f64, p: Value| {
+        let mut s = Session::new();
+        let outer = handle(&s.execute("pline", &json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true})).unwrap());
+        let island = handle(&s.execute("circle", &json!({"center": [5, 5], "radius": 2})).unwrap());
+        s.execute("change", &json!({"handles": [outer], "elevation": 9})).unwrap();
+        s.execute("change", &json!({"handles": [island], "elevation": z})).unwrap();
+        let mut p = p;
+        if p.get("points").is_none() {
+            p["handles"] = json!([outer, island]);
+        }
+        let h = s.execute("hatch", &p).unwrap();
+        hatch(&s, h["handles"][0].as_str().unwrap()).elevation
+    };
+    for p in [json!({}), json!({"points": [[1, 1]]}), json!({"associative": false})] {
+        assert_eq!(at(9.0, p.clone()), 9.0, "{p}");
+        assert_eq!(at(4.0, p.clone()), 0.0, "{p}: boundaries at two heights");
+    }
+}
+
+/// With HPSEPARATE each hatch of the preview lies at the height of its own boundary, as the
+/// hatches made from it do.
+#[test]
+fn separate_hatches_show_at_their_own_heights_before_they_are_made() {
+    let mut s = Session::new();
+    for (x, z) in [(0, 9), (20, 4)] {
+        let c = handle(&s.execute("circle", &json!({"center": [x, 0], "radius": 5})).unwrap());
+        s.execute("change", &json!({"handles": [c], "elevation": z})).unwrap();
+    }
+    s.execute("setvar", &json!({"name": "HPSEPARATE", "value": 1})).unwrap();
+    s.start("hatch").unwrap();
+    for x in [0.0, 20.0] {
+        s.input(cadcraft_engine::Input::Point(Vec2::new(x, 0.0))).unwrap();
+    }
+    let heights = |kinds: Vec<EntityKind>| -> Vec<f64> {
+        kinds.iter().filter_map(|k| if let EntityKind::Hatch(h) = k { Some(h.elevation) } else { None }).collect()
+    };
+    assert_eq!(heights(s.preview(Vec2::ZERO).into_iter().map(|e| e.kind).collect()), [9.0, 4.0], "shown");
+    s.input(cadcraft_engine::Input::Enter).unwrap();
+    let mut made = heights(s.doc().unwrap().model.iter().map(|e| e.kind.clone()).collect());
+    made.sort_by(f64::total_cmp);
+    assert_eq!(made, [4.0, 9.0], "made");
+}

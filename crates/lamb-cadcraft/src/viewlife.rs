@@ -616,6 +616,11 @@ impl Interactive for PlaceViewMachine {
     fn name(&self) -> &'static str {
         "placeview"
     }
+    /// The base points are clicked in the floating view and the targets in a placed plan, each kept
+    /// in coordinates that outlive the switch, so changing view goes on with the command.
+    fn holds_point(&self) -> bool {
+        false
+    }
     fn prompt(&self, s: &Session) -> Prompt {
         let with = |p: Prompt, d: Option<String>| match d {
             Some(d) => p.default(d),

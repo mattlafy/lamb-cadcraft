@@ -262,7 +262,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                     for i in 0..st.rows.len() {
                         if let Some(tag) = tag_label(ui, st, i) {
                             if let Some(r) = st.rows.get(i) {
-                                ui.label(&r.prompt);
+                                ui.label(crate::attentry::prompt_label(&r.tag, &r.prompt));
                             }
                             value_box(ui, st, i, tag, 220.0);
                         }

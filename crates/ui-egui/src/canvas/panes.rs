@@ -228,6 +228,7 @@ pub(super) fn prepare(app: &mut CadApp, tiles: &[(Rect, ModelTile)], rots: &[f64
         // `ensure_list`'s recipe, for this tile alone.
         let opts = cadcraft_render::Options {
             tolerance: 2f64.powi(band) * 0.5,
+            coarser_hatches: &[],
             min_dash: 2f64.powi(band) * 2.0,
             text: true,
             linetypes: true,
@@ -242,6 +243,9 @@ pub(super) fn prepare(app: &mut CadApp, tiles: &[(Rect, ModelTile)], rots: &[f64
             skip_viewport: None,
             cancel: None,
             on_screen: true,
+            plot_scale: super::list::saved_scale(&st.doc, &space),
+            clip_frames: false,
+            thin_text: None,
         };
         slot.list = Some(cadcraft_render::build(&st.doc, &space, &opts));
         slot.window = opts.view;
@@ -259,7 +263,7 @@ pub(super) fn list_for(app: &CadApp, i: usize) -> Option<&DisplayList> {
 pub(super) fn draw_overlays(app: &CadApp, p: &egui::Painter, xf: &Xf, bg: Rgb, i: usize) {
     let Some(tile) = app.canvas.panes.tiles.get(i) else { return };
     for list in tile.overlays.lists() {
-        draw_list(p, xf, list, bg, false);
+        draw_list(p, xf, list, bg, crate::gpu::Weights::Off);
     }
 }
 

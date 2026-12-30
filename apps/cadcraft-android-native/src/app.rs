@@ -150,6 +150,7 @@ fn services(docs: Option<Rc<RefCell<Documents>>>, activity: *mut std::ffi::c_voi
     Services {
         pick_open: Some(Box::new(|| None)),
         pick_save: Some(Box::new(|_: &str| None)),
+        pick_image: Some(Box::new(|| None)),
         pick_lisp: Some(Box::new(|_: &str| None)),
         pick_pgp: Some(Box::new(|_: Option<&str>| None)),
         start_pick: Some(Box::new(move |pick: Pick, done| {

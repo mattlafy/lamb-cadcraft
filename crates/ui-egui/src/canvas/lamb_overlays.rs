@@ -59,7 +59,7 @@ pub(super) fn draw(app: &mut CadApp, painter: &egui::Painter, xf: &Xf, bg: Rgb) 
         return;
     }
     for list in app.canvas.lamb_overlays.ensure(st, &st.space, st.view().height, xf.scale) {
-        draw_list(painter, xf, list, bg, false);
+        draw_list(painter, xf, list, bg, crate::gpu::Weights::Off);
     }
 }
 

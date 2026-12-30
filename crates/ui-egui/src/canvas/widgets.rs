@@ -3,6 +3,7 @@ use super::grid::draw_grid;
 use crate::chrome::statusext;
 use cadcraft_doc::Space;
 
+use super::list::weights;
 use super::{CadApp, Color32, Pos2, Rect, Rgb, Shape, Stroke, Tokens, Xf, panes, pos2, scalebar, vec2};
 
 pub(super) fn tile_rects(app: &CadApp, full: Rect) -> Vec<(Rect, cadcraft_engine::ModelTile)> {
@@ -48,7 +49,7 @@ pub(super) fn draw_tiles(app: &CadApp, ui: &egui::Ui, tiles: &[(Rect, cadcraft_e
         p.rect_filled(*r, 0.0, t.canvas);
         draw_grid(app, &p, &xf);
         if let Some(list) = panes::list_for(app, i).or(app.canvas.list.as_ref()) {
-            draw_list(&p, &xf, list, bg, app.session.settings.lwdisplay);
+            draw_list(&p, &xf, list, bg, weights(&app.session, xf.scale));
         }
         panes::draw_overlays(app, &p, &xf, bg, i);
         viewport_label(app, &p, *r, spaces.get(i));

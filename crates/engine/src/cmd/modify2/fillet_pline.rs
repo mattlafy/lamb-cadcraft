@@ -4,6 +4,8 @@
 //! polyline opens at its first vertex, as in AutoCAD; an arc segment joins at radius 0 where the
 //! other object crosses it.
 
+use std::collections::HashMap;
+
 use cadcraft_doc::{Entity, EntityKind, Handle, LwPolyline};
 use cadcraft_geom::{Circle, EPS, Line, PolyVertex, Polyline, Segment, Vec2, Vec3, arc_to_bulge, bulge_to_arc, line_circle, line_line_infinite};
 
@@ -195,7 +197,7 @@ fn same_polyline(
     cyc.push((PolyVertex { p: c.t1, bulge: c.bulge, ..tmpl(arrive) }, None));
     // Start at the lowest surviving original vertex: an open result then runs from vertex 0 to
     // vertex n - 1 as before.
-    let start = cyc.iter().enumerate().filter_map(|(at, (_, k))| k.map(|k| (k, at))).min().map_or(0, |(_, at)| at);
+    let (first, start) = cyc.iter().enumerate().filter_map(|(at, (_, k))| k.map(|k| (k, at))).min().unwrap_or((0, 0));
     cyc.rotate_left(start);
     let mut out: Vec<PolyVertex> = Vec::with_capacity(cyc.len());
     for (v, _) in cyc {
@@ -204,7 +206,12 @@ fn same_polyline(
     if closed && out.len() > 1 && out.first().zip(out.last()).is_some_and(|(f, l)| f.p.near(l.p, 1e-12)) {
         out.pop();
     }
+    if pl.closed && out.len() == n {
+        // As many vertices as before in a closed polyline keep their numbers.
+        out.rotate_right(first);
+    }
     set_kind(s, h, EntityKind::LwPolyline(LwPolyline { vertices: out, closed, ..pl.clone() }))?;
+    crate::assoc::follow_step(s, &HashMap::from([(h, pl.clone())]), false)?;
     Ok(Some(h))
 }
 
@@ -340,7 +347,12 @@ fn polyline_and_other(
         vs = curves::reverse_vertices(&vs, false);
     }
     set_kind(s, hp, EntityKind::LwPolyline(LwPolyline { vertices: vs, ..pl.clone() }))?;
-    s.doc_mut()?.remove_entity(ho);
+    // The dimensions on the arcs of both go along.
+    let theirs = other_pl.map(|(op, _)| (ho, op.clone()));
+    let d = s.doc_mut()?;
+    crate::assoc::follow_arcs(d, pl, &[hp]);
+    crate::assoc::follow_join(d, &theirs.into_iter().collect(), hp);
+    d.remove_entity(ho);
     Ok(Some(hp))
 }
 
@@ -406,7 +418,12 @@ fn arc_segment_and_other(
         out.extend(vs.get(k + 1..).unwrap_or_default().iter().copied());
     }
     set_kind(s, hp, EntityKind::LwPolyline(LwPolyline { vertices: out, ..pl.clone() }))?;
-    s.doc_mut()?.remove_entity(ho);
+    // The dimensions on the arcs of both go along.
+    let theirs = other_pl.map(|(op, _)| (ho, op.clone()));
+    let d = s.doc_mut()?;
+    crate::assoc::follow_arcs(d, pl, &[hp]);
+    crate::assoc::follow_join(d, &theirs.into_iter().collect(), hp);
+    d.remove_entity(ho);
     Ok(Some(hp))
 }
 

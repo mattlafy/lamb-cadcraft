@@ -22,6 +22,7 @@ mod raster;
 mod refedit;
 mod store;
 mod tables;
+pub mod vp_layers;
 mod xclip;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +34,7 @@ pub use constraint::*;
 pub use entity::*;
 pub use extents::{
     BlockBoundsCache, MAX_BLOCK_DEPTH, STROKE_ADV_MAX, STROKE_ADV_MIN, ViewportBounds, entity_bounds, entity_bounds_cached, extent_bounds,
-    extent_bounds_cached, has_ole_picture, ole_data, ole_frame, ole_frame_accepts, ole_frame_transform, ole_key, point_on_defpoints,
+    extent_bounds_cached, frame_bounds, has_ole_picture, ole_data, ole_frame, ole_frame_accepts, ole_frame_transform, ole_key, point_on_defpoints,
 };
 pub use format::Format;
 pub use gdt::*;
@@ -46,7 +47,7 @@ pub use ole::{
 pub use plotstyle::*;
 pub use plotter::*;
 pub use raster::{OleKey, Raster, Rasters, RastersRef};
-pub use refedit::{RefEdit, WorkItem, XrefSource};
+pub use refedit::{Originals, RefEdit, WorkItem, XrefSource};
 pub use store::EntityStore;
 pub use tables::*;
 pub use xclip::{ClipBoundary, MAX_CLIP_VERTICES};
@@ -262,6 +263,10 @@ impl Default for Drawing {
         Drawing::new_imperial()
     }
 }
+
+/// The block definition the Block Editor keeps the drawing's own objects in while it edits a block:
+/// no name a user can type. [`Drawing::entity`] and [`Drawing::space_of`] leave it out.
+pub const HOST_BLOCK: &str = "*\u{1}Drawing";
 
 impl Drawing {
     /// An empty drawing with the standard tables (inch-based, like acad.dwt-style defaults).
@@ -597,12 +602,12 @@ impl Drawing {
         }
     }
 
-    /// Find an entity in model space, then any layout, then any block definition.
+    /// Find an entity in model space, then any layout, then any block definition but [`HOST_BLOCK`].
     pub fn entity(&self, h: Handle) -> Option<&std::sync::Arc<Entity>> {
         self.model
             .get(h)
             .or_else(|| self.layouts.iter().find_map(|l| l.entities.get(h)))
-            .or_else(|| self.blocks.values().find_map(|b| b.entities.get(h)))
+            .or_else(|| self.blocks.iter().filter(|(k, _)| k.as_str() != HOST_BLOCK).find_map(|(_, b)| b.entities.get(h)))
     }
     pub fn space_of(&self, h: Handle) -> Option<Space> {
         if self.model.contains(h) {
@@ -611,7 +616,7 @@ impl Drawing {
         if let Some(l) = self.layouts.iter().find(|l| l.entities.contains(h)) {
             return Some(Space::Paper(l.name.clone()));
         }
-        self.blocks.iter().find(|(_, b)| b.entities.contains(h)).map(|(k, _)| Space::Block(k.clone()))
+        self.blocks.iter().find(|(k, b)| k.as_str() != HOST_BLOCK && b.entities.contains(h)).map(|(k, _)| Space::Block(k.clone()))
     }
     pub fn modify_entity<F: FnOnce(&mut Entity)>(&mut self, h: Handle, f: F) -> Result<()> {
         let sp = self.space_of(h).ok_or(DocError::NoEntity(h))?;
@@ -663,6 +668,10 @@ impl Drawing {
 
     /// Bounds of the entities in a space that count in its extents ([`Drawing::in_extents`]); a
     /// layout's own viewport (id 1) is not one of them.
+    ///
+    /// An entity whose box is not finite (coordinates near `f64::MAX`, where a centre plus a radius
+    /// overflows) is left out: it can't be framed, and one such box would make the whole drawing's
+    /// extents infinite, so ZOOM Extents would refuse to move (#166).
     pub fn extents(&self, space: &Space) -> cadcraft_geom::Bounds2 {
         let mut b = cadcraft_geom::Bounds2::EMPTY;
         // One block-bounds cache for the whole space: every reference to a block reuses its
@@ -671,7 +680,10 @@ impl Drawing {
         if let Some(store) = self.space(space) {
             for e in store.iter() {
                 if self.in_extents(e) && !Self::is_sheet_viewport(space, e) {
-                    b = b.union(&extent_bounds_cached(self, e, &mut cache));
+                    let eb = extent_bounds_cached(self, e, &mut cache);
+                    if eb.min.is_finite() && eb.max.is_finite() {
+                        b = b.union(&eb);
+                    }
                 }
             }
         }

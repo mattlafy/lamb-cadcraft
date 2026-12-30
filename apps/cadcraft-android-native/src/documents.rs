@@ -144,6 +144,7 @@ impl Documents {
             Pick::PlotStyleOpen => ToKotlin::PickOpen { id, kind: "plotstyle".into(), dir: dir_text },
             Pick::Lisp(_) => ToKotlin::PickOpen { id, kind: "lisp".into(), dir: dir_text },
             Pick::Pgp(_) => ToKotlin::PickOpen { id, kind: "pgp".into(), dir: dir_text },
+            Pick::Image => ToKotlin::PickOpen { id, kind: "image".into(), dir: dir_text },
             Pick::Save(name) | Pick::PlotStyleSave(name) => ToKotlin::PickSave { id, name: safe_name(name), dir: dir_text },
         };
         self.requests.insert(id, Request { dir, done });

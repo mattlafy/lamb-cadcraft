@@ -54,8 +54,12 @@ pub const PROFILE_VARS: &[&str] = &[
     "HATCHENFORCE",
     "COPYMODE",
     "PICKDRAG",
+    "MBUTTONPAN",
+    "PICKDESELECT",
     "MAXARRAY",
+    "ZOOMFACTOR",
     "ZOOMWHEEL",
+    "ZOOMONOPEN",
     "MEASUREINIT",
     "PROXYOBJECTSIMPORT",
     "QNEWTEMPLATE",
@@ -70,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("options", "Options...", run_options)
             .menu(&["Tools", "Options..."])
             .alias(&["op", "preferences"])
-            .params("{reset?: bool, OSMODE?, PICKBOX?, APERTURE?, GRIPSIZE?, CURSORSIZE?, PICKFIRST?, PICKADD?, HATCHENFORCE?, PICKDRAG?: 0 (two clicks) | 2 (clicks or drag), …: any profile variable}")
+            .params("{reset?: bool, OSMODE?, PICKBOX?, APERTURE?, GRIPSIZE?, CURSORSIZE?, PICKFIRST?, PICKADD?, HATCHENFORCE?, PICKDRAG?: 0 (two clicks) | 2 (clicks or drag), PICKDESELECT?: 1 (a click on empty space clears the selection), ZOOMFACTOR?: 3..100 (percent one wheel notch zooms), ZOOMWHEEL?: 0 | 1 (1 reverses the wheel), …: any profile variable}")
             .enabled(always),
     ]
 }
@@ -184,8 +188,12 @@ pub fn reset(s: &mut Session) {
     st.hatch_enforce = d.hatch_enforce;
     st.copymode = d.copymode;
     st.pickdrag = d.pickdrag;
+    st.mbuttonpan = d.mbuttonpan;
+    st.pickdeselect = d.pickdeselect;
     st.maxarray = d.maxarray;
+    st.zoomfactor = d.zoomfactor;
     st.zoomwheel = d.zoomwheel;
+    st.zoom_on_open = d.zoom_on_open;
     st.dynprompt = d.dynprompt;
     st.dyndigrip = d.dyndigrip;
     st.dyndivis = d.dyndivis;
