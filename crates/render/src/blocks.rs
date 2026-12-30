@@ -5,7 +5,7 @@ use cadcraft_doc::TagKey;
 use super::draw::{claim_layer, common_layer, entity, named_layer};
 use super::props::{resolve, resolve_common, transparency};
 use super::text_entity::{mtext, place_text_entity};
-use super::{Bounds2, Builder, Clip, Color, Ctx, Entity, EntityKind, Ink, Lineweight, Mat3, Vec2, append_clipped_keep, clip, cull, pen};
+use super::{Bounds2, Builder, Clip, Color, Ctx, Entity, EntityKind, Ink, Lineweight, Mat3, Vec2, append_clipped_keep, clip, pen};
 
 pub(crate) fn sub_ctx<'a>(ctx: &Ctx<'a>, e: &Entity, m: Mat3) -> Ctx<'a> {
     let layer = if e.common.layer == "0" { ctx.block_layer.clone() } else { Some(e.common.layer.clone()) };
@@ -88,11 +88,11 @@ fn may_draw_past_box(b: &Builder, ctx: &Ctx) -> bool {
     (ctx.cull.is_some_and(|c| c.decorated_linetypes) && b.opts.linetypes && b.opts.text) || b.styles.is_some_and(|s| s.may_draw_past_box())
 }
 
-/// Whether `e`, drawn in `ctx`, can draw past its box before the viewport clips it, so culling it
-/// by its box would lose what shows: text or shapes of its effective linetype (its own, its
-/// layer's, the block reference's, or a plot style's in its place), or a plot style's line ends
-/// and joins on a line wider than [`pen::WIDE_MM`] (#3898).
-fn draws_past_box(b: &Builder, ctx: &Ctx, e: &Entity) -> bool {
+/// Whether `e`, drawn in `ctx`, can draw past its box before the viewport or the plot window clips
+/// it, so culling it by its box would lose what shows: text or shapes of its effective linetype
+/// (its own, its layer's, the block reference's, or a plot style's in its place), or a plot style's
+/// line ends and joins on a line wider than [`pen::WIDE_MM`] (#3898).
+pub(crate) fn draws_past_box(b: &Builder, ctx: &Ctx, e: &Entity) -> bool {
     if !may_draw_past_box(b, ctx) {
         return false;
     }
@@ -110,23 +110,6 @@ fn draws_past_box(b: &Builder, ctx: &Ctx, e: &Entity) -> bool {
         let lw = if b.opts.lineweights { lw } else { 0.0 };
         s.pen(rgb, named).shapes_lines() && s.apply(rgb, named, lw, b.opts.lineweights).1 > pen::WIDE_MM
     })
-}
-
-/// Whether object `be`, the `at`th of block `blk`, is left out of the copy drawn with `sub`.
-/// Model space seen through a viewport builds only what can reach its window, not the whole block
-/// to clip it away afterwards (#1719). An object that draws past its box before the clip (a
-/// decorated linetype, a plot style's wide ends) is built and clipped as before.
-fn misses_viewport(b: &Builder, sub: &Ctx, blk: &std::sync::Arc<cadcraft_doc::Block>, at: usize, be: &Entity) -> bool {
-    let Some(c) = sub.cull else { return false };
-    // For a spline the cull may scan its controls and knots on every copy.
-    // An invisible one pays no geometry cost, as in the normal draw path.
-    if matches!(be.kind, EntityKind::Spline(_)) {
-        let (_, _, _, _, visible, _, _) = resolve(sub, be, b.plotting);
-        if !visible {
-            return true;
-        }
-    }
-    !c.reaches_in(blk, at, be, &sub.xf, sub.depth) && !draws_past_box(b, sub, be)
 }
 
 /// Draw block reference `e`. `own` is the reference's resolved transparency without its
@@ -159,9 +142,6 @@ pub(crate) fn insert(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc:
         let mut carried = None;
         // Picking straight edges places the copies along a quarter turn's exact axes.
         let rotation = if b.straight { exact_quarter_turn(ins.rotation) } else { None };
-        // Measured once for every copy of the reference.
-        let clipped = ins.clip.as_ref().is_some_and(|c| c.active());
-        let reach = b.cull.filter(|_| !clipped).map(|w| (w, cull::block_reach(ctx.d, blk)));
         'copies: for m in ins.copy_transforms_turned(blk.base.xy(), rotation) {
             // Before the copy is set up (its transform, XCLIP region and part): a block with
             // no objects never reaches the check on its objects below.
@@ -174,10 +154,6 @@ pub(crate) fn insert(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc:
             let mut sub = Ctx { block: Some(blk), block_pstyle: b.named, block_transparency: own, ..sub_ctx(ctx, e, m) };
             if b.straight {
                 sub.xf = ctx.xf.then_before_stable(m);
-            }
-            let reached = reach.as_ref().map_or(cull::CopyReach::All, |(w, r)| r.copy(&sub.xf, w));
-            if matches!(reached, cull::CopyReach::Nothing) {
-                continue;
             }
             // XCLIP: the copy is drawn on its own, then cut to the boundary.
             let clip = xclip_region(ins, &sub.xf);
@@ -216,7 +192,19 @@ pub(crate) fn insert(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc:
                     }
                     continue;
                 }
-                if !reached.draws(at) || misses_viewport(target, &sub, blk, at, be) {
+                // Model space seen through a viewport, or plotted over a window, builds only what
+                // can reach the window, not the whole block to clip it away afterwards (#1719). An
+                // object that draws past its box before the clip (a decorated linetype, a plot
+                // style's wide ends) is built and clipped as before.
+                // For a spline the cull may scan its controls and knots on every copy.
+                // An invisible one pays no geometry cost, as in the normal draw path.
+                if sub.cull.is_some() && matches!(be.kind, EntityKind::Spline(_)) {
+                    let (_, _, _, _, visible, _, _) = resolve(&sub, be, target.plotting);
+                    if !visible {
+                        continue;
+                    }
+                }
+                if sub.cull.is_some_and(|c| !c.reaches_in(blk, at, be, &sub.xf, sub.depth)) && !draws_past_box(target, &sub, be) {
                     continue;
                 }
                 entity(target, &sub, be);
@@ -265,9 +253,11 @@ fn attribute_copies(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc::
         }
     }
     // Every copy of an array shows the attributes, as it shows the block. In a window only those
-    // that reach it are drawn.
+    // that reach it are drawn, by the box of their centre lines; not when a plot style may draw them
+    // past it (the mitres of a wide stroke), when each copy is built and clipped later.
     let (rows, cols) = ins.array_size();
-    let near = ctx.cull.and_then(|c| c.win).filter(|_| rows > 1 || cols > 1).map(|win| (win, attributes_box(b, ctx, e, ins, &defs, (rgb, own))));
+    let boxed = (rows > 1 || cols > 1) && !b.styles.is_some_and(|s| s.may_draw_past_box());
+    let near = ctx.cull.and_then(|c| c.win).filter(|_| boxed).map(|win| (win, attributes_box(b, ctx, e, ins, &defs, (rgb, own))));
     for (row, col) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))) {
         if (row, col) != (0, 0) && (b.opts.cancelled() || !ins.attribs.iter().all(|_| b.expand())) {
             return;

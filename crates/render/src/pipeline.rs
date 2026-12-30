@@ -1,9 +1,10 @@
+use super::blocks::draws_past_box;
 use super::display::{DisplayList, Kind, NO_LAYER, PlotText, VIEWPORT_CONTENT};
 use super::draw::entity;
 use super::viewports::{MAX_VIEWPORTS, viewport};
 use super::{
-    Bounds2, Builder, Color, Ctx, Drawing, Entity, EntityKind, Fade, Handle, Lineweight, MAX_DASH_ELEMENTS, MAX_DISPLAY_POINTS, MAX_DISPLAY_PRIMS,
-    Mat3, Space, Vec2, cull, paper, pen, plotstyle, point,
+    Bounds2, Builder, Color, Ctx, Cull, Drawing, Entity, EntityKind, Fade, Handle, Lineweight, MAX_DASH_ELEMENTS, MAX_DISPLAY_POINTS,
+    MAX_DISPLAY_PRIMS, Mat3, Space, Vec2, paper, pen, plotstyle, point,
 };
 
 /// Build options.
@@ -37,11 +38,11 @@ pub struct Options {
     /// on paper.
     pub plot_scale: f64,
     /// The area being looked at (world units of the space being built): hatch patterns are only
-    /// generated inside it. A model-space [`build_plot`] also leaves out the top-level objects
-    /// and block contents whose bounds are wholly outside it (with a small margin for
-    /// lineweights); objects without measurable bounds are always built. `None` = everywhere
-    /// (non-window plots, exports, most picks; a pick near a point of a huge block reference sets
-    /// it, [`build_entities_near`]); a PDF window plot passes the window.
+    /// generated inside it. `None` = everywhere (non-window plots, exports, most picks; a pick near
+    /// a point of a huge block reference sets it, [`build_entities_near`]). A PDF window plot passes
+    /// the window grown by the reach of its widest stroke, and a model-space [`build_plot`] also
+    /// leaves out what cannot reach it (#1455): plain shapes, at the top level and in blocks, and
+    /// the attributes of an arrayed reference's copies.
     pub view: Option<Bounds2>,
     /// Draw objects with their transparency ([`DPrim::transparency`]). Off by default: the screen
     /// follows TRANSPARENCYDISPLAY, plots the page setup's "Plot transparency".
@@ -224,7 +225,6 @@ pub(crate) fn build_space_within(
         .map(|sheet| Options { view_height: sheet.size.y * 0.5, ..opts.clone() });
     let opts = &with_point_view(d, space, opts);
     let styler = style_table(d, space, opts, plotting).map(|t| plotstyle::Styler::new(d, t));
-    let cull = cull::window(opts, space, plotting);
     let (points, prims, dashes) =
         (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
     let thinned = std::sync::atomic::AtomicUsize::new(0);
@@ -239,7 +239,6 @@ pub(crate) fn build_space_within(
         named: None,
         shared_budget: None,
         transparency: 0,
-        cull,
         own_transparency: 0,
         points: &points,
         thinned: &thinned,
@@ -264,15 +263,17 @@ pub(crate) fn build_space_within(
             b.list.dash_elements = dashes.load(std::sync::atomic::Ordering::Relaxed);
             return b.list;
         }
+        // The window of a model-space plot. Its margin is for a view that is the bare window and for
+        // rounding; the caller adds the reach of its strokes. A layout builds all its own objects,
+        // and each of its viewports has a window of its own.
+        let cull = opts.view.filter(|_| plotting && !paper).map(|view| {
+            let window = view.expand(view.width().max(view.height()) * PLOT_MARGIN);
+            Cull::with(d, window, &Mat3::IDENTITY, d.linetypes.iter().any(crate::decorated))
+        });
         let mut viewports = 0usize;
         let model = matches!(space, Space::Model);
         for e in store.iter() {
             if model && d.is_model_hidden(e) {
-                continue;
-            }
-            if let Some(w) = &b.cull
-                && !cull::entity_reaches(d, e, w)
-            {
                 continue;
             }
             if paper && let EntityKind::Viewport(vp) = &e.kind {
@@ -285,8 +286,13 @@ pub(crate) fn build_space_within(
                 }
                 continue;
             }
+            let ctx = Ctx { cull: cull.as_ref(), ..top_ctx(d, Mat3::IDENTITY, e.handle, &paper_frozen, &[]) };
+            // As for the objects in a block: what may draw past its box is built and clipped later.
+            if cull.as_ref().is_some_and(|c| !c.reaches(e, &ctx.xf, ctx.depth)) && !draws_past_box(&b, &ctx, e) {
+                continue;
+            }
             b.opts = paper_point_opts.as_ref().unwrap_or(opts);
-            entity(&mut b, &top_ctx(d, Mat3::IDENTITY, e.handle, &paper_frozen, &[]), e);
+            entity(&mut b, &ctx, e);
             b.opts = opts;
         }
     }
@@ -301,6 +307,9 @@ pub(crate) fn build_space_within(
     }
     b.list
 }
+
+/// Margin around a plot's view, as a fraction of its larger side, within which objects are built.
+const PLOT_MARGIN: f64 = 0.02;
 
 /// Rotate a model-space plot by the saved view twist, as AutoCAD plots the model
 /// tab in its current view: display point = centre + R(twist)(point - centre)
@@ -379,8 +388,8 @@ pub(crate) const PARALLEL_CHUNK: usize = 256;
 fn build_parallel(b: &mut Builder, d: &Drawing, ents: &[&std::sync::Arc<Entity>]) {
     use rayon::prelude::*;
     let budget = std::sync::atomic::AtomicUsize::new(0);
-    let (opts, plotting, straight, window, points, thinned, max_points, prims, max_prims, dashes, max_dashes, loops, fade) =
-        (b.opts, b.plotting, b.straight, b.cull, b.points, b.thinned, b.max_points, b.prims, b.max_prims, b.dashes, b.max_dashes, b.loops, b.fade);
+    let (opts, plotting, straight, points, thinned, max_points, prims, max_prims, dashes, max_dashes, loops, fade) =
+        (b.opts, b.plotting, b.straight, b.points, b.thinned, b.max_points, b.prims, b.max_prims, b.dashes, b.max_dashes, b.loops, b.fade);
     let parts: Vec<DisplayList> = ents
         .par_chunks(PARALLEL_CHUNK)
         .map(|chunk| {
@@ -393,7 +402,6 @@ fn build_parallel(b: &mut Builder, d: &Drawing, ents: &[&std::sync::Arc<Entity>]
                 named: None,
                 shared_budget: Some(&budget),
                 transparency: 0,
-                cull: window,
                 own_transparency: 0,
                 points,
                 thinned,
@@ -408,11 +416,6 @@ fn build_parallel(b: &mut Builder, d: &Drawing, ents: &[&std::sync::Arc<Entity>]
             };
             for e in chunk {
                 if d.is_model_hidden(e) {
-                    continue;
-                }
-                if let Some(w) = &window
-                    && !cull::entity_reaches(d, e, w)
-                {
                     continue;
                 }
                 entity(&mut part, &top_ctx(d, Mat3::IDENTITY, e.handle, &[], &[]), e);
@@ -441,7 +444,6 @@ pub(crate) fn build_model_objects(d: &Drawing, ents: &[&std::sync::Arc<Entity>],
         opts,
         plotting: false,
         straight: false,
-        cull: None,
         styles: None,
         named: None,
         shared_budget: None,
@@ -581,7 +583,6 @@ fn build_entities_with<'a, I: IntoIterator<Item = &'a Entity>>(
         named: None,
         shared_budget: None,
         transparency: 0,
-        cull: None,
         own_transparency: 0,
         points: &points,
         thinned: &thinned,

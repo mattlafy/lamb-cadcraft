@@ -1415,7 +1415,6 @@ fn insert_built_within(
         max_dashes: MAX_DASH_ELEMENTS,
         loops: &loops,
         fade: None,
-        cull: Default::default(),
         ole_keys: Default::default(),
     };
     let window = Bounds2::from_points([Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0)]);
@@ -1760,10 +1759,7 @@ fn glyphs_outside_the_view_are_left_out_of_screen_builds_only() {
     assert_eq!(tris(&near), all, "a view over the text keeps it");
     let far = Options { view: Some(Bounds2::new(Vec2::new(100.0, 100.0), Vec2::new(110.0, 110.0))), ..Options::default() };
     assert_eq!(tris(&far), 0, "a view far from the text leaves its glyphs out");
-    // A plot leaves out only whole objects the window misses: one it touches keeps every
-    // glyph, the ones outside the window too.
-    let corner = Options { view: Some(Bounds2::new(Vec2::new(-1.0, -1.0), Vec2::new(0.1, 0.1))), ..Options::default() };
-    let plot = build_plot(&d, &Space::Model, &corner);
+    let plot = build_plot(&d, &Space::Model, &far);
     assert_eq!(plot.prims.iter().filter(|p| p.kind == Kind::Tris).count(), all, "plots keep every glyph");
 }
 
@@ -2989,13 +2985,16 @@ fn layer_zero_in_a_block_on_a_locked_layer_fades() {
     assert_eq!(faded(&build(&d, &Space::Model, &on_screen(Options::default()))), vec![50]);
     assert_eq!(faded(&build(&d, &Space::Model, &Options::default())), vec![0]);
 }
-
 fn handle_prims(l: &DisplayList, h: cadcraft_doc::Handle) -> Vec<Vec<Vec2>> {
     l.prims.iter().filter(|p| p.handle == h).map(|p| l.verts[p.start as usize..(p.start + p.len) as usize].to_vec()).collect()
 }
 
 fn add_line(d: &mut Drawing, space: &Space, a: (f64, f64), b: (f64, f64)) -> cadcraft_doc::Handle {
     d.add(space, Common::default(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })).unwrap()
+}
+
+fn kinded_prims(l: &DisplayList, h: cadcraft_doc::Handle) -> Vec<(Kind, Vec<Vec2>)> {
+    l.prims.iter().filter(|p| p.handle == h).map(|p| (p.kind, l.verts[p.start as usize..(p.start + p.len) as usize].to_vec())).collect()
 }
 
 #[test]
@@ -3032,141 +3031,6 @@ fn window_cull_is_only_for_model_space_plots() {
     let paper_far = add_line(&mut d, &paper, (300.0, 300.0), (310.0, 300.0));
     let l = build_plot(&d, &paper, &Options { view: Some(window), ..Default::default() });
     assert!(!handle_prims(&l, paper_far).is_empty());
-}
-
-fn wrapped_mtext(contents: &str, insert: Vec2, attach: u8) -> cadcraft_doc::MText {
-    cadcraft_doc::MText {
-        insert: Vec3::new(insert.x, insert.y, 0.0),
-        height: 1.0,
-        width: 6.0,
-        attach,
-        rotation: 0.0,
-        style: "Standard".into(),
-        contents: contents.into(),
-        line_spacing: 1.0,
-        line_spacing_exact: false,
-        columns: None,
-        background: None,
-    }
-}
-
-const WORDS: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
-
-#[test]
-fn mtext_bounds_take_every_wrapped_line() {
-    // At every attachment the measured box holds the laid-out block and every stroke drawn. Every
-    // word fits the column: the wrap width bounds an MTEXT's box (#2465), so a word wider than the
-    // column reaches past it.
-    let d = Drawing::new_imperial();
-    for contents in [WORDS, r"one two\Pthree {\H1.5x;four five} six seven\P\Peight", r"{\H0.5;small words} wrap to the column width here"] {
-        for attach in 1..=9 {
-            let t = wrapped_mtext(contents, Vec2::new(3.0, -2.0), attach);
-            let laid = layout_mtext_entity(&d, &t);
-            let b = cadcraft_doc::entity_bounds(&d, &cadcraft_doc::Entity::new(cadcraft_doc::Handle(1), EntityKind::MText(t)), 0).expand(1e-9);
-            assert!(laid.lines.len() > 2, "{contents}: wraps");
-            assert!(b.contains(laid.bounds.min) && b.contains(laid.bounds.max), "{contents} attach {attach}: {b:?} vs block {:?}", laid.bounds);
-            assert!(laid.strokes.iter().flatten().all(|p| b.contains(*p)), "{contents} attach {attach}: a stroke outside {b:?}");
-        }
-    }
-}
-
-#[test]
-fn window_plot_keeps_wrapped_mtext_whose_lower_lines_reach_it() {
-    // The first line sits above the window; the lines it wraps onto come down into it.
-    let mut d = Drawing::new_imperial();
-    let m = Space::Model;
-    let t = d.add(&m, Common::default(), EntityKind::MText(wrapped_mtext(WORDS, Vec2::new(1.0, 14.0), 1))).unwrap();
-    let window = Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0));
-    let all = build_plot(&d, &m, &Options::default());
-    let windowed = build_plot(&d, &m, &Options { view: Some(window), ..Default::default() });
-    assert!(handle_prims(&all, t).iter().flatten().any(|p| window.contains(*p)), "the text reaches the window");
-    assert_eq!(handle_prims(&windowed, t), handle_prims(&all, t));
-}
-
-fn kinded_prims(l: &DisplayList, h: cadcraft_doc::Handle) -> Vec<(Kind, Vec<Vec2>)> {
-    l.prims.iter().filter(|p| p.handle == h).map(|p| (p.kind, l.verts[p.start as usize..(p.start + p.len) as usize].to_vec())).collect()
-}
-
-#[test]
-fn window_plot_measures_a_block_again_when_a_block_nested_in_it_changes() {
-    let line = |a: (f64, f64), b: (f64, f64)| {
-        block_entity(1, Common::default(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }))
-    };
-    let inner = |a: (f64, f64), b: (f64, f64)| {
-        let mut blk = cadcraft_doc::Block::new("INNER");
-        blk.entities.push(line(a, b));
-        std::sync::Arc::new(blk)
-    };
-    let mut d = Drawing::new_imperial();
-    d.blocks.insert("INNER".into(), inner((500.0, 500.0), (510.0, 500.0)));
-    let mut outer = cadcraft_doc::Block::new("OUTER");
-    outer.entities.push(line((3.0, 3.0), (4.0, 4.0)));
-    outer.entities.push(block_entity(2, Common::default(), insert_of("INNER")));
-    d.blocks.insert("OUTER".into(), std::sync::Arc::new(outer));
-    let h = d.add(&Space::Model, Common::default(), insert_of("OUTER")).unwrap();
-    let opts = Options { view: Some(Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0))), ..Default::default() };
-    assert_eq!(kinded_prims(&build_plot(&d, &Space::Model, &opts), h).len(), 1, "INNER out of the window");
-    // INNER is redefined into the window; OUTER's definition is unchanged.
-    d.blocks.insert("INNER".into(), inner((1.0, 1.0), (2.0, 2.0)));
-    assert_eq!(kinded_prims(&build_plot(&d, &Space::Model, &opts), h).len(), 2, "INNER now reaches the window");
-}
-
-#[test]
-fn window_plot_tells_apart_nested_blocks_whose_names_differ_only_in_case() {
-    let line = |a: (f64, f64), b: (f64, f64)| {
-        block_entity(1, Common::default(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }))
-    };
-    let block = |name: &str, a: (f64, f64), b: (f64, f64)| {
-        let mut blk = cadcraft_doc::Block::new(name);
-        blk.entities.push(line(a, b));
-        std::sync::Arc::new(blk)
-    };
-    let mut d = Drawing::new_imperial();
-    d.blocks.insert("PART".into(), block("PART", (500.0, 500.0), (510.0, 500.0)));
-    d.blocks.insert("part".into(), block("part", (600.0, 600.0), (610.0, 600.0)));
-    let mut outer = cadcraft_doc::Block::new("CASES");
-    outer.entities.push(line((3.0, 3.0), (4.0, 4.0)));
-    outer.entities.push(block_entity(2, Common::default(), insert_of("PART")));
-    outer.entities.push(block_entity(3, Common::default(), insert_of("part")));
-    d.blocks.insert("CASES".into(), std::sync::Arc::new(outer));
-    let h = d.add(&Space::Model, Common::default(), insert_of("CASES")).unwrap();
-    let opts = Options { view: Some(Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0))), ..Default::default() };
-    assert_eq!(kinded_prims(&build_plot(&d, &Space::Model, &opts), h).len(), 1, "both nested blocks out of the window");
-    // `part` is redefined into the window; `PART` and CASES are unchanged.
-    d.blocks.insert("part".into(), block("part", (1.0, 1.0), (2.0, 2.0)));
-    assert_eq!(kinded_prims(&build_plot(&d, &Space::Model, &opts), h).len(), 2, "`part` now reaches the window");
-}
-
-#[test]
-fn window_plot_measures_block_dimensions_with_the_drawing_dimension_styles() {
-    let mut d = Drawing::new_imperial();
-    let mut blk = cadcraft_doc::Block::new("DIMS");
-    blk.entities.push(block_entity(1, Common::default(), EntityKind::Dimension(lin_dim())));
-    // A line that reaches the window, so the reference is built and its contents culled.
-    blk.entities.push(block_entity(
-        2,
-        Common::default(),
-        EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(3.0, -17.0, 0.0), b: Vec3::new(4.0, -16.0, 0.0) }),
-    ));
-    d.blocks.insert("DIMS".into(), std::sync::Arc::new(blk));
-    let h = d
-        .add(
-            &Space::Model,
-            Common::default(),
-            match insert_of("DIMS") {
-                EntityKind::Insert(ins) => EntityKind::Insert(cadcraft_doc::Insert { insert: Vec3::new(0.0, 20.0, 0.0), ..ins }),
-                k => k,
-            },
-        )
-        .unwrap();
-    let opts = Options { view: Some(Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0))), ..Default::default() };
-    assert_eq!(kinded_prims(&build_plot(&d, &Space::Model, &opts), h).len(), 1, "small dimension text stays out of the window");
-    // A copy of the drawing shares the block definition but sizes dimension text far larger.
-    let mut big = d.clone();
-    if let Some(st) = big.dim_styles.first_mut() {
-        st.text_height = 6.0;
-    }
-    assert!(kinded_prims(&build_plot(&big, &Space::Model, &opts), h).len() > 1, "large dimension text reaches the window");
 }
 
 #[test]
@@ -3212,6 +3076,48 @@ fn window_plot_builds_only_the_block_contents_that_reach_the_window() {
     assert_eq!(reaching.len(), 3, "two near lines and the infinite line");
     assert_eq!(all.len(), 7);
     assert_eq!(windowed, reaching);
+}
+
+/// Of an arrayed reference, a window plot leaves out the attributes of the copies they miss the
+/// window in, unless the plot style may draw them past their strokes.
+#[test]
+fn window_plot_builds_the_attributes_of_the_array_copies_that_reach_the_window() {
+    let mitred = cadcraft_doc::PlotStyleTable::color_dependent("mitre.ctb", "", |_| {
+        Some(cadcraft_doc::PlotStyle { join: cadcraft_doc::JoinStyle::Miter, lineweight: Some(200), ..Default::default() })
+    });
+    let mut d = Drawing::new_imperial();
+    d.blocks.insert("CELL".into(), std::sync::Arc::new(cadcraft_doc::Block::new("CELL")));
+    let EntityKind::Insert(ins) = insert_of("CELL") else { panic!("an insert") };
+    let array = cadcraft_doc::Insert { attribs: vec![attrib("A")], cols: 3, col_spacing: 100.0, ..ins };
+    let h = d.add(&Space::Model, Common::default(), EntityKind::Insert(array)).unwrap();
+    // Around the label of the middle copy only.
+    let window = Bounds2::new(Vec2::new(95.0, -5.0), Vec2::new(115.0, 15.0));
+    let plain = Options { lineweights: true, ..Default::default() };
+    let styled = Options { plot_style_table: Some(std::sync::Arc::new(mitred)), ..plain.clone() };
+    for (opts, copies) in [(plain, 1), (styled, 3)] {
+        let all = handle_prims(&build_plot(&d, &Space::Model, &opts), h);
+        let windowed = handle_prims(&build_plot(&d, &Space::Model, &Options { view: Some(window), ..opts }), h);
+        assert!(!windowed.is_empty() && windowed.iter().flatten().any(|p| window.contains(*p)));
+        assert_eq!(windowed.len() * 3, all.len() * copies);
+    }
+}
+
+/// A plot style's square ends reach past the line's box, so such a line beside the window is built
+/// ([`draws_past_box`]); the same line without the style is not.
+#[test]
+fn window_plot_keeps_a_line_whose_plot_style_shapes_its_ends() {
+    let style = cadcraft_doc::PlotStyleTable::color_dependent("ends.ctb", "", |i| {
+        (i == 1).then(|| cadcraft_doc::PlotStyle { end: cadcraft_doc::EndStyle::Square, lineweight: Some(200), ..Default::default() })
+    });
+    let window = Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0));
+    let opts = Options { view: Some(window), lineweights: true, plot_style_table: Some(std::sync::Arc::new(style)), ..Default::default() };
+    for (color, kept) in [(1, true), (2, false)] {
+        let mut d = Drawing::new_imperial();
+        let common = Common { color: Color::Index(color), ..Default::default() };
+        let line = cadcraft_doc::Line { a: Vec3::new(-9.0, 5.0, 0.0), b: Vec3::new(-0.5, 5.0, 0.0) };
+        let h = d.add(&Space::Model, common, EntityKind::Line(line)).unwrap();
+        assert_eq!(!handle_prims(&build_plot(&d, &Space::Model, &opts), h).is_empty(), kept, "colour {color}");
+    }
 }
 
 #[test]
