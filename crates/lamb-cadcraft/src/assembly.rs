@@ -95,7 +95,8 @@ use crate::detailtags::{
 };
 use crate::project::DrawingProject;
 use crate::repeats::{detail_repeats, repeat_members};
-use crate::schema::{assembly_block_name, read_document, view_block_name, write_document};
+use crate::schema::{StockSize, assembly_block_name, read_document, view_block_name, write_document};
+use crate::stocksize;
 
 /// One wall run's assembly: the detail it resolved to (if any), the laid lines, and why it was
 /// skipped when `lines` is empty for a reason.
@@ -454,7 +455,7 @@ impl DetailLayer {
 
 /// The build-up of the edge detail `detail` (LAMB T688, T823), smallest offset first: the gaps
 /// between its bands ([`edge_bands`] over `detail_lines`), as [`band_layers`] names them, so one
-/// layer may be listed twice. A corner reference is `Err("corner detail")`; no reference is an
+/// layer may be listed twice; the drawing's stock sizes say which layers are sheets (LAMB T847). A corner reference is `Err("corner detail")`; no reference is an
 /// error too.
 pub fn detail_layers(d: &Drawing, detail: Id) -> Result<Vec<DetailLayer>, String> {
     let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
@@ -462,7 +463,27 @@ pub fn detail_layers(d: &Drawing, detail: Id) -> Result<Vec<DetailLayer>, String
         return Err("corner detail".to_owned());
     }
     let lines = detail_lines(d, detail, &r.handles())?;
-    Ok(band_layers(edge_bands(d, detail, &r, (r.from, r.to), &lines)?.0))
+    let sizes = read_document(d).map_err(|e| e.to_string())?.stock_sizes;
+    let sheets = |layer: &str, gaps: &[DetailLayer]| are_sheets(stocksize::size_of(&sizes, layer), gaps);
+    Ok(band_layers(edge_bands(d, detail, &r, (r.from, r.to), &lines)?.0, sheets))
+}
+
+/// The thickest that equal neighbouring gaps on a layer with no stock size may be and still be
+/// boards, mm (LAMB T847).
+const MAX_BOARD_MM: f64 = 30.0;
+
+/// Whether the neighbouring `gaps` on one layer bought in `size` are sheets face to face, not one
+/// member with lines inside it (LAMB T847): bought in sheets they are, by length they are not, and
+/// with no size they are when equal and each at most [`MAX_BOARD_MM`].
+fn are_sheets(size: Option<StockSize>, gaps: &[DetailLayer]) -> bool {
+    match size {
+        Some(StockSize::Sheet { .. }) => true,
+        Some(StockSize::Stick { .. }) => false,
+        None => {
+            let (thin, thick) = gaps.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), g| (lo.min(g.thickness), hi.max(g.thickness)));
+            thick - thin <= TOLERANCE.coincidence_mm && thick <= MAX_BOARD_MM + TOLERANCE.coincidence_mm
+        }
+    }
 }
 
 /// One offset across the wall and the layers with a line there; none for a bare reference.
@@ -480,9 +501,10 @@ struct BandPosition {
 /// is). Where every layer at the closing end goes on to the next position, that end is a near face
 /// and the gap before it is a cavity (LAMB T830), listed with an empty layer and never merged; but
 /// a gap as thick as the one beyond is another sheet of the closing layer, and a gap from a bare
-/// reference belongs to the closing layer. Neighbouring gaps on one layer merge where only that
-/// layer has a line between them. Bands all at one position are listed with thickness 0.
-fn band_layers(mut bands: Vec<Band>) -> Vec<DetailLayer> {
+/// reference belongs to the closing layer. Neighbouring gaps on one layer with only that layer's lines
+/// between them merge, unless `sheets` says of the layer and those gaps that they are boards face to
+/// face (LAMB T847). Bands all at one position are listed with thickness 0.
+fn band_layers(mut bands: Vec<Band>, sheets: impl Fn(&str, &[DetailLayer]) -> bool) -> Vec<DetailLayer> {
     bands.sort_by(|a, b| a.offset.total_cmp(&b.offset).then_with(|| a.layer.cmp(&b.layer)));
     let mut at: Vec<BandPosition> = Vec::new();
     for b in &bands {
@@ -510,7 +532,8 @@ fn band_layers(mut bands: Vec<Band>) -> Vec<DetailLayer> {
             at.insert(i, BandPosition { offset: 0.0, layers: Vec::new() });
         }
     }
-    let mut out: Vec<DetailLayer> = Vec::new();
+    // The gaps, those on one layer with nothing else between them together.
+    let mut groups: Vec<Vec<DetailLayer>> = Vec::new();
     for (i, pair) in at.windows(2).enumerate() {
         let [a, b] = pair else { continue };
         // The end that closes the gap, and the position past it.
@@ -522,9 +545,20 @@ fn band_layers(mut bands: Vec<Band>) -> Vec<DetailLayer> {
             .or_else(|| closing.layers.iter().find(ends_here).cloned())
             .or_else(|| if cavity { Some(String::new()) } else { closing.layers.first().cloned() });
         let Some(layer) = layer else { continue };
-        match out.last_mut().filter(|l| l.layer == layer && a.layers == [layer.as_str()]) {
-            Some(l) => l.thickness = b.offset - l.offset,
-            None => out.push(DetailLayer { layer, offset: a.offset, thickness: b.offset - a.offset }),
+        let joined = a.layers == [layer.as_str()];
+        let gap = DetailLayer { layer, offset: a.offset, thickness: b.offset - a.offset };
+        match groups.last_mut().filter(|g| joined && g.last().is_some_and(|l| l.layer == gap.layer)) {
+            Some(g) => g.push(gap),
+            None => groups.push(vec![gap]),
+        }
+    }
+    let mut out: Vec<DetailLayer> = Vec::new();
+    for gaps in groups {
+        match gaps.as_slice() {
+            [first, .., last] if !sheets(&first.layer, &gaps) => {
+                out.push(DetailLayer { thickness: last.offset + last.thickness - first.offset, ..first.clone() });
+            }
+            _ => out.extend(gaps),
         }
     }
     out
@@ -5477,8 +5511,13 @@ pub(crate) mod tests {
     }
 
     fn layers_of(bands: &[(f64, &str)]) -> Vec<(String, f64, f64)> {
+        layers_bought(bands, None)
+    }
+
+    /// [`layers_of`] with every layer bought in `size`.
+    fn layers_bought(bands: &[(f64, &str)], size: Option<StockSize>) -> Vec<(String, f64, f64)> {
         let bands = bands.iter().map(|(offset, l)| Band { offset: *offset, layer: (*l).to_owned() }).collect();
-        band_layers(bands).into_iter().map(|l| (l.layer, l.offset, l.thickness)).collect()
+        band_layers(bands, |_, gaps| are_sheets(size, gaps)).into_iter().map(|l| (l.layer, l.offset, l.thickness)).collect()
     }
 
     fn expect(layers: &[(&str, f64, f64)]) -> Vec<(String, f64, f64)> {
@@ -5543,7 +5582,10 @@ pub(crate) mod tests {
             expect(&[("BRICK", 0.0, 90.0), ("AIR", 90.0, 25.0), ("SHEATHING", 115.0, 11.0)])
         );
         // As thick as the gap beyond, it is another sheet of the same layer.
-        assert_eq!(layers_of(&[(140.0, "STUD"), (153.0, "GYPSUM"), (166.0, "GYPSUM")]), expect(&[("STUD", 0.0, 140.0), ("GYPSUM", 140.0, 26.0)]));
+        assert_eq!(
+            layers_of(&[(140.0, "STUD"), (153.0, "GYPSUM"), (166.0, "GYPSUM")]),
+            expect(&[("STUD", 0.0, 140.0), ("GYPSUM", 140.0, 13.0), ("GYPSUM", 153.0, 13.0)])
+        );
         // From a bare reference it belongs to the layer that follows.
         assert_eq!(layers_of(&[(50.0, "GYPSUM"), (200.0, "GYPSUM")]), expect(&[("GYPSUM", 0.0, 200.0)]));
     }
@@ -5553,6 +5595,37 @@ pub(crate) mod tests {
         assert_eq!(layers_of(&[(0.0, "STUD"), (70.0, "STUD"), (140.0, "STUD")]), expect(&[("STUD", 0.0, 140.0)]));
         assert_eq!(layers_of(&[(0.0, "STUD"), (70.0, "STUD"), (70.0, "PLY"), (140.0, "STUD")]), expect(&[("STUD", 0.0, 70.0), ("STUD", 70.0, 70.0)]));
         assert_eq!(layers_of(&[(20.0, "STUD")]), expect(&[("STUD", 20.0, 0.0)]));
+    }
+
+    #[test]
+    fn neighbouring_gaps_on_one_layer_are_boards_by_its_stock_size_else_when_equal_and_thin() {
+        let sheet = Some(StockSize::Sheet { width_mm: 1220.0, height_mm: 2440.0 });
+        let stick = Some(StockSize::Stick { length_mm: 3660.0 });
+        let lines = |at: &[f64]| at.iter().map(|o| (*o, "B")).collect::<Vec<_>>();
+        let boards = |at: &[f64]| at.windows(2).map(|w| ("B".to_owned(), w[0], w[1] - w[0])).collect::<Vec<_>>();
+        let one = |at: &[f64]| expect(&[("B", 0.0, at[at.len() - 1])]);
+        // (lines, whether they are boards with no stock size)
+        for (at, thin) in [
+            (&[0.0, 13.0, 26.0][..], true),
+            (&[0.0, 13.0, 26.0, 39.0], true),
+            (&[0.0, 30.0, 60.0], true),
+            (&[0.0, 31.0, 62.0], false),
+            (&[0.0, 13.0, 29.0], false),
+            (&[0.0, 13.0, 26.0, 42.0], false),
+            (&[0.0, 70.0, 140.0], false),
+        ] {
+            let bands = lines(at);
+            assert_eq!(layers_bought(&bands, None), if thin { boards(at) } else { one(at) }, "{at:?}, no size");
+            assert_eq!(layers_bought(&bands, sheet), boards(at), "{at:?}, sheets");
+            assert_eq!(layers_bought(&bands, stick), one(at), "{at:?}, by length");
+        }
+        // Closed outward, on the far side of a bare reference.
+        assert_eq!(layers_of(&[(-26.0, "B"), (-13.0, "B")]), expect(&[("B", -26.0, 13.0), ("B", -13.0, 13.0)]));
+        // A layer bought in sheets keeps its undrawn cavity.
+        assert_eq!(
+            layers_bought(&[(90.0, "BRICK"), (115.0, "B"), (126.0, "B"), (137.0, "B")], sheet),
+            expect(&[("BRICK", 0.0, 90.0), ("", 90.0, 25.0), ("B", 115.0, 11.0), ("B", 126.0, 11.0)])
+        );
     }
 
     #[test]

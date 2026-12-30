@@ -363,7 +363,7 @@ mod tests {
         s.execute("editview", &json!({ "viewId": d.0 }))?;
         let r = line(&mut s, [0.0, 0.0], [1000.0, 0.0])?;
         s.execute("detailref", &json!({ "handle": format!("{:X}", r.0), "kind": "interior_face" }))?;
-        for (layer, y) in [("GYPSUM", 13.0), ("STUD", 102.0), ("GYPSUM", 115.0)] {
+        for (layer, y) in [("GYPSUM", 13.0), ("STUD", 102.0), ("GYPSUM", 115.0), ("GYPSUM", 128.0)] {
             if !s.doc()?.layers.iter().any(|l| l.name == layer) {
                 s.execute("layer.new", &json!({ "name": layer }))?;
             }
@@ -372,9 +372,9 @@ mod tests {
         }
         let got = notes(s.doc()?, d, 10.0);
         let texts: Vec<&str> = got.iter().map(|n| n.text.as_str()).collect();
-        assert_eq!(texts, ["13 GYPSUM", "89 STUD", "13 GYPSUM"]);
+        assert_eq!(texts, ["13 GYPSUM", "89 STUD", "13 GYPSUM", "13 GYPSUM"]);
         let from: Vec<f64> = got.iter().filter_map(|n| n.leader.first()).map(|p| p.y).collect();
-        assert_eq!(from, [6.5, 57.5, 108.5]);
+        assert_eq!(from, [6.5, 57.5, 108.5, 121.5]);
         Ok(())
     }
 

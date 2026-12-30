@@ -5,6 +5,9 @@
 //! is suggested, defaulted or read from a layer name. A layer's size is also that of its floor item
 //! (`OSB (floor)`, LAMB T814), which has an order of its own. A layer is matched ignoring case; a record
 //! whose layer the BOM no longer counts (renamed, or drawn nowhere) is ignored and can be cleared.
+//! A layer bought in sheets has its neighbouring gaps in a build-up read as boards face to face, one
+//! bought by length as one member ([`crate::assembly::detail_layers`], LAMB T847), so a size changes what
+//! Wall Types, the detail notes and the BOM list; the order echoed is the one with the new size.
 //!
 //! [`order`] works on one level total ([`crate::bom::level_totals`]). A stick (`length`) cuts
 //! `floor(length / Each)` members, every one taken at `Each`, the longest on the level, so the order
@@ -247,15 +250,16 @@ pub(crate) fn stocksize(s: &mut Session, p: &Value) -> Result<Value> {
     let mut doc = read_document(s.doc()?).map_err(other)?;
     let held = doc.stock_sizes.iter().position(|r| r.layer.eq_ignore_ascii_case(name));
     let (layer, message) = if let Some(size) = size {
-        let totals = level_totals(&bom_rows(s.doc()?));
-        let layer = counted_layer(s.doc()?, &totals, name)?;
+        let layer = counted_layer(s.doc()?, &level_totals(&bom_rows(s.doc()?)), name)?;
         let record = StockSizeRecord { layer: layer.clone(), size };
-        let set = set_orders(&totals, std::slice::from_ref(&record));
-        let message = set_message(&layer, size, &set);
         match held.and_then(|i| doc.stock_sizes.get_mut(i)) {
-            Some(r) => *r = record,
-            None => doc.stock_sizes.push(record),
+            Some(r) => *r = record.clone(),
+            None => doc.stock_sizes.push(record.clone()),
         }
+        // Counted with the size: it says which layers are boards.
+        let mut sized = s.doc()?.clone();
+        write_document(&mut sized, &doc).map_err(other)?;
+        let message = set_message(&layer, size, &set_orders(&level_totals(&bom_rows(&sized)), &[record]));
         (layer, message)
     } else if let Some(i) = held {
         let layer = doc.stock_sizes.remove(i).layer;

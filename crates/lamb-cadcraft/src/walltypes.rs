@@ -706,6 +706,40 @@ mod tests {
     }
 
     #[test]
+    fn a_stock_size_set_cleared_or_undone_changes_the_boards_listed_and_noted() -> R {
+        let (mut s, _, [d1, _], _) = two_types(5000.0)?;
+        s.execute("detailnotes", &json!({ "viewId": d1.0 }))?;
+        // The build-ups (with the marks and thicknesses) and D1's notes as they stand in its annotation block.
+        let read = |s: &Session| -> T<(Vec<[String; 4]>, Vec<String>)> {
+            let rows = wall_type_rows(s.doc()?).into_iter().map(|r| [r.mark, r.name, r.build_up, r.thickness_mm.to_string()]).collect();
+            let b = s.doc()?.block(&crate::schema::annotation_block_name(d1)).ok_or("no notes")?;
+            let texts = b.entities.iter().filter_map(|e| if let EntityKind::Text(t) = &e.kind { Some(t.value.clone()) } else { None });
+            Ok((rows, texts.filter(|t| t.ends_with("GYP")).collect()))
+        };
+        let own = |rows: [[&str; 4]; 2], notes: &[&str]| {
+            (rows.map(|r| r.map(str::to_owned)).to_vec(), notes.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>())
+        };
+        let one = own([["W1", "D1", "200 GYP", "200"], ["W2", "D2", "140 GYP", "140"]], &["200 GYP"]);
+        let two = own([["W1", "D1", "50 GYP · 150 GYP", "200"], ["W2", "D2", "13 GYP · 127 GYP", "140"]], &["50 GYP", "150 GYP"]);
+        assert_eq!(read(&s)?, one);
+        s.execute("walltypes", &json!({}))?;
+        s.execute("stocksize", &json!({ "layer": "GYP", "width": 1220, "height": 2440 }))?;
+        assert_eq!(read(&s)?, two);
+        assert_eq!(body(&s)?[0][2], "200 GYP", "the table waits for its refresh");
+        s.execute("walltypes", &json!({}))?;
+        assert_eq!(body(&s)?[0][2], "50 GYP · 150 GYP");
+        s.execute("stocksize", &json!({ "layer": "GYP", "clear": true }))?;
+        assert_eq!(read(&s)?, one);
+        s.undo()?;
+        assert_eq!(read(&s)?, two);
+        s.undo()?;
+        s.undo()?;
+        assert_eq!(read(&s)?, one);
+        assert_eq!(body(&s)?[0][2], "200 GYP");
+        Ok(())
+    }
+
+    #[test]
     fn edge_details_on_walls_become_marked_types_and_the_corner_detail_does_not() -> R {
         let (mut s, [d1, sd]) = tagged()?;
         let rows = wall_type_rows(s.doc()?);
