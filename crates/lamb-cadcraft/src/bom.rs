@@ -27,8 +27,8 @@
 //! (`lines[..bands]`) adds the length of its longest line in that run, as many times as the build-up of
 //! the run's detail lists the layer ([`detail_layers`], which Wall Types prints; LAMB T844): a partition's
 //! gypsum on both faces counts twice. A band is drawn as face lines, so summing those would double it.
-//! Sheets that build-up merges into one thicker layer count once, and so does every layer of a detail
-//! it cannot read. An arc line's length is its radius times its sweep. A placed corner, jamb or end adds
+//! Boards of one layer face to face count each (LAMB T847), a member with a line inside it once, and so
+//! does every layer of a detail it cannot read. An arc line's length is its radius times its sweep. A placed corner, jamb or end adds
 //! its part too (LAMB T843), since runs stop where it starts: for each layer the drawing's plan runs
 //! lay as a band, and each wall it stands at (a corner's arms, each jamb, an end), its longest line
 //! running along that wall. Lines across the wall add nothing, and where two of them cover the same
@@ -47,7 +47,8 @@
 //! run is a straight horizontal run of a placed section whose first face is on a layer starting
 //! `FLOOR` or `SLAB`, with a laid edge detail. Its floor is the level whose floor elevation lies
 //! within the run's thickness, and each of its band layers that is no member layer is one row
-//! `"<layer> (floor)"` holding that level's gross floor area ([`crate::floorareas`]), on the BOM
+//! `"<layer> (floor)"` holding that level's gross floor area ([`crate::floorareas`]) as many times as the
+//! build-up lists the layer (LAMB T847), on the BOM
 //! level the run's joists count on. A floor and layer count once, in the first section that has them,
 //! however many bays or sections do, so different floors on one BOM level add up (LAMB T835): one standing
 //! on its level and the next one hanging below its own. With no such level, two of them, or no closed walls on it,
@@ -747,11 +748,12 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                         && let Some(z) = flat_height(vr, &run.centreline)
                         && let Some(floor) = floor_within(levels, measured.get_or_init(|| floor_areas(d)), z, run.width)
                     {
+                        let times = r.detail.map(|id| &*listed.entry(id).or_insert_with(|| layer_counts(d, id)));
                         for layer in band_lengths(r).into_keys().filter(|l| !members.contains(*l)) {
                             if shown.insert((floor.level_id, layer.to_owned())) {
                                 let key = (level_name(level), format!("{layer}{}", stocksize::FLOOR_ITEM), vi);
                                 let row = floors.entry(key).or_insert((level.map_or(f64::INFINITY, |l| l.order), 0.0));
-                                row.1 += floor.gross_m2;
+                                row.1 += floor.gross_m2 * times.and_then(|t| t.get(layer)).map_or(1.0, |&n| n as f64);
                             }
                         }
                     }
@@ -2462,8 +2464,8 @@ pub(crate) mod tests {
 
     /// A 4000 x 3000 room to its outside faces on `Level 1`, 3000 high, whose walls are as thick as the
     /// last of `bands` (offset, layer) of its detail; with a corner detail whose `GYP` stands on the outside
-    /// face when `corner`. Returns the length and area of `GYP` and the detail's build-up.
-    fn boarded(bands: &[(f64, &str)], corner: bool) -> T<(f64, f64, Vec<String>)> {
+    /// face when `corner`. Returns (session, detail), editing the plan.
+    fn boarded_room(bands: &[(f64, &str)], corner: bool) -> T<(Session, Id)> {
         crate::commands::install_app()?;
         let mut s = Session::new();
         s.new_drawing(true);
@@ -2498,10 +2500,21 @@ pub(crate) mod tests {
             let placed = corner_assembly(s.doc()?, plan)?;
             assert!(placed.len() == 4 && placed.iter().all(|c| c.skipped.is_none() && c.detail == Some(cd)), "{placed:?}");
         }
+        Ok((s, detail))
+    }
+
+    /// The length and area of `GYP` in `s` and the build-up of `detail`.
+    fn boards_of(s: &Session, detail: Id) -> T<(f64, f64, Vec<String>)> {
         let rows = bom_rows(s.doc()?);
         let area = rows.iter().filter(|r| r.item == "GYP").map(|r| r.area_m2).sum();
         let build_up = detail_layers(s.doc()?, detail)?.iter().map(|l| l.text(&l.layer)).collect();
         Ok((length_of(&rows, "GYP"), area, build_up))
+    }
+
+    /// [`boards_of`] a [`boarded_room`].
+    fn boarded(bands: &[(f64, &str)], corner: bool) -> T<(f64, f64, Vec<String>)> {
+        let (s, detail) = boarded_room(bands, corner)?;
+        boards_of(&s, detail)
     }
 
     const BOTH_FACES: [(f64, &str); 3] = [(13.0, "GYP"), (102.0, "PLATE"), (115.0, "GYP")];
@@ -2526,10 +2539,68 @@ pub(crate) mod tests {
         let (length, _, build_up) = boarded(&[(89.0, "PLATE"), (89.0, "GYP"), (102.0, "GYP"), (102.0, "MEMBRANE"), (115.0, "GYP")], false)?;
         assert_eq!(build_up, ["89 PLATE", "13 GYP", "13 GYP"]);
         assert!(close(length, 2.0 * walls), "{length} of {walls}");
-        // Sheets with nothing between them are one 26 mm layer in the build-up, and one here.
-        let (length, _, build_up) = boarded(&[(89.0, "PLATE"), (102.0, "GYP"), (115.0, "GYP")], false)?;
-        assert_eq!(build_up, ["89 PLATE", "26 GYP"]);
+        // So do sheets with nothing between them.
+        let (length, area, build_up) = boarded(&[(89.0, "PLATE"), (102.0, "GYP"), (115.0, "GYP")], false)?;
+        assert_eq!(build_up, ["89 PLATE", "13 GYP", "13 GYP"]);
+        assert!(close(length, 2.0 * walls), "{length} of {walls}");
+        assert!(close(area, 2.0 * walls * 3000.0 / 1e6), "{area}");
+        // Gaps too unequal to be boards are one layer, with no stock size to say otherwise.
+        let (length, _, build_up) = boarded(&[(83.0, "PLATE"), (83.0, "GYP"), (96.0, "GYP"), (115.0, "GYP")], false)?;
+        assert_eq!(build_up, ["83 PLATE", "32 GYP"]);
         assert!(close(length, walls), "{length} of {walls}");
+        Ok(())
+    }
+
+    #[test]
+    fn two_boards_face_to_face_double_the_area_and_the_sheets_ordered_unless_bought_by_length() -> R {
+        let (mut s, detail) = boarded_room(&[(89.0, "PLATE"), (102.0, "GYP"), (115.0, "GYP")], false)?;
+        let walls = 2.0 * (4000.0 + 3000.0 - 4.0 * 115.0);
+        let two = ["89 PLATE", "13 GYP", "13 GYP"];
+        let sheets = |times: f64| (times * walls * 3000.0 / (1220.0 * 2440.0)).ceil();
+        for (size, times, build_up, order) in [
+            (json!({ "layer": "GYP", "width": 1220, "height": 2440 }), 2.0, &two[..], format!("{} × 1220×2440", sheets(2.0))),
+            (json!({ "layer": "GYP", "length": 3000 }), 1.0, &["89 PLATE", "26 GYP"], format!("{} × 3.00 m", (walls / 3000.0).ceil())),
+            // From one by length to sheets: the order is for both boards.
+            (json!({ "layer": "GYP", "width": 1220, "height": 2440 }), 2.0, &two, format!("{} × 1220×2440", sheets(2.0))),
+        ] {
+            let r = s.execute("stocksize", &size)?;
+            assert!(r["message"].as_str().is_some_and(|m| m.starts_with(&format!("GYP: order {order}."))), "{r}");
+            let (length, area, got) = boards_of(&s, detail)?;
+            assert_eq!(got, build_up, "{size}");
+            assert!(close(length, times * walls) && close(area, times * walls * 3000.0 / 1e6), "{length}, {area} of {walls}");
+            let r = s.execute("bomtable", &json!({}))?;
+            let gyp = r["totals"].as_array().and_then(|t| t.iter().find(|t| t["item"] == "GYP")).ok_or("no GYP")?;
+            assert!(order.starts_with(&format!("{} ×", gyp["order"]["pieces"])), "{gyp}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stud_with_a_line_down_its_middle_is_one_stud_with_and_without_a_length() -> R {
+        let (mut s, detail) = boarded_room(&[(0.0, "STUD"), (70.0, "STUD"), (140.0, "STUD")], false)?;
+        let plan = view_named(&s, "Ground")?;
+        repeat_on(&mut s, detail, "STUD")?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let read = |s: &Session| -> T<(usize, f64, Vec<String>)> {
+            let rows = bom_rows(s.doc()?);
+            Ok((count_of(&rows, "STUD"), length_of(&rows, "STUD"), boards_of(s, detail)?.2))
+        };
+        let before = read(&s)?;
+        assert_eq!((before.0, &before.2), (copies(s.doc()?, plan)?, &vec!["140 STUD".to_owned()]));
+        assert!(before.0 > 0);
+        s.execute("stocksize", &json!({ "layer": "STUD", "length": 3660 }))?;
+        assert_eq!(read(&s)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_floor_s_two_boards_are_ordered_twice() -> R {
+        let (mut s, ground, _) = floor_house()?;
+        let fd = floor_detail(&mut s, "F2", &[("GYP", 13.0), ("OSB", 262.0), ("OSB", 281.0), ("OSB", 300.0)])?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        floor_section(&mut s, ground, "A-A", Some(fd), &[FLOOR_3000])?;
+        let area = |item: &str| ("Level 1".to_owned(), item.to_owned(), if item.starts_with("OSB") { 160.0 } else { 80.0 }, "A-A".to_owned());
+        assert_eq!(floor_rows(&s)?, [area("GYP (floor)"), area("OSB (floor)")]);
         Ok(())
     }
 

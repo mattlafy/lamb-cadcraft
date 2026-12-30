@@ -59,6 +59,8 @@ const ROW_GAP_MM: f64 = 4.0;
 const BELOW_LIST_MM: f64 = 10.0;
 /// The revision delta's side (paper mm, [`crate::titleblock`]'s triangle).
 const DELTA_SIDE_MM: f64 = 8.0;
+/// The grid sample's line: one CENTER repeat is 25 mm on paper, and a shorter line prints solid (LAMB T853).
+const GRID_SAMPLE_MM: f64 = 36.0;
 /// Every sample length a 1:50 annotation length is multiplied by to give paper mm.
 fn f() -> f64 {
     k(1.0)
@@ -107,7 +109,7 @@ fn rows(d: &Drawing) -> Vec<(Sample, String)> {
         out.push((Sample::Items(s.to_vec()), "Level — name and floor elevation".into()));
     }
     if named_grids(&dp, &crate::gridname::overrides(doc)).is_ok_and(|g| !g.is_empty()) {
-        let mut s = vec![Item::CenterLine(v(-20.0, 0.0), v(0.0, 0.0))];
+        let mut s = vec![Item::CenterLine(v(-GRID_SAMPLE_MM, 0.0), v(0.0, 0.0))];
         s.extend(grid_bubble(v(0.0, 0.0), (1.0, 0.0), "1", f));
         out.push((Sample::Items(s), "Grid line — the same name on every plan, section and elevation".into()));
     }
