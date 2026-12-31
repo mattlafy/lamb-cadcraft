@@ -5,8 +5,9 @@
 //! elevation and sheet that shows the grid reads it ([`crate::annotations`], [`crate::legend`] pass
 //! [`overrides`]). Explicit names are unique, compared ignoring case; a grid has at most one
 //! record. The automatic sequence skips every explicit name, so naming one grid can renumber the
-//! automatic ones after it: names are read live and nothing stores them. A record whose entity or
-//! segment is gone matches no grid and is ignored.
+//! automatic ones after it: names are read live and nothing stores them. A record stays on
+//! its segment when an edit renumbers the line's, and goes when the segment does ([`crate::segmentkeep`],
+//! LAMB T875). One whose entity is gone matches no grid and is ignored.
 //!
 //! - `gridname {viewId?, entityId, segmentIndex, name}` or `{grid, name}` (`gn`): `grid` is a grid's
 //!   current name, ignoring case; the other form names the grid that datum segment `segmentIndex`
@@ -301,6 +302,47 @@ mod tests {
         assert_eq!(r["message"], "Grid 2.5 is automatic again (2).");
         assert_eq!(all(&s, plan, upper, sec)?, want(["1", "2", "3"]));
         assert!(read_document(s.doc()?)?.grid_names.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_keeps_its_segment_when_vertices_come_and_go() -> R {
+        let (mut s, plan, _upper, _sec) = three()?;
+        // Along y = 8000, then down x = 0: a lettered grid and a numbered one.
+        let r = s.execute("pline", &json!({ "vertices": [[-6000, 8000], [0, 8000], [0, 5000]], "closed": false }))?;
+        let h = r["handle"].as_str().ok_or("no handle")?.to_owned();
+        let id = Id(cadcraft_doc::Handle::parse_hex(&h).ok_or("bad handle")?.0);
+        s.execute("setrole", &json!({ "handles": [h], "role": "datum" }))?;
+        s.execute(CMD, &json!({ "viewId": plan.0, "entityId": id.0, "segmentIndex": 1, "name": "W" }))?;
+        let records = |s: &Session| -> T<Vec<GridNameRecord>> { Ok(read_document(s.doc()?)?.grid_names) };
+        let at = |segment_index| GridNameRecord { view_id: plan, entity_id: id, segment_index, name: "W".into() };
+        let reads = |s: &Session, segment_index| -> T<String> {
+            let all = grids(s)?;
+            Ok(by_member(&all, GridMember { view_id: plan, entity_id: id, segment_index }).ok_or("no grid")?.name.clone())
+        };
+        assert_eq!(records(&s)?, [at(1)]);
+
+        let n = s.state()?.undo.len();
+        s.execute("pedit", &json!({ "handle": h, "option": "vertex", "action": "insert", "index": 0, "to": [-3000, 9000] }))?;
+        assert_eq!(s.state()?.undo.len(), n + 1, "one undo step");
+        assert_eq!(records(&s)?, [at(2)]);
+        assert_eq!(reads(&s, 2)?, "W");
+        assert_ne!(reads(&s, 1)?, "W");
+
+        // The vertex before the named segment goes again, then the named segment itself.
+        s.execute("pedit", &json!({ "handle": h, "option": "vertex", "action": "straighten", "index": 0, "index2": 2 }))?;
+        assert_eq!(records(&s)?, [at(1)]);
+        assert_eq!(reads(&s, 1)?, "W");
+        s.undo()?;
+        assert_eq!(records(&s)?, [at(2)]);
+        s.execute("pedit", &json!({ "handle": h, "option": "vertex", "action": "straighten", "index": 1, "index2": 3 }))?;
+        assert!(records(&s)?.is_empty(), "no other segment takes the name");
+        assert!(s.log.iter().any(|l| l.contains("Grid name W removed")), "{:?}", s.log);
+        s.undo()?;
+        assert_eq!(records(&s)?, [at(2)]);
+        assert_eq!(reads(&s, 2)?, "W");
+        s.undo()?;
+        assert_eq!(records(&s)?, [at(1)]);
         Ok(())
     }
 

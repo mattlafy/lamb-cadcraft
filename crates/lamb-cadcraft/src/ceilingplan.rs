@@ -37,7 +37,7 @@ use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step}
 use lamb_core::derivation::projection::vertical_local_to_uz;
 use lamb_core::derivation::read::{ProjectRead, ViewKind, ViewRef, view_ref};
 use lamb_core::derivation::travel::travel_turned_faces;
-use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, point_at_param, resolved_segments};
+use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, is_arc, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::{Point2, Polyline2, Transform2D};
 use lamb_core::model::{AnyView, Id, LinkAnchor, Placement, PlanView};
@@ -46,9 +46,10 @@ use serde_json::{Value, json};
 use crate::annotations::signed_mm;
 use crate::commands::{bad, edited_view, enter_space, id_value, other, point_param};
 use crate::heightmarks::segments_of;
-use crate::maintain::{apply_travels, is_reordered, maintain_links, now, polyline_of};
+use crate::maintain::{apply_travels, maintain_links, now, polyline_of};
 use crate::project::DrawingProject;
 use crate::schema::{CeilingPlanRecord, EXT_KEY, LambDocument, SchemaError, read_document, view_block_name, write_document};
+use crate::segmentkeep::{Kept, kept_segment};
 use crate::views::create_view;
 
 const CMD: &str = "newceilingplan";
@@ -225,12 +226,12 @@ fn has_ceiling_plans(d: &Drawing) -> bool {
     d.ext.get(EXT_KEY).is_some_and(|slot| slot.get("ceilingPlans").is_some())
 }
 
-fn line_of(d: &Drawing, id: Id) -> Option<Polyline2> {
+pub(crate) fn line_of(d: &Drawing, id: Id) -> Option<Polyline2> {
     polyline_of(d.entity(Handle(id.0))?).ok().flatten()
 }
 
 /// The view, shown or hidden, whose block in `d` holds `id`.
-fn view_holding<'v>(d: &Drawing, doc: &'v LambDocument, id: Id) -> Option<&'v AnyView> {
+pub(crate) fn view_holding<'v>(d: &Drawing, doc: &'v LambDocument, id: Id) -> Option<&'v AnyView> {
     let mut views = doc.views.iter().chain(doc.hidden_views.iter().map(|h| &h.view));
     views.find(|v| d.block(&view_block_name(v.id())).is_some_and(|b| b.entities.contains(Handle(id.0))))
 }
@@ -260,47 +261,14 @@ pub(crate) fn held_cut(d: &Drawing, doc: &LambDocument, plan: Id) -> Option<Stri
     Some(format!("{name} stands at its ceiling: move the ceiling line in {section}"))
 }
 
-/// Whether straight `piece` lies along straight `old` and shares more than an end with it.
-fn lies_on(old: &ResolvedSegment, piece: &ResolvedSegment) -> bool {
-    let (dx, dy) = (old.to.x - old.from.x, old.to.y - old.from.y);
-    let len = dx.hypot(dy);
-    if is_arc(old.bulge) || is_arc(piece.bulge) || len <= TOLERANCE.coincidence_mm {
-        return false;
-    }
-    let off = |p: Point2| ((p.x - old.from.x) * dy - (p.y - old.from.y) * dx).abs() / len;
-    let on_line = off(piece.from).max(off(piece.to)) <= TOLERANCE.coincidence_mm;
-    on_line && closest_point_on_segment(piece, point_at_param(old, 0.5)).distance < len / 2.0 - TOLERANCE.coincidence_mm
-}
-
-/// The line and segment `record` names once a command has turned `before` into `after`. A line moved or
-/// stretched keeps its segments' places. When the command added, removed or re-ordered vertices, or
-/// replaced the line (TRIM, BREAK, JOIN, EXPLODE), it is the piece in the same view that lies on the old
-/// segment, the nearest to its middle. With none, a line that is gone keeps its record, so undo ties it
-/// again, and one that is still there gets [`NO_SEGMENT`], so another of its segments is never taken for the ceiling.
-fn kept_segment(before: &Drawing, after: &Drawing, doc: &LambDocument, record: &CeilingPlanRecord) -> (Id, usize) {
-    let id = record.entity_id;
-    let same = (id, record.segment_index);
-    let Some(was) = line_of(before, id) else { return same };
-    let now = line_of(after, id);
-    if now.as_ref().is_some_and(|now| *now == was || (now.segments.len() == was.segments.len() && !is_reordered(&was, now))) {
-        return same;
-    }
-    let Some(old) = resolved_segments(&was).into_iter().nth(record.segment_index) else { return same };
-    let mut pieces: Vec<(Id, ResolvedSegment)> = now.iter().flat_map(resolved_segments).map(|seg| (id, seg)).collect();
-    if let Some(block) = view_holding(before, doc, id).and_then(|v| after.block(&view_block_name(v.id()))) {
-        let edited = block.entities.iter().filter(|e| e.handle.0 != id.0 && before.entity(e.handle).is_none_or(|b| !Arc::ptr_eq(b, e)));
-        for e in edited {
-            let segments = polyline_of(e).ok().flatten().map(|p| resolved_segments(&p)).unwrap_or_default();
-            pieces.extend(segments.into_iter().map(|seg| (Id(e.handle.0), seg)));
-        }
-    }
-    let middle = point_at_param(&old, 0.5);
-    let away = |seg: &ResolvedSegment| closest_point_on_segment(seg, middle).distance;
-    let nearest = pieces.iter().filter(|(_, seg)| lies_on(&old, seg)).min_by(|a, b| away(&a.1).total_cmp(&away(&b.1)));
-    match nearest {
-        Some((piece, seg)) => (*piece, seg.index),
-        None if now.is_some() => (id, NO_SEGMENT),
-        None => same,
+/// The line and segment `record` names once a command has turned `before` into `after` ([`kept_segment`]). A
+/// line that is gone keeps its record, so undo ties it again, and one that is still there without the
+/// segment gets [`NO_SEGMENT`], so another of its segments is never taken for the ceiling.
+fn kept(before: &Drawing, after: &Drawing, doc: &LambDocument, record: &CeilingPlanRecord) -> (Id, usize) {
+    match kept_segment(before, after, doc, (record.entity_id, record.segment_index), 0.5, false) {
+        Kept::Same => (record.entity_id, record.segment_index),
+        Kept::On { entity_id, index, .. } => (entity_id, index),
+        Kept::Lost => (record.entity_id, NO_SEGMENT),
     }
 }
 
@@ -315,7 +283,7 @@ fn follow(before: &Drawing, after: &mut Drawing, travel_set: &[Id]) -> std::resu
     let mut retied = false;
     let mut records = doc.ceiling_plans.clone();
     for c in &mut records {
-        let (entity_id, segment_index) = kept_segment(before, after, &doc, c);
+        let (entity_id, segment_index) = kept(before, after, &doc, c);
         retied |= (entity_id, segment_index) != (c.entity_id, c.segment_index);
         c.entity_id = entity_id;
         c.segment_index = segment_index;

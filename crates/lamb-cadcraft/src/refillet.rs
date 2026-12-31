@@ -40,7 +40,7 @@ fn line_distance(seg: &ResolvedSegment, p: Point2) -> f64 {
 
 /// `s` lies on `old`'s carrier: both straight with `s`'s ends on `old`'s infinite line, or both
 /// arcs of one circle (either direction — a joined polyline may run reversed).
-fn on_carrier(old: &ResolvedSegment, s: &ResolvedSegment) -> bool {
+pub(crate) fn on_carrier(old: &ResolvedSegment, s: &ResolvedSegment) -> bool {
     let tol = TOLERANCE.coincidence_mm;
     match (is_arc(old.bulge), is_arc(s.bulge)) {
         (false, false) => line_distance(old, s.from) <= tol && line_distance(old, s.to) <= tol,
