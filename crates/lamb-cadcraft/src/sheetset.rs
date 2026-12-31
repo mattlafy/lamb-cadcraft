@@ -3218,4 +3218,31 @@ pub(crate) mod tests {
         s.execute("enlargedsheet", &json!({ "viewId": site.0, "from": {"x": 0, "y": 0}, "to": {"x": 5000, "y": 4000} }))?;
         Ok(())
     }
+
+    #[test]
+    fn setback_dimensions_take_no_more_of_a100_than_the_lot() -> R {
+        let (mut s, _) = set()?;
+        let site = id(&s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?)?;
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
+        s.execute("layer.new", &json!({ "name": "LOT", "current": true }))?;
+        s.execute("pline", &json!({ "vertices": [[-6000, -4000], [24000, -4000], [24000, 36000], [-6000, 36000]], "closed": true }))?;
+        s.execute("editview", &json!({}))?;
+        s.execute("sheetset", &json!({}))?;
+        let (before, _) = only_viewport(&s, "A100")?;
+        let shown = |s: &Session| -> T<cadcraft_geom::Bounds2> {
+            let d = s.doc()?;
+            let l = d.layout("A100").ok_or("no layout")?;
+            let vp = l.entities.iter().find(|e| matches!(&e.kind, EntityKind::Viewport(vp) if vp.id > 1)).ok_or("no viewport")?;
+            Ok(crate::sheets::shown_bounds(d, &read_document(d)?, vp).ok_or("nothing shown")?)
+        };
+        let lot = shown(&s)?;
+        assert_eq!((lot.min.x, lot.min.y, lot.max.x, lot.max.y), (-6000.0, -4000.0, 24000.0, 36000.0));
+        assert_eq!(s.execute("autodim", &json!({ "view": site.0 }))?["dimensions"], 4);
+        assert_eq!(shown(&s)?, lot);
+        let r = s.execute("sheetset", &json!({}))?;
+        assert!(refit_layouts(&r).is_empty(), "{r}");
+        let (after, _) = only_viewport(&s, "A100")?;
+        assert_eq!((after.view_center, after.view_height), (before.view_center, before.view_height));
+        Ok(())
+    }
 }

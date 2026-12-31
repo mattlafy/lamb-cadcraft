@@ -65,6 +65,12 @@
 //! its floor (the highest level at or below its sill) to its sill to its head. Its dimension line
 //! sits [`ELEV_DIM_OFFSET_MM`] beyond the cut wall's face, on the side away from the middle of the
 //! view block (the outside of an exterior wall). An opening below every level gets none.
+//!
+//! The site plan form (LAMB T868), `autodim {view: <site plan>}` with no kind flag, is kept in `auto_dim_plans`
+//! too: one dimension per straight side of the lot, from the building's nearest point square to it
+//! ([`crate::lot::setbacks`]), which [`crate::annotations`] places. Turning it on needs a lot and a building
+//! outline; when the lot goes later the dimensions go and the switch stays. Once placed on a level the
+//! view is an ordinary plan with its exterior strings on.
 
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use lamb_core::derivation::projection::{Uz, vertical_uz_to_local};
@@ -80,9 +86,10 @@ use lamb_core::model::{AnyView, Id, VerticalIntent};
 use serde_json::{Value, json};
 use std::f64::consts::FRAC_PI_2;
 
-use crate::annotations::GRID_GAP_MM;
+use crate::annotations::{GRID_GAP_MM, site_loops};
 use crate::commands::{bad, edited_view, id_value, other};
 use crate::detailtags::graph_and_sides;
+use crate::lot::{lot_outline, setbacks};
 use crate::project::DrawingProject;
 use crate::schema::{read_document, view_block_name, write_document};
 use cadcraft_doc::{Drawing, Space};
@@ -816,10 +823,11 @@ pub(crate) fn section(d: &Drawing, dp: &DrawingProject<'_>, view: Id, factor: f6
     out
 }
 
-/// What a non-plan view AUTODIM accepts is.
+/// What a view AUTODIM accepts is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Plan,
+    Site,
     Elevation,
     Section,
 }
@@ -833,13 +841,20 @@ pub(crate) enum Kind {
     Grid,
 }
 
-/// Which kind of placed view `view` is, an elevation or section only for [`Kind::Exterior`], else
-/// why not.
+/// Which kind of view `view` is, placed or a site plan, anything but a placed plan only for
+/// [`Kind::Exterior`], else why not.
 fn check_plan(s: &Session, view: Id, kind: Kind) -> std::result::Result<Target, String> {
     let doc = read_document(s.doc().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     match doc.views.iter().find(|v| v.id() == view) {
         None => Err("No such view".into()),
         Some(AnyView::Plan(p)) if p.placement.is_some() => Ok(Target::Plan),
+        Some(AnyView::Plan(_)) if doc.is_site_plan(view) => {
+            if kind == Kind::Exterior {
+                Ok(Target::Site)
+            } else {
+                Err("A site plan has setback dimensions only".into())
+            }
+        }
         Some(AnyView::Plan(p)) => Err(format!("{} is floating: place it on a level before dimensioning it", p.name)),
         Some(AnyView::Vertical(e)) if e.placement.is_some() && matches!(e.intent, VerticalIntent::Elevation | VerticalIntent::Section) => {
             if kind != Kind::Exterior {
@@ -854,10 +869,25 @@ fn check_plan(s: &Session, view: Id, kind: Kind) -> std::result::Result<Target, 
     }
 }
 
+/// How many setback dimensions site plan `view` has and how many sides of its lot have none; without a lot
+/// or a building outline, why there are none.
+fn site_setbacks(d: &Drawing, view: Id) -> std::result::Result<(usize, usize), String> {
+    let dp = DrawingProject::new(d).map_err(|e| e.to_string())?;
+    let name = dp.document().views.iter().find(|v| v.id() == view).map_or("The site plan", |v| v.name());
+    let building = site_loops(&dp, &[])?;
+    if building.is_empty() {
+        return Err(format!("{name} has no building outline: close the outer walls of a placed plan and draw the lot as one closed polyline"));
+    }
+    let lot = lot_outline(d, view, &building).ok_or_else(|| format!("{name} has no lot round the building: draw the lot as one closed polyline"))?;
+    let (found, none) = setbacks(&lot, &building);
+    Ok((found.len(), none))
+}
+
 /// AUTODIM `{view?, off?, interior?, locate?, grid?}`: turns the plan's generated dimension strings
 /// on, or off with `off: true`; with `interior: true` the same for its interior clear dimensions
 /// instead, with `locate: true` for its locating dimensions, with `grid: true` for its grid
 /// dimensions, the four independent (any two of `interior`, `locate` and `grid` together refuse).
+/// On a site plan it is the setback dimensions, with none of the three.
 /// `view` defaults to the edited view. Returns `{view, dimensions, interior, locate, grid, message}`, `dimensions` counting what the
 /// plan now has of that kind, which can be none when its other kinds give those lengths. A plan already in
 /// that state records no undo step.
@@ -894,7 +924,7 @@ pub fn autodim(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad("autodim", "give one of interior, locate or grid")),
     };
     let target = check_plan(s, view, kind).map_err(other)?;
-    let vertical = target != Target::Plan;
+    let (setback_count, bare) = if target == Target::Site && !off { site_setbacks(s.doc()?, view).map_err(other)? } else { (0, 0) };
     let mut doc = read_document(s.doc()?).map_err(|e| other(e.to_string()))?;
     let list = match kind {
         Kind::Exterior if target == Target::Elevation => &mut doc.auto_dim_elevations,
@@ -918,12 +948,22 @@ pub fn autodim(s: &mut Session, p: &Value) -> Result<Value> {
         match kind {
             Kind::Exterior if target == Target::Elevation => elevation(s.doc()?, &dp, view, 1.0).len(),
             Kind::Exterior if target == Target::Section => section(s.doc()?, &dp, view, 1.0).len(),
+            Kind::Exterior if target == Target::Site => setback_count,
             _ => plan_dims(&dp, view, 1.0).iter().filter(|(k, _)| *k == kind).count(),
         }
     };
-    let message = match (kind, off) {
-        (Kind::Exterior, true) if vertical => "Opening dimensions off".to_owned(),
-        (Kind::Exterior, false) if vertical => format!("{dimensions} opening dimensions"),
+    let message = switched(target, kind, off, dimensions, bare);
+    s.echo(message.clone());
+    Ok(json!({ "view": view.0, "dimensions": dimensions, "interior": inside, "locate": locating, "grid": gridded, "message": message }))
+}
+
+/// What AUTODIM says it did: `dimensions` of `kind` on, `bare` sides of a lot without one, or the kind off.
+fn switched(target: Target, kind: Kind, off: bool, dimensions: usize, bare: usize) -> String {
+    match (kind, off) {
+        (Kind::Exterior, true) if matches!(target, Target::Elevation | Target::Section) => "Opening dimensions off".to_owned(),
+        (Kind::Exterior, false) if matches!(target, Target::Elevation | Target::Section) => format!("{dimensions} opening dimensions"),
+        (Kind::Exterior, true) if target == Target::Site => "Setback dimensions off".to_owned(),
+        (Kind::Exterior, false) if target == Target::Site => setback_message(dimensions, bare),
         (Kind::Exterior, true) => "Generated dimensions off".to_owned(),
         (Kind::Exterior, false) => format!("{dimensions} generated dimensions"),
         (Kind::Interior, true) => "Interior dimensions off".to_owned(),
@@ -932,14 +972,24 @@ pub fn autodim(s: &mut Session, p: &Value) -> Result<Value> {
         (Kind::Locate, false) => format!("{dimensions} locating dimensions"),
         (Kind::Grid, true) => "Grid dimensions off".to_owned(),
         (Kind::Grid, false) => format!("{dimensions} grid dimensions"),
+    }
+}
+
+fn setback_message(drawn: usize, bare: usize) -> String {
+    let plural = if drawn == 1 { "" } else { "s" };
+    let left_out = match bare {
+        0 => String::new(),
+        1 => "; 1 side of the lot has none".to_owned(),
+        n => format!("; {n} sides of the lot have none"),
     };
-    s.echo(message.clone());
-    Ok(json!({ "view": view.0, "dimensions": dimensions, "interior": inside, "locate": locating, "grid": gridded, "message": message }))
+    format!("{drawn} setback dimension{plural}{left_out}")
 }
 
 /// AUTODIM's interactive form, on the edited plan.
 struct AutoDimM {
     view: Id,
+    /// The view is a site plan, which has no other kinds.
+    site: bool,
     /// `Exterior` at the first prompt; otherwise the kind whose `On or Off` sub-prompt it is at.
     kind: Kind,
 }
@@ -954,17 +1004,24 @@ impl Interactive for AutoDimM {
             Kind::Interior => on_off("Interior dimensions"),
             Kind::Locate => on_off("Locating dimensions"),
             Kind::Grid => on_off("Grid dimensions"),
+            Kind::Exterior if self.site => on_off("Setback dimensions"),
             Kind::Exterior => {
                 Prompt::new("Dimension plan", Accept::TEXT).kw(&["On", "Off", "Interior", "Locate", "Grid"]).options_only().default("On".to_owned())
             }
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
-        s.echo("AUTODIM: gives this plan generated dimension strings outside its exterior walls, which follow the walls and plot on its sheets.");
+        let site = edited_view(s).is_some_and(|v| check_plan(s, v, Kind::Exterior) == Ok(Target::Site));
+        s.echo(if site {
+            "AUTODIM: dimensions how far the building stands from each side of the lot, following the walls and the lot."
+        } else {
+            "AUTODIM: gives this plan generated dimension strings outside its exterior walls, which follow the walls and plot on its sheets."
+        });
         let edited = edited_view(s).ok_or_else(|| "AUTODIM needs a plan: open one from the Views palette or with EDITVIEW.".to_owned());
-        match edited.and_then(|v| check_plan(s, v, Kind::Exterior).map(|_| v)) {
-            Ok(v) => {
+        match edited.and_then(|v| check_plan(s, v, Kind::Exterior).map(|target| (v, target))) {
+            Ok((v, target)) => {
                 self.view = v;
+                self.site = target == Target::Site;
                 Ok(Step::Continue)
             }
             Err(e) => {
@@ -980,20 +1037,20 @@ impl Interactive for AutoDimM {
             Input::Text(t) | Input::Keyword(t) => match t.trim().to_ascii_lowercase().as_str() {
                 "on" => false,
                 "off" => true,
-                "interior" | "i" if self.kind == Kind::Exterior => {
+                "interior" | "i" if self.kind == Kind::Exterior && !self.site => {
                     self.kind = Kind::Interior;
                     return Ok(Step::Continue);
                 }
-                "locate" | "l" if self.kind == Kind::Exterior => {
+                "locate" | "l" if self.kind == Kind::Exterior && !self.site => {
                     self.kind = Kind::Locate;
                     return Ok(Step::Continue);
                 }
-                "grid" | "g" if self.kind == Kind::Exterior => {
+                "grid" | "g" if self.kind == Kind::Exterior && !self.site => {
                     self.kind = Kind::Grid;
                     return Ok(Step::Continue);
                 }
                 _ => {
-                    s.echo(if self.kind == Kind::Exterior { "On, Off, Interior, Locate or Grid" } else { "On or Off" });
+                    s.echo(if self.kind == Kind::Exterior && !self.site { "On, Off, Interior, Locate or Grid" } else { "On or Off" });
                     return Ok(Step::Continue);
                 }
             },
@@ -1008,7 +1065,7 @@ impl Interactive for AutoDimM {
 }
 
 pub(crate) fn autodim_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
-    Ok(Box::new(AutoDimM { view: Id(0), kind: Kind::Exterior }))
+    Ok(Box::new(AutoDimM { view: Id(0), site: false, kind: Kind::Exterior }))
 }
 
 #[cfg(test)]
@@ -2009,6 +2066,49 @@ pub(crate) mod tests {
         // The floor-to-floor level dimension (0 to 3000) sits clear, further out.
         let chains: Vec<_> = opening_dims(&s, sec)?.into_iter().filter(|d| d.0 == 700).collect();
         assert_eq!(chains, [(700, 0, 900), (700, 900, 2100), (700, 3000, 3900), (700, 3900, 5100)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_site_plan_takes_setback_dimensions_only_and_needs_a_lot() -> R {
+        assert_eq!(setback_message(3, 1), "3 setback dimensions; 1 side of the lot has none");
+        assert_eq!(setback_message(1, 2), "1 setback dimension; 2 sides of the lot have none");
+        let (mut s, _) = placed()?;
+        let site = Id(s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?["viewId"].as_u64().ok_or("no id")?);
+        let refusal = |s: &mut Session, p: Value| -> T<String> {
+            let n = undo_len(s)?;
+            let e = s.execute("autodim", &p).err().ok_or("accepted")?.to_string();
+            assert_eq!(undo_len(s)?, n, "a refusal records nothing");
+            Ok(e)
+        };
+        let e = refusal(&mut s, json!({ "view": site.0 }))?;
+        assert!(e.contains("no building outline") && e.contains("draw the lot as one closed polyline"), "{e}");
+
+        let (mut s, _) = room()?;
+        let site = Id(s.execute("newplan", &json!({ "name": "Site Plan", "site": true }))?["viewId"].as_u64().ok_or("no id")?);
+        for kind in ["interior", "locate", "grid"] {
+            let e = refusal(&mut s, json!({ "view": site.0, kind: true }))?;
+            assert!(e.contains("A site plan has setback dimensions only"), "{e}");
+        }
+        let e = refusal(&mut s, json!({ "view": site.0 }))?;
+        assert!(e.contains("Site Plan has no lot") && e.contains("draw the lot as one closed polyline"), "{e}");
+
+        // The interactive form, on the opened site plan: 9 × 12 m round the 4 × 3 m room, its north side an arc.
+        s.execute("layer.new", &json!({ "name": "LOT", "current": true }))?;
+        let v = |x: i32, y: i32, bulge: f64| json!({ "p": [x, y], "bulge": bulge });
+        let lot = [v(-2000, -3000, 0.0), v(7000, -3000, 0.0), v(7000, 9000, 0.25), v(-2000, 9000, 0.0)];
+        s.execute("pline", &json!({ "vertices": lot, "closed": true }))?;
+        s.start("autodim")?;
+        assert_eq!(s.current_prompt().map(|p| p.display()).as_deref(), Some("Setback dimensions [On/Off] <On>:"));
+        s.input(Input::Text("grid".into()))?;
+        assert!(s.running.is_some(), "re-asks");
+        s.input(Input::Enter)?;
+        assert!(s.log.iter().any(|l| l == "3 setback dimensions; 1 side of the lot has none"), "{:?}", s.log);
+        let lengths: Vec<i64> = summary(&s, site)?.iter().map(|d| d.0).collect();
+        assert_eq!(lengths, [2000, 3000, 3000]);
+        s.start("autodim")?;
+        s.input(Input::Keyword("Off".into()))?;
+        assert!(dims(&s, site)?.is_empty());
         Ok(())
     }
 }
