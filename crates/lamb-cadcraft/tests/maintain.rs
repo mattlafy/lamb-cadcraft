@@ -95,7 +95,7 @@ fn link_observer_maintains_links() -> R {
     assert_eq!(
         s.observers.len(),
         17,
-        "install is idempotent: flatten-Z, corner, link, tag follow, opening note, sweep, assembly edit, repeat parameter, assembly, sheet freeze, view scale, bubble, viewport title, title block, annotation, layer hatch, then hole observer"
+        "install is idempotent: flatten-Z, corner, link, tag follow, opening note, sweep, assembly edit, repeat parameter, assembly, sheet freeze, view scale, bubble, title block, annotation, viewport title, layer hatch, then hole observer"
     );
     install_link_maintenance(&mut s);
 
