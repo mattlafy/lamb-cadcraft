@@ -437,7 +437,7 @@ mod tests {
     fn saved_polyline(dxf: &str) -> Res<(Vec<(i32, String)>, std::ops::Range<usize>)> {
         let lines: Vec<&str> = dxf.lines().collect();
         let mut groups = Vec::new();
-        for pair in lines.chunks_exact(2) {
+        for pair in lines.as_chunks::<2>().0 {
             groups.push((pair[0].trim().parse::<i32>()?, pair[1].to_owned()));
         }
         let starts: Vec<usize> = groups.iter().enumerate().filter(|(_, g)| g.0 == 0).map(|(i, _)| i).collect();
