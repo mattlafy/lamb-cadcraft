@@ -577,11 +577,12 @@ fn outside_loops(sides: &WallSides) -> Vec<Vec<Point2>> {
     outlines.chain(open.filter(|(f, area)| polygon_area_signed(f) * area > 0.0).map(|(f, _)| f)).collect()
 }
 
-/// The building's outline in global X and Y, as a site plan shows it: the [`outside_loops`] of the
+/// The building's outlines and marked courtyards in global X and Y, as a site plan shows them, whose own
+/// coordinates those are: the [`outside_loops`] of the
 /// level whose floor is nearest 0, the higher on a tie, among those with a placed plan whose walls
 /// close, from the first such plan in document order. Empty with no closed walls. `known` holds the
 /// sides already worked out.
-fn site_outline(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Result<Vec<Item>, String> {
+pub(crate) fn site_loops(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Result<Vec<Vec<Point2>>, String> {
     let doc = dp.document();
     let mut levels: Vec<_> = doc.levels.iter().collect();
     levels.sort_by(|a, b| {
@@ -603,15 +604,20 @@ fn site_outline(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Result<Vec<It
                 }
             };
             let Some(view) = dp.view(plan.id).filter(|_| !sides.outlines.is_empty()) else { continue };
-            let mut out = Vec::new();
-            for f in outside_loops(sides) {
-                let at = f.iter().map(|&p| plan_local_to_global_xy(&view, p).map(|q| self::v(q.x, q.y))).collect::<Result<Vec<_>, _>>()?;
-                out.extend(at.iter().zip(at.iter().cycle().skip(1)).filter(|(a, b)| !near(**a, **b)).map(|(a, b)| Item::Outline(*a, *b)));
-            }
-            return Ok(out);
+            return outside_loops(sides).iter().map(|f| f.iter().map(|&p| plan_local_to_global_xy(&view, p)).collect()).collect();
         }
     }
     Ok(Vec::new())
+}
+
+/// The [`site_loops`] as a site plan's annotation draws them.
+fn site_outline(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Result<Vec<Item>, String> {
+    let mut out = Vec::new();
+    for f in site_loops(dp, known)? {
+        let at: Vec<Vec3> = f.iter().map(|q| v(q.x, q.y)).collect();
+        out.extend(at.iter().zip(at.iter().cycle().skip(1)).filter(|(a, b)| !near(**a, **b)).map(|(a, b)| Item::Outline(*a, *b)));
+    }
+    Ok(out)
 }
 
 /// What view `id` wants, in write order: a plan its cut symbols, opening marks and room tags, a vertical view

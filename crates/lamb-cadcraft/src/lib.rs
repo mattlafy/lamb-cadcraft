@@ -67,6 +67,7 @@ mod legend;
 mod levellinecmd;
 mod linkcmds;
 mod longtable;
+pub mod lot;
 pub mod maintain;
 mod makeview;
 mod newviews;

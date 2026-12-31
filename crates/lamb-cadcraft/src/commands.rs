@@ -1096,7 +1096,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .interactive(crate::walltypes::walltypes_machine),
         CommandSpec::new("floorareas", "Floor Areas", crate::floorareas::floorareas)
             .alias(&["farea"])
-            .params("{layout?, at?} → {layout, handle, rows: [{level, plan, gross_m2, inside_m2}], notMeasured, message}")
+            .params("{layout?, at?} → {layout, handle, rows: [{level, plan, gross_m2, inside_m2}], notMeasured, lot: {plan, area_m2, footprint_m2, coverage} | null, message}")
             .menu(MENU_NOTES)
             .also(ALSO_INSERT_SCHEDULES)
             .interactive(crate::floorareas::floorareas_machine),
