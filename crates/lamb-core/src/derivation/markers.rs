@@ -725,11 +725,12 @@ impl ToLocal<'_> {
     }
 }
 
-/// A placed view's cut plane in global 3D; `None` for a floating or detail view.
+/// The plane a placed view slices the 3D with, in global 3D; `None` for a floating or detail view, and
+/// for a ceiling plan, which shows none of it.
 pub(super) fn cut_plane_for_view<'a>(doc: &'a impl ProjectRead, view: ViewRef<'a>) -> Result<Option<(HalfSpace, ToLocal<'a>)>, String> {
     match view.kind {
         ViewKind::Plan => {
-            let Some(d) = plan_cut_elevation(&view) else { return Ok(None) };
+            let Some(d) = plan_cut_elevation(&view).filter(|_| !view.ceiling) else { return Ok(None) };
             Ok(Some((HalfSpace { n: Point3 { x: 0.0, y: 0.0, z: 1.0 }, d }, ToLocal::Plan(view))))
         }
         ViewKind::Vertical => {

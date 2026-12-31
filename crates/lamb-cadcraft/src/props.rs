@@ -1,9 +1,10 @@
 //! The LAMB group of the Properties palette (TS `PropertiesPanel.tsx`'s Role select, `CutSummary`,
 //! `SeenSummary`): a Role row whose choices run SETROLE, and for one plan polyline in a placed plan
-//! view whose resolved role is cut or seen, where its height comes from at the stepped segment —
-//! each such source row offering `Go to <view>` choices (EDITVIEW) for the placed vertical views
-//! whose linked lines supply it. One ellipse or spline whose resolved role reaches 3D (cut, seen,
-//! datum) gets a read-only `3D` row saying it is not supported (§6: flagged, never silently ignored).
+//! view (no ceiling plan: its lines have no height) whose resolved role is cut or seen, where its
+//! height comes from at the stepped segment — each such source row offering `Go to <view>` choices
+//! (EDITVIEW) for the placed vertical views whose linked lines supply it. One ellipse or spline whose
+//! resolved role reaches 3D (cut, seen, datum) gets a read-only `3D` row saying it is not supported (§6:
+//! flagged, never silently ignored).
 //! One selected layout viewport gets a View row instead, whose choices run VPVIEW.
 //! The desktop app maps [`LambGroup`] onto the UI's generic property-group slot.
 
@@ -197,6 +198,7 @@ pub fn property_group(d: &Drawing, sel: &[Handle], segment: usize) -> Option<Lam
         && let Some(view) = dp.view(e.view_id)
         && view.kind == ViewKind::Plan
         && view.placement.is_some()
+        && !view.ceiling
         && !poly.segments.is_empty()
     {
         let n = poly.segments.len();

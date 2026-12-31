@@ -90,10 +90,10 @@ fn view_mismatch_issues(dp: &DrawingProject<'_>) -> Result<Vec<Issue>> {
 }
 
 /// One issue per plan polyline whose linked lines disagree on its height, leaving out a polyline
-/// `listed` already holds a same-point conflict for.
+/// `listed` already holds a same-point conflict for and the lines of a ceiling plan.
 fn polyline_conflicts(dp: &DrawingProject<'_>, listed: &[Issue]) -> Result<Vec<Issue>> {
     let mut found = Vec::new();
-    for view in dp.views().filter(|v| v.kind == ViewKind::Plan && v.placement.is_some()) {
+    for view in dp.views().filter(|v| v.kind == ViewKind::Plan && v.placement.is_some() && !v.ceiling) {
         for entity in dp.entities(view.id).filter(|e| dp.role_of(e) == LineRole::Cut) {
             let same_point = format!("conflicted_extent:{}:", entity.id);
             if listed.iter().any(|i| i.id.starts_with(&same_point)) {
@@ -408,6 +408,22 @@ mod tests {
             assert_eq!(g["entityIds"], json!(i.entity_ids.iter().map(|e| e.0).collect::<Vec<_>>()));
             assert_eq!(g["note"], json!(i.note));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_conflict_in_a_ceiling_plan_is_not_listed() -> R {
+        let _g = crate::overlays::underlay::tests::lock();
+        let (mut s, a, b) = two_plans()?;
+        let mut left = issues(&s)?;
+        assert!(left.iter().any(|i| i.view_id == b));
+        left.retain(|i| i.view_id == a);
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d)?;
+        doc.ceiling_plans.push(crate::schema::CeilingPlanRecord { view: b, entity_id: Id(1), segment_index: 0 });
+        write_document(d, &doc)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(issues(&s)?, left);
         Ok(())
     }
 
