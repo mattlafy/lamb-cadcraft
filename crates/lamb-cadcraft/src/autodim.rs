@@ -2094,6 +2094,7 @@ pub(crate) mod tests {
         assert!(e.contains("Site Plan has no lot") && e.contains("draw the lot as one closed polyline"), "{e}");
 
         // The interactive form, on the opened site plan: 9 × 12 m round the 4 × 3 m room, its north side an arc.
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
         s.execute("layer.new", &json!({ "name": "LOT", "current": true }))?;
         let v = |x: i32, y: i32, bulge: f64| json!({ "p": [x, y], "bulge": bulge });
         let lot = [v(-2000, -3000, 0.0), v(7000, -3000, 0.0), v(7000, 9000, 0.25), v(-2000, 9000, 0.0)];

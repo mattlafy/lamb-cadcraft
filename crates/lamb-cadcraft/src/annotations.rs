@@ -4337,6 +4337,7 @@ pub(crate) mod tests {
         let (mut s, plan) = crate::schedule::tests::project()?;
         walled(&mut s, 0.0, 0.0, 9600.0, 7200.0)?;
         let site = site_plan(&mut s)?;
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
         crate::schedule::tests::layer(&mut s, "LOT")?;
         let lot = crate::bom::tests::new_handle(&mut s, "pline", json!({ "vertices": lot, "closed": true }))?;
         Ok((s, plan, site, lot))
