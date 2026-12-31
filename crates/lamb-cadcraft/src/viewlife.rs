@@ -14,11 +14,12 @@
 //!   and rotation, no scale), or a cut line clicked in a placed plan plus a base point's elevation.
 //!   A site plan placed is an ordinary view from then on, unplaced again or not; it hosts no cut line.
 //! - `unplaceview {viewId?}`: back to floating, dropping every link with an end on one of the
-//!   view's entities. Returns `{droppedLinks}`.
+//!   view's entities. Returns `{droppedLinks}`. A ceiling plan ([`crate::ceilingplan`]) is an ordinary
+//!   plan from then on.
 //! - `level {mode:"create", name, floorElevationMm, order?}` | `{mode:"rename", levelId, name}` |
-//!   `{mode:"elevation", levelId, floorElevationMm}`: moving a level moves every placed plan on it,
-//!   each keeping its own cut height above the floor. LEVEL begun in a floating plan places it
-//!   first ([`place_floating_plan`]); in a site plan it refuses ([`SITE_LEVEL`], LAMB T840), as do
+//!   `{mode:"elevation", levelId, floorElevationMm}`: moving a level moves every placed plan on it
+//!   but a ceiling plan, each keeping its own cut height above the floor. LEVEL begun in a floating
+//!   plan places it first ([`place_floating_plan`]); in a site plan it refuses ([`SITE_LEVEL`], LAMB T840), as do
 //!   `rename` and `elevation` without a `levelId`. Forms that name their level work from anywhere.
 //! - [`place_floating_plan`] (LAMB T507): a floating plan placed on the first level by `order`
 //!   (`Level 1` at 0 created when there is none) at that floor plus the default cut height, identity
@@ -178,6 +179,7 @@ pub(crate) fn placeview(s: &mut Session, p: &Value) -> Result<Value> {
     };
     doc.views[idx] = new_view;
     doc.site_plans.retain(|v| *v != id);
+    doc.ceiling_plans.retain(|c| c.view != id);
     write_document(s.doc_mut()?, &doc).map_err(other)?;
     Ok(Value::Null)
 }
@@ -217,6 +219,7 @@ pub(crate) fn unplaceview(s: &mut Session, p: &Value) -> Result<Value> {
         AnyView::Detail(v) => v.placement = None,
     }
     let entities: Vec<Id> = s.doc()?.block(&view_block_name(id)).map(|b| b.entities.iter().map(|e| Id(e.handle.0)).collect()).unwrap_or_default();
+    doc.ceiling_plans.retain(|c| c.view != id);
     let before = doc.links.len();
     doc.links.retain(|l| !entities.contains(&l.a.entity_id) && !entities.contains(&l.b.entity_id));
     let dropped = before - doc.links.len();
@@ -276,9 +279,12 @@ pub(crate) fn level(s: &mut Session, p: &Value) -> Result<Value> {
             let old_floor = doc.levels.iter().find(|l| l.id == id).ok_or_else(|| no_level(p))?.floor_elevation.value;
             let mut first_plan = None;
             let mut moved = 0usize;
+            // A ceiling plan stands at its ceiling's line, which a level does not move.
+            let ceilings: Vec<Id> = doc.ceiling_plans.iter().map(|c| c.view).collect();
             for v in &mut doc.views {
                 if let AnyView::Plan(PlanView { id: view_id, placement: Some(Placement::Plan { level_id, cut_elevation, .. }), .. }) = v
                     && *level_id == id
+                    && !ceilings.contains(view_id)
                 {
                     // Each plan keeps its own cut height above the floor.
                     *cut_elevation = new_floor + (*cut_elevation - old_floor);

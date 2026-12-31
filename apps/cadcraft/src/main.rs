@@ -1299,6 +1299,7 @@ mod tests {
                     "newplan",
                     "newoffsetplan",
                     "newplanline",
+                    "newceilingplan",
                     "newsectionline",
                     "newelevationline",
                     "newoffsetsection",

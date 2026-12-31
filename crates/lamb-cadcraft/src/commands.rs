@@ -75,6 +75,8 @@
 //! - `gridname {viewId?, entityId, segmentIndex, name}` / `{grid, name}` (`gn`, LAMB ▸ Levels & Cuts
 //!   ▸ Grid Name): names one building grid, and every bubble on every view and sheet reads it; `""`
 //!   returns it to automatic naming — see [`crate::gridname`].
+//! - `newceilingplan {viewId?, at, name?}` (`ncp`, LAMB ▸ New View ▸ New Ceiling Plan): a ceiling plan
+//!   at the height of the level line at `at` in a placed section or elevation — see [`crate::ceilingplan`].
 //! - `heightmark {viewId?, at, kind?, remove?}` (`hmark`, LAMB ▸ Levels & Cuts ▸ Height or Slope Mark):
 //!   marks the height of a point on a section's or elevation's line, or the line's slope — see
 //!   [`crate::heightmarks`].
@@ -966,6 +968,12 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_NEW_VIEW)
             .also(ALSO_INSERT_VIEWS)
             .interactive(newviews::newplanline_machine),
+        CommandSpec::new("newceilingplan", "New Ceiling Plan", crate::ceilingplan::newceilingplan)
+            .alias(&["ncp"])
+            .params("{viewId?, at:{x,y}, name?} → {viewId, levelId}")
+            .menu(MENU_NEW_VIEW)
+            .also(ALSO_INSERT_VIEWS)
+            .interactive(crate::ceilingplan::newceilingplan_machine),
         CommandSpec::new("newsectionline", "New Section Line", newsectionline)
             .alias(&["nsl"])
             .params("{name, hostViewId, cutFrom:{x,y}, cutTo:{x,y}, inferLines?}")
@@ -1420,6 +1428,7 @@ mod tests {
                     "newplan",
                     "newoffsetplan",
                     "newplanline",
+                    "newceilingplan",
                     "newsectionline",
                     "newelevationline",
                     "newoffsetsection",
