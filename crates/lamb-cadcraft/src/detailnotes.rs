@@ -10,7 +10,12 @@
 //! layer's description, or its name when the description is empty; the note of a detail's
 //! only line is the material alone, and an undrawn cavity's `25 cavity`. A repeat whose first
 //! member is on a layer's own CAD layer with its middle inside that layer's thickness adds its pitch to that layer's note (`140 STUD @ 406`, LAMB T863);
-//! any other reads `<material> @ <pitch>`, the material its first member's layer. Corner details get none.
+//! any other reads `<material> @ <pitch>`, the material its first member's layer.
+//!
+//! A corner, jamb, head, sill or end detail (LAMB T865) is noted along its reference's face arm, the one that
+//! ends at the anchor ([`crate::assembly::face_arm_layers`]); the return arm repeats the layers and gets no notes.
+//! Each layer with closed outlines that has no note yet gets one, its material alone, from the middle of
+//! its outline nearest the arm's free end. Where the arm's bands cannot be read, only the members are noted.
 //!
 //! Layout beside a level or sloping reference, in the detail's frame ([`detail_frame`]): the label
 //! end `E` is whichever reference end has the larger x (ties: larger y), `M` the reference's midpoint. Notes are sorted by offset `m`
@@ -18,25 +23,30 @@
 //! `y₀ = m₀`, `yᵢ = max(mᵢ, yᵢ₋₁ + 1.5h)`. A leader runs `M + into·m` → `E + s·along·gap/2 +
 //! into·y` → `E + s·along·gap + into·y`, `s` pointing away from `M`; its note is left-aligned at
 //! the leader's end + `(0.3h, −0.5h)`. Beside an upright reference the notes stand one under the other
-//! right of the detail ([`beside_upright`], LAMB T863). `h` is half the cut-symbol text height and `gap` the
+//! right of the detail ([`beside_upright`], LAMB T863). A corner detail's notes stand past the arm's free end
+//! instead of the label end, reading up to their leaders where that is the left one, and its leaders start a
+//! quarter of the way along the arm from there ([`past_the_end`]); beside an upright arm they are centred on
+//! that point. `h` is half the cut-symbol text height and `gap` the
 //! cut-arrow length, both sized for the paper like every generated annotation
 //! ([`crate::annotations::k`]).
 
 use cadcraft_doc::Drawing;
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
+use cadcraft_fonts::text_width;
 use lamb_core::derivation::assembly::{DetailFrame, detail_frame};
 use lamb_core::geometry::Point2;
+use lamb_core::geometry::polyline::polyline_bbox;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::Id;
 use serde_json::{Value, json};
 
-use crate::annotations::{CUT_ARROW_MM, CUT_TEXT_MM, k};
-use crate::assembly::{DetailLayer, detail_layers, detail_lines};
+use crate::annotations::{CUT_ARROW_MM, CUT_TEXT_MM, k, text_font};
+use crate::assembly::{DetailLayer, detail_layers, detail_lines, face_arm_layers, is_outline};
 use crate::commands::{bad, edited_view, id_value, other};
 use crate::convert::to_polyline;
-use crate::detailref::detail_reference;
-use crate::repeats::detail_repeats;
-use crate::schema::{read_document, write_document};
+use crate::detailref::{CornerArm, DetailRef, detail_reference};
+use crate::repeats::{detail_repeats, repeat_members};
+use crate::schema::{read_document, view_block_name, write_document};
 
 /// One generated note in the detail's local coordinates: its leader polyline (from the layer to
 /// the note), the note's left-aligned insertion point, its text and height.
@@ -68,36 +78,110 @@ fn centroid(e: &cadcraft_doc::Entity) -> Option<Point2> {
     Some(Point2 { x: pts.iter().map(|p| p.x).sum::<f64>() / n, y: pts.iter().map(|p| p.y).sum::<f64>() / n })
 }
 
-/// The notes beside the upright reference `from`–`to`, lowest first, given each note's offset and text
-/// (`rows`, in offset order) and the offsets of the detail's bands (`bands`). The column stands `gap` right of
-/// the rightmost of the reference and the bands. Its rows are 1.5 `h` apart, centred on the reference's
-/// midpoint, the layer nearest the column lowest, so that the level leaders, each from its layer's middle
+/// A note still to be placed: how far into the wall what it names lies, its text, and the member its
+/// leader starts from; without one the leader starts on the layer's line.
+struct Row {
+    offset: f64,
+    text: String,
+    member: Option<Member>,
+}
+
+/// A member of a corner detail: its middle, how far along the reference that is, and its right edge.
+#[derive(Clone, Copy)]
+struct Member {
+    middle: Point2,
+    along: f64,
+    right: f64,
+}
+
+/// How far `p` is along the frame's line and into the wall.
+fn within(f: &DetailFrame, p: Point2) -> (f64, f64) {
+    let (dx, dy) = (p.x - f.origin.x, p.y - f.origin.y);
+    (dx * f.along.x + dy * f.along.y, dx * f.into.x + dy * f.into.y)
+}
+
+fn member(e: &cadcraft_doc::Entity, f: &DetailFrame) -> Option<Member> {
+    let middle = centroid(e)?;
+    let right = polyline_bbox(&to_polyline(e).ok()?.polyline).max_x;
+    Some(Member { middle, along: within(f, middle).0, right })
+}
+
+/// The frame of a corner reference's face arm whose bands name no wall side: the side its return is on.
+fn toward_return(r: &DetailRef, c: CornerArm) -> DetailFrame {
+    let len = (r.to.x - r.from.x).hypot(r.to.y - r.from.y);
+    let along = Point2 { x: (r.to.x - r.from.x) / len, y: (r.to.y - r.from.y) / len };
+    let left = Point2 { x: -along.y, y: along.x };
+    let on_left = (c.end.x - r.to.x) * left.x + (c.end.y - r.to.y) * left.y >= 0.0;
+    DetailFrame { origin: r.from, along, into: if on_left { left } else { Point2 { x: along.y, y: -along.x } } }
+}
+
+/// A row for each layer of `detail` with closed outlines, none in a repeat, that is not in `noted`: the
+/// layer's material, from its outline nearest the start of `f`.
+fn member_rows(d: &Drawing, detail: Id, f: &DetailFrame, noted: &[String]) -> Vec<Row> {
+    let repeated = repeat_members(d, detail).unwrap_or_default();
+    let mut nearest: Vec<(&str, Member)> = Vec::new();
+    for e in d.block(&view_block_name(detail)).into_iter().flat_map(|b| b.entities.iter()) {
+        let layer = e.common.layer.as_str();
+        if repeated.contains(&e.handle) || noted.iter().any(|n| n.eq_ignore_ascii_case(layer)) || !is_outline(e) {
+            continue;
+        }
+        let Some(m) = member(e, f) else { continue };
+        match nearest.iter_mut().find(|(l, _)| l.eq_ignore_ascii_case(layer)) {
+            Some((_, old)) if m.along < old.along => *old = m,
+            Some(_) => {}
+            None => nearest.push((layer, m)),
+        }
+    }
+    nearest.into_iter().map(|(layer, m)| Row { offset: within(f, m.middle).1, text: material(d, layer), member: Some(m) }).collect()
+}
+
+/// The notes beside the upright reference `from`–`to`, lowest first, given `rows` in offset order and
+/// the offsets of the detail's bands (`bands`). The column stands `gap` right of
+/// the rightmost of the reference, the bands and the noted members. Its rows are 1.5 `h` apart, centred on the
+/// height `centre`, the layer nearest the column lowest, so that the level leaders, each from its layer's middle
 /// at the row's height, never cross. A row off the end of its layer's line has a leader of two segments
 /// from that end. Two such leaders below the detail would cross, so at most one row stands there, half
-/// a row's height down: a column too tall for that moves up.
+/// a row's height down: a column too tall for that moves up. Members stand by the anchor, `to`, so their
+/// rows are at that end of the column, in the order their leaders reach it.
 fn beside_upright(
     (from, to): (Point2, Point2),
     f: &DetailFrame,
+    centre: f64,
     bands: impl Iterator<Item = f64>,
-    mut rows: Vec<(f64, String)>,
+    rows: Vec<Row>,
     (h, gap): (f64, f64),
 ) -> Vec<Note> {
     let (bottom, top) = if from.y <= to.y { (from, to) } else { (to, from) };
-    let right = std::iter::once(0.0).chain(bands).flat_map(|o| [add(bottom, f.into, o).x, add(top, f.into, o).x]).fold(f64::NEG_INFINITY, f64::max);
+    let right = std::iter::once(0.0)
+        .chain(bands)
+        .flat_map(|o| [add(bottom, f.into, o).x, add(top, f.into, o).x])
+        .chain(rows.iter().filter_map(|r| r.member.map(|m| m.right)))
+        .fold(f64::NEG_INFINITY, f64::max);
     let column = right + gap;
+    let (mut members, mut rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|r| r.member.is_some());
     if f.into.x > 0.0 {
         rows.reverse();
     }
     let step = 1.5 * h;
-    let centred = (bottom.y + top.y - step * rows.len().saturating_sub(1) as f64) / 2.0;
-    let highest_foot = rows.iter().map(|(m, _)| add(bottom, f.into, *m).y).fold(f64::NEG_INFINITY, f64::max);
+    let highest_foot = rows.iter().map(|r| add(bottom, f.into, r.offset).y).fold(f64::NEG_INFINITY, f64::max);
+    let rise = |r: &Row| r.member.map_or(0.0, |m| (m.middle.y - centre) / (column - gap / 2.0 - m.middle.x));
+    members.sort_by(|a, b| rise(a).total_cmp(&rise(b)));
+    if to.y > from.y {
+        rows.append(&mut members);
+    } else {
+        members.append(&mut rows);
+        rows = members;
+    }
+    let centred = centre - step * rows.len().saturating_sub(1) as f64 / 2.0;
     let lowest = centred.max(highest_foot - step / 2.0);
     let mut out = Vec::new();
-    for (i, (m, text)) in rows.into_iter().enumerate() {
+    for (i, Row { offset, text, member }) in rows.into_iter().enumerate() {
         let y = lowest + step * i as f64;
-        let (foot, head) = (add(bottom, f.into, m), add(top, f.into, m));
+        let (foot, head) = (add(bottom, f.into, offset), add(top, f.into, offset));
         let (elbow, end) = (Point2 { x: column - gap / 2.0, y }, Point2 { x: column, y });
-        let leader = if y < foot.y - TOLERANCE.coincidence_mm {
+        let leader = if let Some(m) = member {
+            vec![m.middle, elbow, end]
+        } else if y < foot.y - TOLERANCE.coincidence_mm {
             vec![foot, elbow, end]
         } else if y > head.y + TOLERANCE.coincidence_mm {
             vec![head, elbow, end]
@@ -109,58 +193,95 @@ fn beside_upright(
     out
 }
 
-/// The notes of edge detail `detail` at 1:`scale`, in offset order, or lowest first beside an
-/// upright reference; none for a corner detail, a detail without a reference or bands, or one whose wall side is ambiguous.
-pub fn notes(d: &Drawing, detail: Id, scale: f64) -> Vec<Note> {
-    let Ok(Some(r)) = detail_reference(d, detail) else { return Vec::new() };
-    if r.corner.is_some() {
-        return Vec::new();
-    }
-    let Ok(lines) = detail_lines(d, detail, &r.handles()) else { return Vec::new() };
-    let Ok(f) = detail_frame((r.from, r.to), &lines) else { return Vec::new() };
-    let Ok(layers) = detail_layers(d, detail) else { return Vec::new() };
-    let mut rows: Vec<(f64, String)> = layers.iter().map(|l| (l.offset + l.thickness / 2.0, l.text(&material(d, &l.layer)))).collect();
-    let mut own = Vec::new();
-    for rep in detail_repeats(d, detail).unwrap_or_default() {
-        let Some(e) = rep.members.first().and_then(|h| d.entity(*h)) else { continue };
-        let Some(c) = centroid(e) else { continue };
-        let off = (c.x - f.origin.x) * f.into.x + (c.y - f.origin.y) * f.into.y;
-        let pitch = format!(" @ {:.0}", rep.pitch.x.hypot(rep.pitch.y));
-        let tol = TOLERANCE.coincidence_mm;
-        let holds = |l: &DetailLayer| l.layer.eq_ignore_ascii_case(&e.common.layer) && (l.offset - tol..=l.offset + l.thickness + tol).contains(&off);
-        match layers.iter().position(holds).and_then(|i| rows.get_mut(i)) {
-            Some((_, text)) if text.ends_with(&pitch) => {}
-            Some((_, text)) => text.push_str(&pitch),
-            None => own.push((off, format!("{}{pitch}", material(d, &e.common.layer)))),
-        }
-    }
-    rows.append(&mut own);
-    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let (h, gap) = (0.5 * CUT_TEXT_MM * k(scale), CUT_ARROW_MM * k(scale));
-    if f.along.y.abs() > f.along.x.abs() {
-        return beside_upright((r.from, r.to), &f, layers.iter().flat_map(|l| [l.offset, l.offset + l.thickness]), rows, (h, gap));
-    }
-    let e_end = if r.to.x > r.from.x || (r.to.x == r.from.x && r.to.y > r.from.y) { r.to } else { r.from };
-    let mid = Point2 { x: (r.from.x + r.to.x) / 2.0, y: (r.from.y + r.to.y) / 2.0 };
-    let s = if (e_end.x - mid.x) * f.along.x + (e_end.y - mid.y) * f.along.y >= 0.0 { 1.0 } else { -1.0 };
+/// The notes past the reference's end `end`, `away` pointing out of the detail there, given `rows` in offset
+/// order. A layer's leader starts beside `station`, a point of the reference. A member's starts at the member and, from
+/// beyond `station`, passes there between the leaders of the layers either side of it, so none cross.
+/// Left of the detail a note ends at its leader, right of it it starts there.
+fn past_the_end(d: &Drawing, f: &DetailFrame, station: Point2, (end, away): (Point2, Point2), rows: Vec<Row>, (h, gap): (f64, f64)) -> Vec<Note> {
+    let font = text_font(d);
+    let layers: Vec<f64> = rows.iter().filter(|r| r.member.is_none()).map(|r| r.offset).collect();
     let mut out = Vec::new();
-    let mut prev: Option<f64> = None;
-    for (m, text) in rows {
-        let y = prev.map_or(m, |p| m.max(p + 1.5 * h));
-        prev = Some(y);
-        let end = add(add(e_end, f.along, s * gap), f.into, y);
-        let leader = vec![add(mid, f.into, m), add(add(e_end, f.along, s * gap / 2.0), f.into, y), end];
-        out.push(Note { leader, at: Point2 { x: end.x + 0.3 * h, y: end.y - 0.5 * h }, text, height: h });
+    let (mut row, mut passed): (Option<f64>, Option<f64>) = (None, None);
+    for Row { offset: m, text, member } in rows {
+        let y = row.map_or(m, |p| m.max(p + 1.5 * h));
+        row = Some(y);
+        let through = match passed {
+            Some(p) if member.is_some() && m - p < 0.25 * h => layers.iter().find(|l| **l > p).map_or(p + 0.5 * h, |l| (p + l) / 2.0),
+            _ => m,
+        };
+        passed = Some(through);
+        let mut leader: Vec<Point2> = member.iter().map(|o| o.middle).collect();
+        if member.is_none_or(|o| o.along > within(f, station).0) {
+            leader.push(add(station, f.into, through));
+        }
+        let tip = add(add(end, away, gap), f.into, y);
+        leader.extend([add(add(end, away, gap / 2.0), f.into, y), tip]);
+        let x = if away.x < 0.0 { tip.x - 0.3 * h - text_width(&font, &text, h, 1.0) } else { tip.x + 0.3 * h };
+        out.push(Note { leader, at: Point2 { x, y: tip.y - 0.5 * h }, text, height: h });
     }
     out
 }
 
-/// Whether `view` is a detail with a linear (face) reference; else the refusal.
+/// The notes of `detail` at 1:`scale`, in offset order, or lowest first beside an upright
+/// reference; none for a detail without a reference. An edge detail without bands or whose wall side is
+/// ambiguous has none either, a corner detail then only its members'.
+pub fn notes(d: &Drawing, detail: Id, scale: f64) -> Vec<Note> {
+    let Ok(Some(r)) = detail_reference(d, detail) else { return Vec::new() };
+    let (f, layers) = match r.corner {
+        Some(c) => face_arm_layers(d, detail).unwrap_or_else(|_| (toward_return(&r, c), Vec::new())),
+        None => {
+            let Ok(lines) = detail_lines(d, detail, &r.handles()) else { return Vec::new() };
+            let Ok(f) = detail_frame((r.from, r.to), &lines) else { return Vec::new() };
+            let Ok(layers) = detail_layers(d, detail) else { return Vec::new() };
+            (f, layers)
+        }
+    };
+    let mut rows: Vec<Row> =
+        layers.iter().map(|l| Row { offset: l.offset + l.thickness / 2.0, text: l.text(&material(d, &l.layer)), member: None }).collect();
+    let mut noted: Vec<String> = layers.iter().map(|l| l.layer.clone()).collect();
+    let mut own = Vec::new();
+    for rep in detail_repeats(d, detail).unwrap_or_default() {
+        let Some(e) = rep.members.first().and_then(|h| d.entity(*h)) else { continue };
+        let Some(c) = centroid(e) else { continue };
+        let off = within(&f, c).1;
+        let pitch = format!(" @ {:.0}", rep.pitch.x.hypot(rep.pitch.y));
+        let tol = TOLERANCE.coincidence_mm;
+        let holds = |l: &DetailLayer| l.layer.eq_ignore_ascii_case(&e.common.layer) && (l.offset - tol..=l.offset + l.thickness + tol).contains(&off);
+        match layers.iter().position(holds).and_then(|i| rows.get_mut(i)) {
+            Some(row) if row.text.ends_with(&pitch) => {}
+            Some(row) => row.text.push_str(&pitch),
+            None => {
+                let from = r.corner.and_then(|_| member(e, &f));
+                own.push(Row { offset: off, text: format!("{}{pitch}", material(d, &e.common.layer)), member: from });
+                noted.push(e.common.layer.clone());
+            }
+        }
+    }
+    rows.append(&mut own);
+    if r.corner.is_some() {
+        rows.extend(member_rows(d, detail, &f, &noted));
+    }
+    // At one offset a layer comes before its members, and the member farther from the notes last.
+    let along = |r: &Row| r.member.map_or(f64::NEG_INFINITY, |m| m.along);
+    rows.sort_by(|a, b| a.offset.total_cmp(&b.offset).then_with(|| along(a).total_cmp(&along(b))));
+
+    let (h, gap) = (0.5 * CUT_TEXT_MM * k(scale), CUT_ARROW_MM * k(scale));
+    // Leaders start halfway along an edge detail's reference; a quarter of the way from an arm's free end.
+    let part = if r.corner.is_some() { 0.25 } else { 0.5 };
+    let station = Point2 { x: r.from.x + (r.to.x - r.from.x) * part, y: r.from.y + (r.to.y - r.from.y) * part };
+    if f.along.y.abs() > f.along.x.abs() {
+        return beside_upright((r.from, r.to), &f, station.y, layers.iter().flat_map(|l| [l.offset, l.offset + l.thickness]), rows, (h, gap));
+    }
+    let forward = r.corner.is_none() && (r.to.x > r.from.x || (r.to.x == r.from.x && r.to.y > r.from.y));
+    let (end, s) = if forward { (r.to, 1.0) } else { (r.from, -1.0) };
+    past_the_end(d, &f, station, (end, Point2 { x: f.along.x * s, y: f.along.y * s }), rows, (h, gap))
+}
+
+/// Whether `view` is a detail with a reference, a face or a corner; else the refusal.
 fn check_detail(d: &Drawing, view: Id) -> std::result::Result<(), String> {
     const REFUSE: &str = "Not a detail with a face reference";
     match detail_reference(d, view) {
-        Ok(Some(r)) if r.corner.is_none() => Ok(()),
+        Ok(Some(_)) => Ok(()),
         _ => Err(REFUSE.to_owned()),
     }
 }
@@ -253,9 +374,8 @@ pub(crate) fn detailnotes_machine(_s: &Session) -> Result<Box<dyn Interactive>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{annotation_block_name, view_block_name};
+    use crate::schema::annotation_block_name;
     use cadcraft_doc::{EntityKind, HAlign, Handle, Space};
-    use cadcraft_fonts::text_width;
     use std::collections::HashSet;
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -359,7 +479,7 @@ mod tests {
 
     /// No two notes' boxes meet, and no leader crosses or touches another note's.
     fn assert_clear(d: &Drawing, notes: &[Note]) {
-        let font = crate::annotations::text_font(d);
+        let font = text_font(d);
         let boxed = |n: &Note| (n.at.x, n.at.y, n.at.x + text_width(&font, &n.text, n.height, 1.0), n.at.y + n.height);
         let side = |a: Point2, b: Point2, p: Point2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
         for (i, a) in notes.iter().enumerate() {
@@ -543,22 +663,165 @@ mod tests {
         s.undo()?;
         assert_eq!(block(&s, d)?.0.len(), 3);
 
-        // A plan and a corner detail refuse, with no undo step.
+        // A plan and a detail without a reference refuse, with no undo step.
         let plan = Id(s.execute("newplan", &json!({ "name": "Ground" }))?["viewId"].as_u64().ok_or("no id")?);
-        let cd = Id(s.execute("newdetail", &json!({ "name": "CD" }))?["viewId"].as_u64().ok_or("no id")?);
-        s.execute("editview", &json!({ "viewId": cd.0 }))?;
-        s.execute("layer.current", &json!({ "name": "0" }))?;
-        let before = all_handles(&s)?;
-        s.execute("pline", &json!({ "vertices": [[-1000, 0], [0, 0], [0, 200]] }))?;
-        let c = all_handles(&s)?.into_iter().find(|h| !before.contains(h)).ok_or("no corner")?;
-        s.execute("detailref", &json!({ "handle": format!("{:X}", c.0), "kind": "exterior_face" }))?;
+        let bare = Id(s.execute("newdetail", &json!({ "name": "Bare" }))?["viewId"].as_u64().ok_or("no id")?);
         let n = undo_len(&s)?;
-        for v in [plan, cd] {
+        for v in [plan, bare] {
             let e = s.execute("detailnotes", &json!({ "viewId": v.0 })).err().ok_or("accepted")?;
             assert!(e.to_string().contains("Not a detail with a face reference"), "{e}");
         }
         assert_eq!(undo_len(&s)?, n);
-        assert!(s.doc()?.block(&view_block_name(cd)).is_some());
+        Ok(())
+    }
+
+    fn arm_from_the_left(t: f64, m: f64) -> [f64; 2] {
+        [-t, m]
+    }
+    fn arm_from_below(t: f64, m: f64) -> [f64; 2] {
+        [m, -t]
+    }
+
+    /// An edited detail whose corner reference has a face arm `arm` long, ending at the origin, and a
+    /// return arm `across` long; `place` takes the distance from the anchor along the face arm.
+    fn anchored(arm: f64, across: f64, place: Place) -> T<(Session, Id)> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        crate::maintain::install(&mut s);
+        let d = Id(s.execute("newdetail", &json!({ "name": "Corner" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": d.0 }))?;
+        let before = all_handles(&s)?;
+        s.execute("pline", &json!({ "vertices": [place(arm, 0.0), place(0.0, 0.0), place(0.0, across)] }))?;
+        let r = all_handles(&s)?.into_iter().find(|h| !before.contains(h)).ok_or("no reference")?;
+        s.execute("detailref", &json!({ "handle": format!("{:X}", r.0), "kind": "exterior_face" }))?;
+        for l in ["GYP", "STUD", "OSB", "POST"] {
+            s.execute("layer.new", &json!({ "name": l }))?;
+        }
+        Ok((s, d))
+    }
+
+    /// A closed `t0`..`t1` × `m0`..`m1` outline on `layer`.
+    fn outline(s: &mut Session, layer: &str, (t0, t1): (f64, f64), (m0, m1): (f64, f64), place: Place) -> R {
+        s.execute("layer.current", &json!({ "name": layer }))?;
+        s.execute("pline", &json!({ "vertices": [place(t0, m0), place(t1, m0), place(t1, m1), place(t0, m1)], "closed": true }))?;
+        Ok(())
+    }
+
+    /// Three layers whose lines turn the corner, and two posts, the nearer one's middle 221 from the anchor.
+    fn cornered(place: Place) -> T<(Session, Id)> {
+        let (mut s, d) = anchored(1000.0, 1000.0, place)?;
+        for (layer, m) in [("GYP", 13.0), ("STUD", 153.0), ("OSB", 164.0)] {
+            s.execute("layer.current", &json!({ "name": layer }))?;
+            s.execute("pline", &json!({ "vertices": [place(1000.0, m), place(m, m), place(m, 1000.0)] }))?;
+        }
+        outline(&mut s, "POST", (164.0, 202.0), (13.0, 153.0), place)?;
+        outline(&mut s, "POST", (202.0, 240.0), (13.0, 153.0), place)?;
+        Ok((s, d))
+    }
+
+    fn texts(got: &[Note]) -> Vec<&str> {
+        got.iter().map(|n| n.text.as_str()).collect()
+    }
+
+    /// At 1:10 a note is 25 high, the rows 37.5 apart and the column 120 from the detail.
+    #[test]
+    fn a_corner_details_notes_stand_past_the_free_end_of_its_face_arm() -> R {
+        for (place, side) in [(arm_from_the_left as Place, -1.0), (level as Place, 1.0)] {
+            let (s, d) = cornered(place)?;
+            assert_eq!(detail_layers(s.doc()?, d).err().as_deref(), Some("corner detail"));
+            let got = notes(s.doc()?, d, 10.0);
+            assert_clear(s.doc()?, &got);
+            assert_eq!(texts(&got), ["13 GYP", "140 STUD", "POST", "11 OSB"]);
+            for (n, y) in got.iter().zip([6.5, 83.0, 120.5, 158.5]) {
+                let mut want = vec![[side * 750.0, y], [side * 1060.0, y], [side * 1120.0, y]];
+                if n.text == "POST" {
+                    // Past the start of the other leaders, halfway between STUD's and OSB's.
+                    want = vec![[side * 221.0, 83.0], [side * 750.0, 120.75], [side * 1060.0, y], [side * 1120.0, y]];
+                }
+                assert_near(&n.leader, &want);
+                // The text starts at its leader on the right, and ends at it on the left.
+                let width = if side < 0.0 { text_width(&text_font(s.doc()?), &n.text, 25.0, 1.0) } else { 0.0 };
+                assert_near(&[n.at], &[[side * 1127.5 - width, y - 12.5]]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_upright_face_arms_notes_stand_beside_its_free_end() -> R {
+        // The anchor above: the post's row is the highest.
+        let (s, d) = cornered(arm_from_below)?;
+        let got = notes(s.doc()?, d, 10.0);
+        assert_clear(s.doc()?, &got);
+        assert_eq!(texts(&got), ["11 OSB", "140 STUD", "13 GYP", "POST"]);
+        for (n, (x, y)) in got.iter().zip([(158.5, -806.25), (83.0, -768.75), (6.5, -731.25)]) {
+            assert_near(&n.leader, &[[x, y], [284.0, y]]);
+        }
+        assert_near(&got[3].leader, &[[83.0, -221.0], [224.0, -693.75], [284.0, -693.75]]);
+
+        // The anchor below: it is the lowest.
+        let (s, d) = cornered(wall_on_the_right)?;
+        let got = notes(s.doc()?, d, 10.0);
+        assert_clear(s.doc()?, &got);
+        assert_eq!(texts(&got), ["POST", "11 OSB", "140 STUD", "13 GYP"]);
+        assert_near(&got[0].leader, &[[83.0, 221.0], [224.0, 693.75], [284.0, 693.75]]);
+        assert_near(&got[1].leader, &[[158.5, 731.25], [284.0, 731.25]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_jamb_details_layers_are_noted_and_only_its_members_when_its_bands_tie() -> R {
+        let place: Place = arm_from_the_left;
+        let (mut s, d) = anchored(400.0, 200.0, place)?;
+        for (layer, m) in [("GYP", 13.0), ("STUD", 153.0), ("OSB", 164.0)] {
+            s.execute("layer.current", &json!({ "name": layer }))?;
+            line(&mut s, place(400.0, m), place(0.0, m))?;
+        }
+        outline(&mut s, "STUD", (0.0, 38.0), (13.0, 153.0), place)?;
+        let r = s.execute("detailnotes", &json!({}))?;
+        assert_eq!(r["notes"], 3, "the stud's layer is noted already: {r}");
+        assert_eq!(block(&s, d)?.0.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["13 GYP", "140 STUD", "11 OSB"]);
+        assert_eq!(detail_layers(s.doc()?, d).err().as_deref(), Some("corner detail"));
+
+        let (mut s, d) = anchored(400.0, 200.0, place)?;
+        s.execute("layer.current", &json!({ "name": "GYP" }))?;
+        for m in [-100.0, 100.0] {
+            line(&mut s, place(400.0, m), place(0.0, m))?;
+        }
+        outline(&mut s, "STUD", (0.0, 38.0), (20.0, 80.0), place)?;
+        let got = notes(s.doc()?, d, 10.0);
+        assert_eq!(texts(&got), ["STUD"]);
+        assert_near(&got[0].leader, &[[-19.0, 50.0], [-300.0, 50.0], [-460.0, 50.0], [-520.0, 50.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_corner_details_notes_fit_the_viewport_detailsheets_gives_it_and_change_no_schedule() -> R {
+        let (mut s, plan) = crate::assembly::tests::room("exterior_face", true)?;
+        let cd = crate::assembly::tests::corner_detail(&mut s, plan, "exterior_face", false, (0.0, 0.0))?;
+        crate::maintain::install(&mut s);
+        s.execute("editview", &json!({ "viewId": cd.0 }))?;
+        s.execute("layer.new", &json!({ "name": "POST" }))?;
+        outline(&mut s, "POST", (0.0, 38.0), (0.0, 200.0), arm_from_the_left)?;
+        let schedules = |s: &Session| -> T<_> { Ok((crate::walltypes::wall_type_rows(s.doc()?), crate::bom::bom_rows(s.doc()?))) };
+        let before = schedules(&s)?;
+        assert!(!before.0.is_empty() && !before.1.is_empty());
+        assert_eq!(s.execute("detailnotes", &json!({}))?["notes"], 2);
+        assert_eq!(schedules(&s)?, before);
+
+        let out = s.execute("detailsheets", &json!({}))?;
+        let sheet = &out["sheets"][0];
+        let i = sheet["detailIds"].as_array().and_then(|ids| ids.iter().position(|v| *v == json!(cd.0))).ok_or("not on the sheet")?;
+        let hex = sheet["viewports"][i].as_str().ok_or("no viewport")?;
+        let e = s.doc()?.entity(Handle(u64::from_str_radix(hex, 16)?)).ok_or("no viewport entity")?;
+        let EntityKind::Viewport(vp) = &e.kind else { return Err("not a viewport".into()) };
+        let (half_h, c) = (vp.view_height / 2.0, vp.view_center);
+        let half_w = half_h * vp.width / vp.height;
+        let shown = s.doc()?.extents(&Space::Block(annotation_block_name(cd)));
+        assert!(shown.min.x < -1000.0, "the notes are drawn past the free end: {shown:?}");
+        assert!(shown.min.x >= c.x - half_w && shown.max.x <= c.x + half_w, "{shown:?} in {half_w} each way of {c:?}");
+        assert!(shown.min.y >= c.y - half_h && shown.max.y <= c.y + half_h, "{shown:?} in {half_h} each way of {c:?}");
         Ok(())
     }
 

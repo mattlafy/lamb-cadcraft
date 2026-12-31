@@ -468,6 +468,36 @@ pub fn detail_layers(d: &Drawing, detail: Id) -> Result<Vec<DetailLayer>, String
     Ok(band_layers(edge_bands(d, detail, &r, (r.from, r.to), &lines)?.0, sheets))
 }
 
+/// Whether `e` draws a closed outline: one that is closed, or ends where it starts.
+pub(crate) fn is_outline(e: &Entity) -> bool {
+    let Ok(poly) = to_polyline(e).map(|c| c.polyline) else { return false };
+    let near = |p: Point2| (p.x - poly.start.x).hypot(p.y - poly.start.y) <= TOLERANCE.coincidence_mm;
+    let ends_at_start = poly.segments.len() > 1 && poly.segments.last().is_some_and(|s| near(s.to));
+    poly.closed || ends_at_start
+}
+
+/// The build-up along the face arm (`from → to`) of the corner detail `detail` and the arm's frame (LAMB
+/// T865), read as [`detail_layers`] reads an edge detail's, with the bends of an open polyline taken
+/// apart: a layer's line may turn the corner. Closed outlines are members, not bands. No reference,
+/// no bands or an ambiguous wall side is an error.
+pub(crate) fn face_arm_layers(d: &Drawing, detail: Id) -> Result<(DetailFrame, Vec<DetailLayer>), String> {
+    let r = detail_reference(d, detail)?.ok_or("detail has no reference line")?;
+    let block = d.block(&view_block_name(detail)).ok_or("detail has no block")?;
+    let (reference, repeated) = (r.handles(), repeat_members(d, detail)?);
+    let open: Vec<cadcraft_doc::Handle> = block
+        .entities
+        .iter()
+        .filter(|e| !reference.contains(&e.handle) && !repeated.contains(&e.handle) && !is_outline(e))
+        .map(|e| e.handle)
+        .collect();
+    let lines = member_segments(d, detail, &open);
+    let frame = detail_frame((r.from, r.to), &lines)?;
+    let sizes = read_document(d).map_err(|e| e.to_string())?.stock_sizes;
+    let sheets = |layer: &str, gaps: &[DetailLayer]| are_sheets(stocksize::size_of(&sizes, layer), gaps);
+    let arm = DetailRef { corner: None, ..r };
+    Ok((frame, band_layers(edge_bands(d, detail, &arm, (r.from, r.to), &lines)?.0, sheets)))
+}
+
 /// The thickest that equal neighbouring gaps on a layer with no stock size may be and still be
 /// boards, mm (LAMB T847).
 const MAX_BOARD_MM: f64 = 30.0;
