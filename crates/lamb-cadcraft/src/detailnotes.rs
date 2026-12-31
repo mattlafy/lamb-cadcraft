@@ -1,34 +1,37 @@
 //! DETAILNOTES (LAMB T689): an edge detail's generated layer notes, one per layer of its build-up, a
-//! layer met twice noted twice ([`crate::assembly::detail_layers`]), and one per repeat ([`crate::repeats::detail_repeats`]),
-//! each with a two-segment leader from the layer to a column of notes past one end of the
-//! reference line. `detailnotes {viewId?, off?}` (`dnote`) adds the detail to, or removes it from,
+//! layer met twice noted twice ([`crate::assembly::detail_layers`]), and one per repeat ([`crate::repeats::detail_repeats`])
+//! of a material that has none there, each with a leader from the layer to a column of notes.
+//! `detailnotes {viewId?, off?}` (`dnote`) adds the detail to, or removes it from,
 //! the document's `detail_note_views`; [`crate::annotations`] writes each listed detail's [`notes`]
 //! into its annotation block, so they follow the bands after every command and plot wherever the
 //! detail does. Off by default: a drafter who writes their own notes is not given a second set.
 //!
 //! A layer's note reads `<thickness> <material>` (`13 Gypsum board`), the material being the CAD
 //! layer's description, or its name when the description is empty; the note of a detail's
-//! only line is the material alone, and an undrawn cavity's `25 cavity`. A repeat reads `<material> @ <pitch>`, the material its
-//! first member's layer. Corner details get none.
+//! only line is the material alone, and an undrawn cavity's `25 cavity`. A repeat whose first
+//! member is on a layer's own CAD layer with its middle inside that layer's thickness adds its pitch to that layer's note (`140 STUD @ 406`, LAMB T863);
+//! any other reads `<material> @ <pitch>`, the material its first member's layer. Corner details get none.
 //!
-//! Layout, in the detail's frame ([`detail_frame`]): the label end `E` is whichever reference end
-//! has the larger x (ties: larger y), `M` the reference's midpoint. Notes are sorted by offset `m`
+//! Layout beside a level or sloping reference, in the detail's frame ([`detail_frame`]): the label
+//! end `E` is whichever reference end has the larger x (ties: larger y), `M` the reference's midpoint. Notes are sorted by offset `m`
 //! (a layer's mid-offset, a repeat's first member's centroid on `into`) and stacked at rows
 //! `y₀ = m₀`, `yᵢ = max(mᵢ, yᵢ₋₁ + 1.5h)`. A leader runs `M + into·m` → `E + s·along·gap/2 +
 //! into·y` → `E + s·along·gap + into·y`, `s` pointing away from `M`; its note is left-aligned at
-//! the leader's end + `(0.3h, −0.5h)`. `h` is half the cut-symbol text height and `gap` the
+//! the leader's end + `(0.3h, −0.5h)`. Beside an upright reference the notes stand one under the other
+//! right of the detail ([`beside_upright`], LAMB T863). `h` is half the cut-symbol text height and `gap` the
 //! cut-arrow length, both sized for the paper like every generated annotation
 //! ([`crate::annotations::k`]).
 
 use cadcraft_doc::Drawing;
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
-use lamb_core::derivation::assembly::detail_frame;
+use lamb_core::derivation::assembly::{DetailFrame, detail_frame};
 use lamb_core::geometry::Point2;
+use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::model::Id;
 use serde_json::{Value, json};
 
 use crate::annotations::{CUT_ARROW_MM, CUT_TEXT_MM, k};
-use crate::assembly::{detail_layers, detail_lines};
+use crate::assembly::{DetailLayer, detail_layers, detail_lines};
 use crate::commands::{bad, edited_view, id_value, other};
 use crate::convert::to_polyline;
 use crate::detailref::detail_reference;
@@ -65,8 +68,49 @@ fn centroid(e: &cadcraft_doc::Entity) -> Option<Point2> {
     Some(Point2 { x: pts.iter().map(|p| p.x).sum::<f64>() / n, y: pts.iter().map(|p| p.y).sum::<f64>() / n })
 }
 
-/// The notes of edge detail `detail` at 1:`scale`, in offset order; none for a corner detail, a
-/// detail without a reference or bands, or one whose wall side is ambiguous.
+/// The notes beside the upright reference `from`–`to`, lowest first, given each note's offset and text
+/// (`rows`, in offset order) and the offsets of the detail's bands (`bands`). The column stands `gap` right of
+/// the rightmost of the reference and the bands. Its rows are 1.5 `h` apart, centred on the reference's
+/// midpoint, the layer nearest the column lowest, so that the level leaders, each from its layer's middle
+/// at the row's height, never cross. A row off the end of its layer's line has a leader of two segments
+/// from that end. Two such leaders below the detail would cross, so at most one row stands there, half
+/// a row's height down: a column too tall for that moves up.
+fn beside_upright(
+    (from, to): (Point2, Point2),
+    f: &DetailFrame,
+    bands: impl Iterator<Item = f64>,
+    mut rows: Vec<(f64, String)>,
+    (h, gap): (f64, f64),
+) -> Vec<Note> {
+    let (bottom, top) = if from.y <= to.y { (from, to) } else { (to, from) };
+    let right = std::iter::once(0.0).chain(bands).flat_map(|o| [add(bottom, f.into, o).x, add(top, f.into, o).x]).fold(f64::NEG_INFINITY, f64::max);
+    let column = right + gap;
+    if f.into.x > 0.0 {
+        rows.reverse();
+    }
+    let step = 1.5 * h;
+    let centred = (bottom.y + top.y - step * rows.len().saturating_sub(1) as f64) / 2.0;
+    let highest_foot = rows.iter().map(|(m, _)| add(bottom, f.into, *m).y).fold(f64::NEG_INFINITY, f64::max);
+    let lowest = centred.max(highest_foot - step / 2.0);
+    let mut out = Vec::new();
+    for (i, (m, text)) in rows.into_iter().enumerate() {
+        let y = lowest + step * i as f64;
+        let (foot, head) = (add(bottom, f.into, m), add(top, f.into, m));
+        let (elbow, end) = (Point2 { x: column - gap / 2.0, y }, Point2 { x: column, y });
+        let leader = if y < foot.y - TOLERANCE.coincidence_mm {
+            vec![foot, elbow, end]
+        } else if y > head.y + TOLERANCE.coincidence_mm {
+            vec![head, elbow, end]
+        } else {
+            vec![Point2 { x: foot.x + (head.x - foot.x) * (y - foot.y) / (head.y - foot.y), y }, end]
+        };
+        out.push(Note { leader, at: Point2 { x: end.x + 0.3 * h, y: end.y - 0.5 * h }, text, height: h });
+    }
+    out
+}
+
+/// The notes of edge detail `detail` at 1:`scale`, in offset order, or lowest first beside an
+/// upright reference; none for a corner detail, a detail without a reference or bands, or one whose wall side is ambiguous.
 pub fn notes(d: &Drawing, detail: Id, scale: f64) -> Vec<Note> {
     let Ok(Some(r)) = detail_reference(d, detail) else { return Vec::new() };
     if r.corner.is_some() {
@@ -76,16 +120,27 @@ pub fn notes(d: &Drawing, detail: Id, scale: f64) -> Vec<Note> {
     let Ok(f) = detail_frame((r.from, r.to), &lines) else { return Vec::new() };
     let Ok(layers) = detail_layers(d, detail) else { return Vec::new() };
     let mut rows: Vec<(f64, String)> = layers.iter().map(|l| (l.offset + l.thickness / 2.0, l.text(&material(d, &l.layer)))).collect();
+    let mut own = Vec::new();
     for rep in detail_repeats(d, detail).unwrap_or_default() {
         let Some(e) = rep.members.first().and_then(|h| d.entity(*h)) else { continue };
         let Some(c) = centroid(e) else { continue };
         let off = (c.x - f.origin.x) * f.into.x + (c.y - f.origin.y) * f.into.y;
-        let pitch = rep.pitch.x.hypot(rep.pitch.y);
-        rows.push((off, format!("{} @ {pitch:.0}", material(d, &e.common.layer))));
+        let pitch = format!(" @ {:.0}", rep.pitch.x.hypot(rep.pitch.y));
+        let tol = TOLERANCE.coincidence_mm;
+        let holds = |l: &DetailLayer| l.layer.eq_ignore_ascii_case(&e.common.layer) && (l.offset - tol..=l.offset + l.thickness + tol).contains(&off);
+        match layers.iter().position(holds).and_then(|i| rows.get_mut(i)) {
+            Some((_, text)) if text.ends_with(&pitch) => {}
+            Some((_, text)) => text.push_str(&pitch),
+            None => own.push((off, format!("{}{pitch}", material(d, &e.common.layer)))),
+        }
     }
+    rows.append(&mut own);
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let (h, gap) = (0.5 * CUT_TEXT_MM * k(scale), CUT_ARROW_MM * k(scale));
+    if f.along.y.abs() > f.along.x.abs() {
+        return beside_upright((r.from, r.to), &f, layers.iter().flat_map(|l| [l.offset, l.offset + l.thickness]), rows, (h, gap));
+    }
     let e_end = if r.to.x > r.from.x || (r.to.x == r.from.x && r.to.y > r.from.y) { r.to } else { r.from };
     let mid = Point2 { x: (r.from.x + r.to.x) / 2.0, y: (r.from.y + r.to.y) / 2.0 };
     let s = if (e_end.x - mid.x) * f.along.x + (e_end.y - mid.y) * f.along.y >= 0.0 { 1.0 } else { -1.0 };
@@ -199,7 +254,8 @@ pub(crate) fn detailnotes_machine(_s: &Session) -> Result<Box<dyn Interactive>> 
 mod tests {
     use super::*;
     use crate::schema::{annotation_block_name, view_block_name};
-    use cadcraft_doc::{EntityKind, HAlign, Handle};
+    use cadcraft_doc::{EntityKind, HAlign, Handle, Space};
+    use cadcraft_fonts::text_width;
     use std::collections::HashSet;
 
     type R = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -238,15 +294,179 @@ mod tests {
             line(&mut s, [0.0, b], [1000.0, b])?;
         }
         s.doc_mut()?.layers.iter_mut().find(|l| l.name == "GYP").ok_or("no GYP")?.description = "Gypsum board".into();
-        s.execute("layer.current", &json!({ "name": "STUD" }))?;
-        let before = all_handles(&s)?;
-        s.execute("pline", &json!({ "vertices": [[100, 13], [138, 13], [138, 153], [100, 153]], "closed": true }))?;
-        let stud = all_handles(&s)?.into_iter().find(|h| !before.contains(h)).ok_or("no stud")?;
-        let before = all_handles(&s)?;
-        s.execute("dimaligned", &json!({ "p1": [100, -50], "p2": [506, -50], "at": [300, -300] }))?;
-        let pitch = all_handles(&s)?.into_iter().find(|h| !before.contains(h)).ok_or("no dimension")?;
-        s.execute("repeat", &json!({ "dimension": format!("{:X}", pitch.0), "handles": [format!("{:X}", stud.0)] }))?;
+        repeat(&mut s, "STUD", (13.0, 153.0), level)?;
         Ok((s, d))
+    }
+
+    /// Where the point `t` along the reference and `m` into the wall is drawn.
+    type Place = fn(f64, f64) -> [f64; 2];
+
+    fn level(t: f64, m: f64) -> [f64; 2] {
+        [t, m]
+    }
+    fn wall_on_the_right(t: f64, m: f64) -> [f64; 2] {
+        [m, t]
+    }
+    fn wall_on_the_left(t: f64, m: f64) -> [f64; 2] {
+        [-m, t]
+    }
+
+    /// A 38 thick member on the existing layer `layer`, from 100 along the reference and `a`..`b` into the
+    /// wall of the edited detail, repeated at 406.
+    fn repeat(s: &mut Session, layer: &str, (a, b): (f64, f64), place: Place) -> R {
+        s.execute("layer.current", &json!({ "name": layer }))?;
+        let before = all_handles(s)?;
+        let vertices = [place(100.0, a), place(138.0, a), place(138.0, b), place(100.0, b)];
+        s.execute("pline", &json!({ "vertices": vertices, "closed": true }))?;
+        let member = all_handles(s)?.into_iter().find(|h| !before.contains(h)).ok_or("no member")?;
+        let before = all_handles(s)?;
+        s.execute("dimaligned", &json!({ "p1": place(100.0, -50.0), "p2": place(506.0, -50.0), "at": place(300.0, -300.0) }))?;
+        let pitch = all_handles(s)?.into_iter().find(|h| !before.contains(h)).ok_or("no dimension")?;
+        s.execute("repeat", &json!({ "dimension": format!("{:X}", pitch.0), "handles": [format!("{:X}", member.0)] }))?;
+        Ok(())
+    }
+
+    const THREE: &[(&str, f64)] = &[("GYP", 13.0), ("STUD", 140.0), ("OSB", 11.0)];
+
+    /// An edited edge detail with a `length` long reference from the origin on layer 0, and `layers`
+    /// (name, thickness) from it into the wall, each with a line at both its faces.
+    fn walled(layers: &[(&str, f64)], length: f64, place: Place) -> T<(Session, Id)> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        crate::maintain::install(&mut s);
+        let d = Id(s.execute("newdetail", &json!({ "name": "Wall" }))?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": d.0 }))?;
+        let r = line(&mut s, place(0.0, 0.0), place(length, 0.0))?;
+        s.execute("detailref", &json!({ "handle": format!("{:X}", r.0), "kind": "interior_face" }))?;
+        let mut m = 0.0;
+        for (layer, thickness) in layers {
+            if !s.doc()?.layers.iter().any(|l| l.name == *layer) {
+                s.execute("layer.new", &json!({ "name": layer }))?;
+            }
+            s.execute("layer.current", &json!({ "name": layer }))?;
+            line(&mut s, place(0.0, m), place(length, m))?;
+            m += thickness;
+            line(&mut s, place(0.0, m), place(length, m))?;
+        }
+        Ok((s, d))
+    }
+
+    fn assert_near(got: &[Point2], want: &[[f64; 2]]) {
+        assert_eq!(got.len(), want.len(), "{got:?} is not {want:?}");
+        assert!(got.iter().zip(want).all(|(p, w)| (p.x - w[0]).abs() < 1e-9 && (p.y - w[1]).abs() < 1e-9), "{got:?} is not {want:?}");
+    }
+
+    /// No two notes' boxes meet, and no leader crosses or touches another note's.
+    fn assert_clear(d: &Drawing, notes: &[Note]) {
+        let font = crate::annotations::text_font(d);
+        let boxed = |n: &Note| (n.at.x, n.at.y, n.at.x + text_width(&font, &n.text, n.height, 1.0), n.at.y + n.height);
+        let side = |a: Point2, b: Point2, p: Point2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        for (i, a) in notes.iter().enumerate() {
+            for b in &notes[i + 1..] {
+                let (p, q) = (boxed(a), boxed(b));
+                assert!(p.2 <= q.0 || q.2 <= p.0 || p.3 <= q.1 || q.3 <= p.1, "{a:?} is printed over {b:?}");
+                for v in a.leader.windows(2) {
+                    for w in b.leader.windows(2) {
+                        let apart = side(v[0], v[1], w[0]) * side(v[0], v[1], w[1]) > 0.0 || side(w[0], w[1], v[0]) * side(w[0], w[1], v[1]) > 0.0;
+                        assert!(apart, "{a:?} crosses {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// At 1:10 a note is 25 high, the rows 37.5 apart and the column 120 from the detail.
+    #[test]
+    fn beside_an_upright_detail_the_notes_stand_one_under_the_other_on_its_right() -> R {
+        let (s, d) = walled(THREE, 1000.0, wall_on_the_right)?;
+        let got = notes(s.doc()?, d, 10.0);
+        assert_clear(s.doc()?, &got);
+        assert_eq!(got.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["11 OSB", "140 STUD", "13 GYP"]);
+        for (n, (x, y)) in got.iter().zip([(158.5, 462.5), (83.0, 500.0), (6.5, 537.5)]) {
+            assert_near(&n.leader, &[[x, y], [284.0, y]]);
+            assert_near(&[n.at], &[[291.5, y - 12.5]]);
+            assert_eq!(n.height, 25.0);
+        }
+
+        // The wall on the other side: the column still stands on the right, now 120 from the reference.
+        let (s, d) = walled(THREE, 1000.0, wall_on_the_left)?;
+        let got = notes(s.doc()?, d, 10.0);
+        assert_clear(s.doc()?, &got);
+        assert_eq!(got.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["13 GYP", "140 STUD", "11 OSB"]);
+        for (n, (x, y)) in got.iter().zip([(-6.5, 462.5), (-83.0, 500.0), (-158.5, 537.5)]) {
+            assert_near(&n.leader, &[[x, y], [120.0, y]]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_column_taller_than_the_upright_detail_starts_its_outer_leaders_at_the_lines_ends() -> R {
+        let (s, d) = walled(THREE, 60.0, wall_on_the_right)?;
+        let got = notes(s.doc()?, d, 10.0);
+        assert_clear(s.doc()?, &got);
+        assert_eq!(got.len(), 3);
+        assert_near(&got[0].leader, &[[158.5, 0.0], [224.0, -7.5], [284.0, -7.5]]);
+        assert_near(&got[1].leader, &[[83.0, 30.0], [284.0, 30.0]]);
+        assert_near(&got[2].leader, &[[6.5, 60.0], [224.0, 67.5], [284.0, 67.5]]);
+
+        // Five notes beside a line 20 long: one row below it, the rest from its foot up.
+        let five = [("SIDING", 19.0), ("OSB", 11.0), ("STUD", 140.0), ("GYP", 13.0), ("TILE", 20.0)];
+        for place in [wall_on_the_right as Place, wall_on_the_left] {
+            let (s, d) = walled(&five, 20.0, place)?;
+            let got = notes(s.doc()?, d, 10.0);
+            assert_clear(s.doc()?, &got);
+            let rows: Vec<f64> = got.iter().filter_map(|n| n.leader.last()).map(|p| p.y).collect();
+            assert_eq!(rows, [-18.75, 18.75, 56.25, 93.75, 131.25]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_upright_details_notes_fit_in_its_viewport() -> R {
+        let (mut s, d) = walled(THREE, 1000.0, wall_on_the_left)?;
+        s.execute("detailnotes", &json!({}))?;
+        let out = s.execute("newsheet", &json!({ "name": "A501", "viewIds": [d.0] }))?;
+        let hex = out["viewports"][0].as_str().ok_or("no viewport")?;
+        let e = s.doc()?.entity(Handle(u64::from_str_radix(hex, 16)?)).ok_or("no viewport entity")?;
+        let EntityKind::Viewport(vp) = &e.kind else { return Err("not a viewport".into()) };
+        let (half_h, c) = (vp.view_height / 2.0, vp.view_center);
+        let half_w = half_h * vp.width / vp.height;
+        let shown = s.doc()?.extents(&Space::Block(annotation_block_name(d)));
+        assert!(shown.max.x > 0.0, "the notes are drawn on the right: {shown:?}");
+        assert!(shown.min.x >= c.x - half_w && shown.max.x <= c.x + half_w, "{shown:?} in {half_w} each way of {c:?}");
+        assert!(shown.min.y >= c.y - half_h && shown.max.y <= c.y + half_h, "{shown:?} in {half_h} each way of {c:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_level_detail_keeps_its_notes_past_the_references_end() -> R {
+        let (s, d) = walled(THREE, 1000.0, level)?;
+        let got = notes(s.doc()?, d, 10.0);
+        assert_eq!(got.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["13 GYP", "140 STUD", "11 OSB"]);
+        for (n, m) in got.iter().zip([6.5, 83.0, 158.5]) {
+            assert_near(&n.leader, &[[500.0, m], [1060.0, m], [1120.0, m]]);
+            assert_near(&[n.at], &[[1127.5, m - 12.5]]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_joins_the_note_of_the_layer_it_stands_in_or_keeps_its_own() -> R {
+        // Blocking on a layer the build-up lacks, and a stud outside the stud layer.
+        let (mut s, d) = walled(THREE, 1000.0, level)?;
+        repeat(&mut s, "STUD", (13.0, 153.0), level)?;
+        s.execute("layer.new", &json!({ "name": "BLOCKING" }))?;
+        repeat(&mut s, "BLOCKING", (113.0, 153.0), level)?;
+        repeat(&mut s, "STUD", (164.0, 202.0), level)?;
+        let texts = |s: &Session, d: Id| -> T<Vec<String>> { Ok(notes(s.doc()?, d, 10.0).into_iter().map(|n| n.text).collect()) };
+        assert_eq!(texts(&s, d)?, ["13 GYP", "140 STUD @ 406", "BLOCKING @ 406", "11 OSB", "STUD @ 406"]);
+
+        // Two rows of studs, only the farther one repeated; standing up, it is the lowest note.
+        let (mut s, d) = walled(&[("STUD", 89.0), ("GYP", 13.0), ("STUD", 89.0)], 1000.0, wall_on_the_right)?;
+        repeat(&mut s, "STUD", (102.0, 191.0), wall_on_the_right)?;
+        assert_eq!(texts(&s, d)?, ["89 STUD @ 406", "13 GYP", "89 STUD"]);
+        Ok(())
     }
 
     /// The annotation block's labels (text, insert, height) and lines.
@@ -268,22 +488,22 @@ mod tests {
     }
 
     #[test]
-    fn notes_label_each_layer_and_the_repeat_in_offset_order() -> R {
+    fn notes_label_each_layer_in_offset_order_the_studs_with_their_pitch() -> R {
         let (mut s, d) = detail()?;
         assert!(block(&s, d)?.0.is_empty(), "off by default");
         let r = s.execute("detailnotes", &json!({}))?;
-        assert_eq!(r["notes"], 4);
-        assert_eq!(r["message"], "4 notes on 2x6 wall.");
+        assert_eq!(r["notes"], 3);
+        assert_eq!(r["message"], "3 notes on 2x6 wall.");
         let (labels, lines) = block(&s, d)?;
         let texts: Vec<&str> = labels.iter().map(|l| l.0.as_str()).collect();
-        assert_eq!(texts, ["13 Gypsum board", "140 STUD", "STUD @ 406", "11 OSB"]);
+        assert_eq!(texts, ["13 Gypsum board", "140 STUD @ 406", "11 OSB"]);
         let h = labels[0].2;
         assert!(labels.windows(2).all(|w| w[1].1.y - w[0].1.y >= 1.5 * h - 1e-9), "{labels:?}");
         // Two leader segments per note, the first starting on the layer's mid-offset at the
         // reference's midpoint, the note past the right end.
-        assert_eq!(lines.len(), 8);
+        assert_eq!(lines.len(), 6);
         let starts: Vec<f64> = lines.iter().step_by(2).map(|(a, _)| a.y).collect();
-        assert_eq!(starts, [6.5, 83.0, 83.0, 158.5]);
+        assert_eq!(starts, [6.5, 83.0, 158.5]);
         assert!(lines.iter().step_by(2).all(|(a, _)| a.x == 500.0));
         assert!(labels.iter().all(|l| l.1.x > 1000.0));
         // A rerun changes nothing and records no undo step.
@@ -321,7 +541,7 @@ mod tests {
         assert!(block(&s, d)?.0.is_empty() && block(&s, d)?.1.is_empty());
         assert_eq!(undo_len(&s)?, n + 1);
         s.undo()?;
-        assert_eq!(block(&s, d)?.0.len(), 4);
+        assert_eq!(block(&s, d)?.0.len(), 3);
 
         // A plan and a corner detail refuse, with no undo step.
         let plan = Id(s.execute("newplan", &json!({ "name": "Ground" }))?["viewId"].as_u64().ok_or("no id")?);
