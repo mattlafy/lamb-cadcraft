@@ -3761,7 +3761,7 @@ pub(crate) mod tests {
     /// The walls a ceiling plan shows, as [`outline_of`] gives them, sorted.
     fn walls_over(s: &Session, ceiling: Id) -> T<Vec<([i64; 4], f64)>> {
         let mut loops = loops_of(items(s, ceiling)?.into_iter().filter(|i| matches!(i, Item::Outline(..))).collect())?;
-        loops.sort_by(|a, b| a.0.cmp(&b.0));
+        loops.sort_by_key(|a| a.0);
         Ok(loops)
     }
 
