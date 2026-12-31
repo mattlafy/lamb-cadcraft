@@ -47,6 +47,12 @@ impl Turned {
         self.half.x * self.axis.dot(d).abs() + self.half.y * self.axis.perp().dot(d).abs()
     }
 
+    /// The box's corners, in order round it.
+    pub(crate) fn corners(&self) -> [Vec2; 4] {
+        let (x, y) = (self.axis * self.half.x, self.axis.perp() * self.half.y);
+        [self.middle - x - y, self.middle + x - y, self.middle + x + y, self.middle - x + y]
+    }
+
     fn bounds(&self) -> Bounds2 {
         let r = Vec2::new(self.reach(Vec2::X), self.reach(Vec2::new(0.0, 1.0)));
         Bounds2::new(self.middle - r, self.middle + r)

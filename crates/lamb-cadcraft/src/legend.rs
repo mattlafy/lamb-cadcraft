@@ -162,6 +162,7 @@ fn shifted(i: &Item, dx: f64, dy: f64) -> Item {
         Item::Narrow(at, s, h, factor) => Item::Narrow(m(at), s.clone(), *h, *factor),
         Item::Label(at, s, h) => Item::Label(m(at), s.clone(), *h),
         Item::Dim(a, b, r, l, sc, n) => Item::Dim(m(a), m(b), *r, m(l), *sc, n.as_ref().map(m)),
+        Item::ShortDim(a, b, r, l, sc, n, arrow) => Item::ShortDim(m(a), m(b), *r, m(l), *sc, n.as_ref().map(m), *arrow),
         Item::Circle(c, r) => Item::Circle(m(c), *r),
         Item::GridCircle(c, r) => Item::GridCircle(m(c), *r),
     }

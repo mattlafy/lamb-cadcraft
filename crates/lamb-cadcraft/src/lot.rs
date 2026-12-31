@@ -7,9 +7,13 @@
 //!
 //! The footprint is the area inside those outlines, the outer wall faces of one level without roof
 //! overhangs: several buildings add up and a courtyard marked outside comes off.
+//!
+//! [`setbacks`] measures how far the building stands from each straight side of the lot, for AUTODIM on a
+//! site plan (LAMB T868).
 
 use cadcraft_doc::{Drawing, Entity, EntityKind};
 use lamb_core::geometry::fillet::resolve_virtual_polyline;
+use lamb_core::geometry::point::{add2, cross2, dist2, dot2, normalize2, scale2, sub2};
 use lamb_core::geometry::polyline::{closest_point_on_segment, point_at_param, resolved_segments};
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::triangulate::{point_in_loop, polygon_area_signed};
@@ -123,7 +127,7 @@ fn area_mm2(p: &Polyline2) -> f64 {
 }
 
 /// Closed `p` as points, no arc further from its chords than the coincidence tolerance.
-fn sampled(p: &Polyline2) -> Vec<Point2> {
+pub(crate) fn sampled(p: &Polyline2) -> Vec<Point2> {
     let mut out = Vec::new();
     for s in resolved_segments(p) {
         out.push(s.from);
@@ -152,7 +156,7 @@ fn sides(l: &[Point2]) -> impl Iterator<Item = (Point2, Point2)> + '_ {
 }
 
 /// Whether all of loop `inner` is inside loop `outer` or on it.
-fn holds(outer: &[Point2], inner: &[Point2]) -> bool {
+pub(crate) fn holds(outer: &[Point2], inner: &[Point2]) -> bool {
     let within = |p: Point2| {
         point_in_loop(outer, p)
             || sides(outer).any(|(from, to)| {
@@ -164,7 +168,7 @@ fn holds(outer: &[Point2], inner: &[Point2]) -> bool {
 }
 
 /// Whether segments `a`–`b` and `c`–`d` pass through each other; touching is not crossing.
-fn cross(a: Point2, b: Point2, c: Point2, d: Point2) -> bool {
+pub(crate) fn cross(a: Point2, b: Point2, c: Point2, d: Point2) -> bool {
     let off = |from: Point2, to: Point2, p: Point2| {
         let (dx, dy) = (to.x - from.x, to.y - from.y);
         let len = dx.hypot(dy);
@@ -172,6 +176,122 @@ fn cross(a: Point2, b: Point2, c: Point2, d: Point2) -> bool {
     };
     let split = |s: f64, t: f64| s.min(t) < -TOLERANCE.coincidence_mm && s.max(t) > TOLERANCE.coincidence_mm;
     split(off(a, b, c), off(a, b, d)) && split(off(c, d, a), off(c, d, b))
+}
+
+/// How far the building stands from one straight side of the lot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Setback {
+    /// The building's nearest point to the side, the middle of a wall parallel to it.
+    pub wall: Point2,
+    /// The point of the side square to `wall`.
+    pub foot: Point2,
+    /// The wall is as near this far either way along it from `wall`: zero at a corner.
+    pub reach: Point2,
+}
+
+/// A setback shorter than this is none, mm.
+const NO_SETBACK_MM: f64 = 1.0;
+
+/// The setback of `building` from each side of closed `lot`, and how many sides have none: an arc, one the
+/// nearest building touches, and one whose nearest point of the building is not opposite it.
+pub(crate) fn setbacks(lot: &Polyline2, building: &[Vec<Point2>]) -> (Vec<Setback>, usize) {
+    let round = sampled(lot);
+    let (straight, arcs) = lot_sides(lot);
+    let found: Vec<Setback> = straight.iter().filter_map(|&side| setback(side, &round, building)).collect();
+    let none = arcs + straight.len() - found.len();
+    (found, none)
+}
+
+/// The straight sides of closed `lot`, a corner that does not turn left out, and how many arcs it has.
+fn lot_sides(lot: &Polyline2) -> (Vec<(Point2, Point2)>, usize) {
+    // One side from the start of `a` to the end of `b`, when `b` carries straight on from `a`.
+    let joined = |a: (Point2, Point2), b: (Point2, Point2)| {
+        let (u, w) = (normalize2(sub2(a.1, a.0)), normalize2(sub2(b.1, b.0)));
+        let whole = normalize2(sub2(b.1, a.0));
+        let straight = dot2(u, w) > 0.0
+            && cross2(u, w).abs() <= TOLERANCE.angle_deg.to_radians().sin()
+            && cross2(whole, sub2(a.1, a.0)).abs() <= TOLERANCE.coincidence_mm;
+        straight.then_some((a.0, b.1))
+    };
+    let mut out: Vec<Option<(Point2, Point2)>> = Vec::new();
+    for s in resolved_segments(lot).iter().filter(|s| dist2(s.from, s.to) > TOLERANCE.coincidence_mm) {
+        let side = arc_of(s).is_none().then_some((s.from, s.to));
+        let before = out.last().copied().flatten();
+        let longer = before.zip(side).and_then(|(a, b)| joined(a, b));
+        if longer.is_some() {
+            out.pop();
+        }
+        out.push(longer.or(side));
+    }
+    // The first side may carry on from the last.
+    let (first, last) = (out.first().copied().flatten(), out.last().copied().flatten());
+    if out.len() > 1
+        && let Some(whole) = last.zip(first).and_then(|(a, b)| joined(a, b))
+    {
+        out.pop();
+        if let Some(slot) = out.first_mut() {
+            *slot = Some(whole);
+        }
+    }
+    let arcs = out.iter().filter(|s| s.is_none()).count();
+    (out.into_iter().flatten().collect(), arcs)
+}
+
+/// The setback of `building` from the side `p`–`q` of the lot whose outline is `lot`.
+fn setback((p, q): (Point2, Point2), lot: &[Point2], building: &[Vec<Point2>]) -> Option<Setback> {
+    let tol = TOLERANCE.coincidence_mm;
+    let (len, u) = (dist2(p, q), normalize2(sub2(q, p)));
+    // Unit into the lot.
+    let into = if polygon_area_signed(lot) > 0.0 { Point2 { x: -u.y, y: u.x } } else { Point2 { x: u.y, y: -u.x } };
+    let along = |c: Point2| dot2(sub2(c, p), u);
+    let off = |c: Point2| dot2(sub2(c, p), into);
+    let opposite = |c: Point2| (-tol..=len + tol).contains(&along(c));
+    let walls = || building.iter().flat_map(|b| sides(b));
+
+    // The nearest point of the building is one of its corners or opposite an end of the side. One behind the
+    // side's line stands before another part of the lot.
+    let near: Vec<Point2> = walls()
+        .flat_map(|(from, to)| {
+            let wall = ResolvedSegment { index: 0, from, to, bulge: 0.0 };
+            [from, closest_point_on_segment(&wall, p).point, closest_point_on_segment(&wall, q).point]
+        })
+        .filter(|c| off(*c) > if opposite(*c) { -tol } else { NO_SETBACK_MM })
+        .collect();
+    let apart = |c: Point2| off(c).hypot((-along(c)).max(along(c) - len).max(0.0));
+    let least = near.iter().map(|c| apart(*c)).reduce(f64::min)?;
+    if least < NO_SETBACK_MM {
+        return None;
+    }
+    let nearest = |c: Point2| off(c) > 0.0 && off(c) <= least + tol;
+    let corner = near.iter().copied().filter(|c| opposite(*c) && nearest(*c)).min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+
+    // The walls that are all as near, as stretches of the side, those that carry on from each other joined.
+    let mut level: Vec<(f64, f64)> = walls()
+        .filter(|(a, b)| nearest(*a) && nearest(*b))
+        .map(|(a, b)| (along(a).min(along(b)).max(0.0), along(a).max(along(b)).min(len)))
+        .filter(|(lo, hi)| hi - lo > tol)
+        .collect();
+    level.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut stretches: Vec<(f64, f64)> = Vec::new();
+    for (lo, hi) in level {
+        match stretches.last_mut() {
+            Some(s) if lo <= s.1 + tol => s.1 = s.1.max(hi),
+            _ => stretches.push((lo, hi)),
+        }
+    }
+    // The longest, the first of equals.
+    let longest = stretches.into_iter().rev().max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+
+    let setback = off(corner);
+    let foot = |s: f64| add2(p, scale2(u, s));
+    let wall = |s: f64| add2(foot(s), scale2(into, setback));
+    let (lo, hi) = longest.unwrap_or((along(corner), along(corner)));
+    let mid = (lo + hi) / 2.0;
+    if !holds(lot, &[wall(mid), foot(mid)]) {
+        return None;
+    }
+    let slides = hi > lo && holds(lot, &[wall(lo), wall(hi), foot(hi), foot(lo)]);
+    Some(Setback { wall: wall(mid), foot: foot(mid), reach: scale2(u, if slides { (hi - lo) / 2.0 } else { 0.0 }) })
 }
 
 #[cfg(test)]
@@ -245,5 +365,75 @@ mod tests {
             [rect(0.0, 0.0, 12.0e3, 12.0e3), rect(4.2e3, 4.2e3, 7.8e3, 7.8e3), rect(5.3e3, 5.3e3, 6.7e3, 6.7e3), rect(12.0e3, 0.0, 15.0e3, 6.0e3)];
         // 144 − 12.96 + 1.96 and a garage against the house, 18.
         assert!((footprint_mm2(&loops) / 1e6 - 151.0).abs() < 1e-9);
+    }
+
+    /// Each setback of `building` in a lot through `lot` as (length, wall point), to the mm, and how many sides have none.
+    fn measured(lot: &[(f64, f64, f64)], building: &[Vec<Point2>]) -> (Vec<(i64, [i64; 2])>, usize) {
+        let mm = |x: f64| x.round() as i64;
+        let (found, none) = setbacks(&closed(lot), building);
+        for s in &found {
+            let (across, along) = (sub2(s.foot, s.wall), s.reach);
+            assert!(dot2(across, along).abs() < 1e-3, "square to the side: {s:?}");
+        }
+        (found.iter().map(|s| (mm(dist2(s.wall, s.foot)), [mm(s.wall.x), mm(s.wall.y)])).collect(), none)
+    }
+
+    #[test]
+    fn a_house_square_in_its_lot_has_four_setbacks_from_the_middles_of_its_walls_either_way_round() {
+        let house = [rect(0.0, 0.0, 9600.0, 7200.0)];
+        let mut lot = vec![(-4200.0, -9000.0, 0.0), (13800.0, -9000.0, 0.0), (13800.0, 23000.0, 0.0), (-4200.0, 23000.0, 0.0)];
+        let want = [(9000, [4800, 0]), (4200, [9600, 3600]), (15800, [4800, 7200]), (4200, [0, 3600])];
+        assert_eq!(measured(&lot, &house), (want.to_vec(), 0));
+        let (found, _) = setbacks(&closed(&lot), &house);
+        assert_eq!(found.first().map(|s| s.reach), Some(pt(4800.0, 0.0)), "it may slide along the whole wall");
+        lot.reverse();
+        let mut back = measured(&lot, &house).0;
+        back.sort();
+        let mut want = want.to_vec();
+        want.sort();
+        assert_eq!(back, want);
+        // A corner in the middle of the south side, and the start of the polyline, divide nothing.
+        let cut = [(4800.0, -9000.0, 0.0), (13800.0, -9000.0, 0.0), (13800.0, 23000.0, 0.0), (-4200.0, 23000.0, 0.0), (-4200.0, -9000.0, 0.0)];
+        let mut got = measured(&cut, &house);
+        got.0.sort();
+        assert_eq!(got, (want, 0));
+    }
+
+    #[test]
+    fn a_slanting_side_is_measured_square_to_it_from_the_nearest_corner() {
+        // The east side runs from (20000, 0) to (12000, 16000), 1 across to 2 up: its line is 2x + y = 40000.
+        let lot = [(0.0, 0.0, 0.0), (20000.0, 0.0, 0.0), (12000.0, 16000.0, 0.0), (0.0, 16000.0, 0.0)];
+        let (found, none) = setbacks(&closed(&lot), &[rect(2000.0, 3000.0, 10000.0, 9000.0)]);
+        assert_eq!((found.len(), none), (4, 0));
+        // From the corner (10000, 9000): (40000 − 29000) / √5, to (10000 + 4400, 9000 + 2200).
+        let east = found[1];
+        assert!((dist2(east.wall, east.foot) - 11000.0 / 5f64.sqrt()).abs() < 1e-6, "{east:?}");
+        assert!(dist2(east.wall, pt(10000.0, 9000.0)) < 1e-6 && dist2(east.foot, pt(14400.0, 11200.0)) < 1e-6, "{east:?}");
+        assert_eq!(east.reach, pt(0.0, 0.0), "a corner has nowhere to slide");
+    }
+
+    #[test]
+    fn an_arc_side_one_not_opposite_the_building_and_one_it_touches_have_none() {
+        let house = [rect(2000.0, 2000.0, 8000.0, 7000.0)];
+        // The north side an arc bulging out.
+        let arched = [(0.0, 0.0, 0.0), (10000.0, 0.0, 0.0), (10000.0, 10000.0, 0.5), (0.0, 10000.0, 0.0)];
+        assert_eq!(measured(&arched, &house), (vec![(2000, [5000, 2000]), (2000, [8000, 4500]), (2000, [2000, 4500])], 1));
+        // An L: the sides from (20000, 10000) to (10000, 10000), and from there up to (10000, 20000), stand past
+        // the house's corner.
+        let ell =
+            [(0.0, 0.0, 0.0), (20000.0, 0.0, 0.0), (20000.0, 10000.0, 0.0), (10000.0, 10000.0, 0.0), (10000.0, 20000.0, 0.0), (0.0, 20000.0, 0.0)];
+        let (got, none) = measured(&ell, &house);
+        assert_eq!((got, none), (vec![(2000, [5000, 2000]), (12000, [8000, 4500]), (13000, [5000, 7000]), (2000, [2000, 4500])], 2));
+        // On the west lot line, and half a millimetre off the south one.
+        let square = [(2000.0, 1999.5, 0.0), (10000.0, 1999.5, 0.0), (10000.0, 10000.0, 0.0), (2000.0, 10000.0, 0.0)];
+        assert_eq!(measured(&square, &house), (vec![(2000, [8000, 4500]), (3000, [5000, 7000])], 2));
+    }
+
+    #[test]
+    fn the_nearest_of_several_buildings_is_measured_to_each_side() {
+        let buildings = [rect(5000.0, 5000.0, 12000.0, 11000.0), rect(14000.0, 2000.0, 17000.0, 6000.0)];
+        let lot = [(0.0, 0.0, 0.0), (20000.0, 0.0, 0.0), (20000.0, 15000.0, 0.0), (0.0, 15000.0, 0.0)];
+        let want = [(2000, [15500, 2000]), (3000, [17000, 4000]), (4000, [8500, 11000]), (5000, [5000, 8000])];
+        assert_eq!(measured(&lot, &buildings), (want.to_vec(), 0));
     }
 }

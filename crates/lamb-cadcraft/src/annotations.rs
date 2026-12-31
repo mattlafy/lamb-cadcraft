@@ -26,7 +26,8 @@
 //! A placed section or elevation gets its height and slope marks ([`crate::heightmarks`], LAMB T804).
 //! A placed section names each room it cuts, above that room's floor ([`crate::sectionrooms`], LAMB T802).
 //! A site plan ([`crate::schema::LambDocument::is_site_plan`], LAMB T813) gets the building's outline, in
-//! global X and Y ([`site_outline`]), and the box of each enlarged area, and nothing else.
+//! global X and Y ([`site_outline`]), the box of each enlarged area, in `auto_dim_plans` the building's setbacks
+//! from the lot's sides ([`setback_items`], LAMB T868), and nothing else.
 //! Every generated entity carries the lineweight SHEETSET gives a drawn line of its role ([`common_of`],
 //! LAMB T832): a grid's line, stem and bubble a datum's, a site plan's outline none, and all else an
 //! annotation's. In a view whose layer has a lineweight chosen they are ByLayer and take that one.
@@ -98,6 +99,7 @@ use crate::autodim::{DimSpan, Kind, Place};
 use crate::bubbles::{BUBBLE_BLOCK, BUBBLE_RADIUS_MM};
 use crate::clearance::{Shape, Taken, Turned, first_clear};
 use crate::detailtags::graph_and_sides;
+use crate::lot::{Setback, cross, holds, lot_outline, sampled, setbacks};
 use crate::project::DrawingProject;
 use crate::rooms::{RoomTag, area_text, room_tags_and_sides};
 use crate::schedule::{ElevationMark, PlanMark, marks};
@@ -189,6 +191,8 @@ pub(crate) enum Item {
     /// dimension line, the view scale that is its DIMSCALE, and the middle of its number when that is
     /// not where the style puts it.
     Dim(Vec3, Vec3, f64, Vec3, f64, Option<Vec3>),
+    /// An [`Item::Dim`] too short for its style's arrowheads, and the arrowhead size it has instead.
+    ShortDim(Vec3, Vec3, f64, Vec3, f64, Option<Vec3>, f64),
     /// A circle: its centre and radius.
     Circle(Vec3, f64),
     /// A grid bubble's circle: a [`Item::Circle`] of a datum's weight.
@@ -387,7 +391,7 @@ pub(crate) fn item_bounds(font: &TextFont, i: &Item) -> Bounds2 {
         Item::Text(at, s, h) | Item::GridText(at, s, h) => text(at, s, *h, 1.0, -0.5),
         Item::Narrow(at, s, h, factor) => text(at, s, *h, *factor, -0.5),
         Item::Label(at, s, h) => text(at, s, *h, 1.0, 0.0),
-        Item::Dim(a, b, _, line_at, _, _) => points(&[*a, *b, *line_at]),
+        Item::Dim(a, b, _, line_at, _, _) | Item::ShortDim(a, b, _, line_at, _, _, _) => points(&[*a, *b, *line_at]),
         Item::Circle(c, r) | Item::GridCircle(c, r) => points(&[v(c.x - r, c.y - r), v(c.x + r, c.y + r)]),
     }
 }
@@ -611,13 +615,131 @@ pub(crate) fn site_loops(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Resu
 }
 
 /// The [`site_loops`] as a site plan's annotation draws them.
-fn site_outline(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Result<Vec<Item>, String> {
+fn site_outline(loops: &[Vec<Point2>]) -> Vec<Item> {
     let mut out = Vec::new();
-    for f in site_loops(dp, known)? {
+    for f in loops {
         let at: Vec<Vec3> = f.iter().map(|q| v(q.x, q.y)).collect();
         out.extend(at.iter().zip(at.iter().cycle().skip(1)).filter(|(a, b)| !near(**a, **b)).map(|(a, b)| Item::Outline(*a, *b)));
     }
-    Ok(out)
+    out
+}
+
+/// A setback as a dimension: its line from the building to the lot, reading upright, and the arrowhead size
+/// it has when it is too short for its style's.
+struct SetbackDim {
+    wall: Vec2,
+    foot: Vec2,
+    rotation: f64,
+    scale: f64,
+    arrow: Option<f64>,
+}
+
+impl SetbackDim {
+    fn new(set: &DimStyle, s: &Setback, scale: f64) -> SetbackDim {
+        let (wall, foot) = (Vec2::new(s.wall.x, s.wall.y), Vec2::new(s.foot.x, s.foot.y));
+        let out = (foot - wall).normalized();
+        let turn = out.x < -1e-9 || (out.x <= 1e-9 && out.y < 0.0);
+        let len = wall.dist(foot);
+        // Arrowheads that do not fit between the points would stand outside them, past the lot line.
+        let arrow = (len <= 2.0 * set.arrow_size * scale + 1e-6).then(|| len / (2.5 * scale));
+        let up = if turn { -out } else { out };
+        SetbackDim { wall, foot, rotation: up.y.atan2(up.x), scale, arrow }
+    }
+
+    /// The dimension moved `by`, its number's middle at `number` before the move.
+    fn item(&self, by: Vec2, number: Option<Vec2>) -> Item {
+        let at = |p: Vec2| (p + by).to3(0.0);
+        let (a, b, number) = (at(self.wall), at(self.foot), number.map(at));
+        match self.arrow {
+            None => Item::Dim(a, b, self.rotation, b, self.scale, number),
+            Some(size) => Item::ShortDim(a, b, self.rotation, b, self.scale, number, size),
+        }
+    }
+
+    /// The places its number may take, best first, with what the dimension then covers: along its line where it fits;
+    /// else past the building's end of the line, or beside the line and just inside the lot.
+    fn numbers(&self, d: &Drawing, style: &str, set: &DimStyle) -> Vec<(Option<Vec2>, Shape)> {
+        let drawn = |number: Option<Vec2>| match entity_in(&self.item(Vec2::ZERO, number), style) {
+            EntityKind::Dimension(dm) => dimension_in(d, &dm),
+            _ => DimGeometry::default(),
+        };
+        let gap = CLEAR_MM * k(self.scale);
+        let (len, out, across) = (self.wall.dist(self.foot), (self.foot - self.wall).normalized(), Vec2::from_angle(self.rotation).perp());
+        let g = drawn(None);
+        let here = dim_shape(&g);
+        let half = here.boxes.first().map_or(0.0, |b| b.reach(out));
+        let (along, lift) = ((g.text_pos - self.wall).dot(out), (g.text_pos - self.wall).dot(across));
+        let play = len / 2.0 - self.arrow.unwrap_or(set.arrow_size) * self.scale - half;
+        let at = |along: f64, lift: f64| Some(self.wall + out * along + across * lift);
+        if half == 0.0 {
+            return vec![(None, here)];
+        }
+        let places: Vec<Option<Vec2>> = if play >= 0.0 && (along - len / 2.0).abs() <= half.min(len) / 2.0 {
+            let shift = play.min(len / 6.0);
+            let moved = if shift > gap { vec![at(len / 2.0 - shift, lift), at(len / 2.0 + shift, lift)] } else { Vec::new() };
+            std::iter::once(None).chain(moved).collect()
+        } else {
+            let past = (set.text_gap * self.scale).max(1.5 * gap) + half;
+            // A number the style centres on its line stands off it here.
+            let aside = if lift.abs() < g.text_height / 2.0 { g.text_height + gap } else { lift.abs() };
+            vec![at(-past, lift), at(len - gap - half, aside), at(len - gap - half, -aside)]
+        };
+        places.into_iter().map(|n| (n, dim_shape(&drawn(n)))).collect()
+    }
+}
+
+/// Site plan `site`'s setback dimensions at 1:`scale`, one per side of its lot that has a setback
+/// ([`crate::lot::setbacks`], LAMB T868); none without a lot. Those at a corner of the building stand where they are; one
+/// from a wall moves along it, clear of what is drawn, of `standing` and of the dimensions before it, and
+/// where no other's line crosses its own. No number stands outside the lot while it has a place inside.
+fn setback_items(d: &Drawing, site: Id, building: &[Vec<Point2>], standing: &[Item], scale: f64) -> Vec<Item> {
+    if building.is_empty() {
+        return Vec::new();
+    }
+    let Some(lot) = lot_outline(d, site, building) else { return Vec::new() };
+    let (round, gap, style) = (sampled(&lot), CLEAR_MM * k(scale), current_dim_style(d));
+    let set = d.dim_style(&style).cloned().unwrap_or_default();
+    let (mut found, _) = setbacks(&lot, building);
+    let slides = |s: &Setback| s.reach != Point2::default();
+    found.sort_by_key(slides);
+    let mut taken = Taken::default();
+    taken.add(&drawn_shape(d, &view_block_name(site)).0);
+    taken.add(&shape_of(&text_font(d), standing));
+    let mut lines: Vec<(Point2, Point2)> = Vec::new();
+    let mut out = Vec::new();
+    for s in &found {
+        let dim = SetbackDim::new(&set, s, scale);
+        let numbers = dim.numbers(d, &style, &set);
+        let reach = Vec2::new(s.reach.x, s.reach.y);
+        // The first of `ALONG` is the middle.
+        let tries = ALONG.iter().take(if slides(s) { ALONG.len() } else { 1 });
+        let places: Vec<((Vec2, Option<Vec2>), Shape)> = tries
+            .flat_map(|t| {
+                let by = reach * (2.0 * t - 1.0);
+                numbers.iter().map(move |(number, shape)| ((by, *number), shape.moved(by)))
+            })
+            .collect();
+        let line = |by: Vec2| {
+            let at = |p: Vec2| Point2 { x: p.x + by.x, y: p.y + by.y };
+            (at(dim.wall), at(dim.foot))
+        };
+        let crossed = |by: Vec2| {
+            let (a, b) = line(by);
+            lines.iter().any(|(p, q)| cross(a, b, *p, *q))
+        };
+        let inside = |shape: &Shape| shape.boxes.iter().all(|b| holds(&round, &b.corners().map(|c| Point2 { x: c.x, y: c.y })));
+        // Inside the lot and crossing no other; else inside the lot; else anywhere.
+        let placed = (0..3).find_map(|slack| {
+            let fine = |p: &&((Vec2, Option<Vec2>), Shape)| (slack > 0 || !crossed(p.0.0)) && (slack > 1 || inside(&p.1));
+            first_clear(&taken, gap, places.iter().filter(fine).cloned())
+        });
+        if let Some(((by, number), shape)) = placed {
+            taken.add(&shape);
+            lines.push(line(by));
+            out.push(dim.item(by, number));
+        }
+    }
+    out
 }
 
 /// What view `id` wants, in write order: a plan its cut symbols, opening marks and room tags, a vertical view
@@ -975,7 +1097,7 @@ pub(crate) fn shape_of(font: &TextFont, items: &[Item]) -> Shape {
             Item::Line(a, b) | Item::CenterLine(a, b) | Item::LevelLine(a, b) | Item::Outline(a, b) => out.lines.push((a.xy(), b.xy())),
             Item::Text(..) | Item::Narrow(..) | Item::Label(..) | Item::GridText(..) => out.boxes.extend(Turned::upright(&item_bounds(font, i))),
             Item::Circle(c, r) | Item::GridCircle(c, r) => out.boxes.push(Turned::circle(c.xy(), *r)),
-            Item::Dim(..) => {}
+            Item::Dim(..) | Item::ShortDim(..) => {}
         }
     }
     out
@@ -1438,9 +1560,14 @@ fn weight_of(i: &Item) -> Lineweight {
     let role = match i {
         Item::CenterLine(..) | Item::GridCircle(..) | Item::GridText(..) => LineRole::Datum,
         Item::Outline(..) => LineRole::Seen,
-        Item::Line(..) | Item::LevelLine(..) | Item::Text(..) | Item::Narrow(..) | Item::Label(..) | Item::Dim(..) | Item::Circle(..) => {
-            LineRole::Annotation
-        }
+        Item::Line(..)
+        | Item::LevelLine(..)
+        | Item::Text(..)
+        | Item::Narrow(..)
+        | Item::Label(..)
+        | Item::Dim(..)
+        | Item::ShortDim(..)
+        | Item::Circle(..) => LineRole::Annotation,
     };
     role_lineweight(role).unwrap_or(Lineweight::ByLayer)
 }
@@ -1503,6 +1630,11 @@ fn entity_in(i: &Item, dim_style: &str) -> EntityKind {
         Item::Label(at, s, h) => EntityKind::Text(text(*at, s, *h, HAlign::Left)),
         Item::Dim(a, b, rotation, line_at, scale, number) => {
             EntityKind::Dimension(rotated_dim(*a, *b, *rotation, *line_at, *scale, dim_style, *number))
+        }
+        Item::ShortDim(a, b, rotation, line_at, scale, number, arrow) => {
+            let mut dm = rotated_dim(*a, *b, *rotation, *line_at, *scale, dim_style, *number);
+            dm.overrides.insert("arrowSize".to_owned(), serde_json::json!(arrow));
+            EntityKind::Dimension(dm)
         }
         Item::Circle(center, radius) | Item::GridCircle(center, radius) => EntityKind::Circle(Circle { center: *center, radius: *radius }),
     }
@@ -1606,7 +1738,10 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str, chosen: bool) ->
                     (EntityKind::Text(t), Item::Label(at, s, h)) => {
                         t.halign == HAlign::Left && near(t.align_pt.unwrap_or(t.insert), *at) && t.value == *s && same_size(t.height, *h)
                     }
-                    (EntityKind::Dimension(dm), Item::Dim(a, b, rotation, line_at, scale, number)) => {
+                    (
+                        EntityKind::Dimension(dm),
+                        Item::Dim(a, b, rotation, line_at, scale, number) | Item::ShortDim(a, b, rotation, line_at, scale, number, _),
+                    ) => {
                         let set = DimStyle::default().with_overrides(&dm.overrides);
                         same_dim_line(dm, *rotation, *line_at)
                             && near(dm.p13, *a)
@@ -1617,6 +1752,10 @@ fn block_matches(block: &Block, want: &[Item], dim_style: &str, chosen: bool) ->
                             && set.decimals == 0
                             && dm.user_text_pos == number.is_some()
                             && number.is_none_or(|n| near(dm.text_mid, n))
+                            && match w {
+                                Item::ShortDim(.., arrow) => same_size(set.arrow_size, *arrow),
+                                _ => true,
+                            }
                     }
                     (EntityKind::Circle(c), Item::Circle(at, r) | Item::GridCircle(at, r)) => near(c.center, *at) && same_size(c.radius, *r),
                     _ => false,
@@ -1677,12 +1816,18 @@ fn plan_changes(d: &Drawing) -> Result<Vec<(Holder, Vec<Item>)>, String> {
     let (marks, elevation) = marks(&dp);
     let (rooms, sides) = room_tags_and_sides(d);
     let tags = wall_tags(d);
-    let site = if doc.views.iter().any(|v| doc.is_site_plan(v.id())) { site_outline(&dp, &sides)? } else { Vec::new() };
+    let building = if doc.views.iter().any(|v| doc.is_site_plan(v.id())) { site_loops(&dp, &sides)? } else { Vec::new() };
+    let site = site_outline(&building);
     let dim_style = current_dim_style(d);
     let mut out = Vec::new();
     for p in doc.views.iter().map(AnyView::id) {
         let want = if doc.is_site_plan(p) {
-            site.iter().cloned().chain(enlarged_boxes(d, p, view_scale(d, doc, p))).collect()
+            let scale = view_scale(d, doc, p);
+            let mut want: Vec<Item> = site.iter().cloned().chain(enlarged_boxes(d, p, scale)).collect();
+            if doc.auto_dim_plans.contains(&p) {
+                want.extend(setback_items(d, p, &building, &want, scale));
+            }
+            want
         } else {
             wanted(&dp, p, &sheet_of, &marks, &elevation, (&rooms, &sides), &tags)?
         };
@@ -4183,6 +4328,130 @@ pub(crate) mod tests {
         assert_eq!((flat(0.0), flat(150.0)), (2, 2), "round the 12 alone: {got:?}");
         let clear = vec![grid(1000.0), Item::Text(v(2000.0, 150.0), "12".into(), 250.0)];
         assert_eq!(broken_round_texts(d, "no such block", clear.clone(), 0..0, Vec::new(), 1.0), clear, "nothing in the way");
+        Ok(())
+    }
+
+    /// Walls round 9600 × 7200 from the origin and a site plan, opened, with `lot` drawn in it: the session, the
+    /// two views and the lot's handle.
+    fn lotted(lot: &[[f64; 2]]) -> T<(Session, Id, Id, String)> {
+        let (mut s, plan) = crate::schedule::tests::project()?;
+        walled(&mut s, 0.0, 0.0, 9600.0, 7200.0)?;
+        let site = site_plan(&mut s)?;
+        crate::schedule::tests::layer(&mut s, "LOT")?;
+        let lot = crate::bom::tests::new_handle(&mut s, "pline", json!({ "vertices": lot, "closed": true }))?;
+        Ok((s, plan, site, lot))
+    }
+
+    /// The site plan's setbacks as (length, wall point, lot point), to the mm, sorted.
+    fn setbacks_of(s: &Session, site: Id) -> T<Vec<(i64, [i64; 2], [i64; 2])>> {
+        let xy = |p: Vec3| [p.x.round() as i64, p.y.round() as i64];
+        let mut out = Vec::new();
+        for dm in dims_of(s, site)? {
+            out.push((measured(s, &dm)?.round() as i64, xy(dm.p13), xy(dm.p14)));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Whether all that the site plan's dimensions draw is inside `lot`.
+    fn drawn_inside(s: &Session, site: Id, lot: &Bounds2) -> T<bool> {
+        let mut all = true;
+        for dm in dims_of(s, site)? {
+            let g = dimension_in(s.doc()?, &dm);
+            let ink = g.lines.iter().chain(&g.fills).chain(&g.text).chain(g.text_glyphs.iter().flatten()).flatten().copied();
+            all &= lot.expand(1e-6).contains_box(&Bounds2::from_points(ink));
+        }
+        Ok(all)
+    }
+
+    #[test]
+    fn a_site_plans_setbacks_follow_the_walls_and_the_lot_in_their_undo_step() -> R {
+        let (mut s, plan, site, lot) = lotted(&[[-4200.0, -9000.0], [13800.0, -9000.0], [13800.0, 23000.0], [-4200.0, 23000.0]])?;
+        assert!(dims_of(&s, site)?.is_empty(), "none until AUTODIM");
+        let n = undo_len(&s)?;
+        let r = s.execute("autodim", &json!({ "view": site.0 }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert_eq!((r["dimensions"].as_u64(), r["message"].as_str()), (Some(4), Some("4 setback dimensions")));
+        let want = [
+            (4200, [0, 3600], [-4200, 3600]),
+            (4200, [9600, 3600], [13800, 3600]),
+            (9000, [4800, 0], [4800, -9000]),
+            (15800, [4800, 7200], [4800, 23000]),
+        ];
+        assert_eq!(setbacks_of(&s, site)?, want);
+        assert!(drawn_inside(&s, site, &Bounds2::new(Vec2::new(-4200.0, -9000.0), Vec2::new(13800.0, 23000.0)))?);
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "a round trip changes nothing");
+
+        // The east wall 500 further out.
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let n = undo_len(&s)?;
+        s.execute("stretch", &json!({ "window": [[9000, -100], [9700, 7300]], "delta": [500, 0] }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        let moved = setbacks_of(&s, site)?;
+        assert!(moved.contains(&(3700, [10100, 3600], [13800, 3600])) && moved.len() == 4, "{moved:?}");
+        let block = block_of(&s, site).ok_or("no block")?;
+        s.execute("layer.new", &json!({ "name": "OTHER" }))?;
+        assert!(Arc::ptr_eq(&block, &block_of(&s, site).ok_or("no block")?), "an unrelated command rewrites nothing");
+        s.undo()?;
+        s.undo()?;
+        assert_eq!(setbacks_of(&s, site)?, want);
+
+        // Without the lot they go; the switch stays, and turning it on again says what is missing.
+        s.execute("editview", &json!({ "viewId": site.0 }))?;
+        s.execute("erase", &json!({ "handles": [lot] }))?;
+        assert!(dims_of(&s, site)?.is_empty() && read_document(s.doc()?)?.auto_dim_plans.contains(&site));
+        let n = undo_len(&s)?;
+        let refused = s.execute("autodim", &json!({ "view": site.0 })).err().ok_or("accepted")?.to_string();
+        assert!(refused.contains("draw the lot as one closed polyline"), "{refused}");
+        assert_eq!(undo_len(&s)?, n);
+        s.undo()?;
+        assert_eq!(setbacks_of(&s, site)?, want, "back with the lot");
+        let r = s.execute("autodim", &json!({ "view": site.0, "off": true }))?;
+        assert_eq!(r["message"], "Setback dimensions off");
+        assert!(dims_of(&s, site)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_setback_moves_along_its_wall_clear_of_a_drawn_text() -> R {
+        let (mut s, _, site, _) = lotted(&[[-4200.0, -9000.0], [13800.0, -9000.0], [13800.0, 23000.0], [-4200.0, 23000.0]])?;
+        s.execute("autodim", &json!({ "view": site.0 }))?;
+        s.execute("text", &json!({ "at": [4500, -4700], "text": "DRIVE", "height": 400 }))?;
+        let got = setbacks_of(&s, site)?;
+        let (_, wall, foot) = got.iter().find(|g| g.0 == 9000).ok_or("no south setback")?;
+        assert_eq!((wall[1], foot[1], wall[0]), (0, -9000, foot[0]), "square to the side");
+        assert!((0..4500).contains(&wall[0]) || (5000..=9600).contains(&wall[0]), "off the text, along the wall: {got:?}");
+        assert_eq!(clashes(&s, site)?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_narrow_side_yards_dimension_stays_inside_the_lot() -> R {
+        // 200 to the west, shorter than two arrowheads at 1:50, and 600 to the east, too narrow for its number.
+        let (mut s, _, site, _) = lotted(&[[-200.0, -6000.0], [10200.0, -6000.0], [10200.0, 13200.0], [-200.0, 13200.0]])?;
+        s.execute("autodim", &json!({ "view": site.0 }))?;
+        let lengths: Vec<i64> = setbacks_of(&s, site)?.iter().map(|g| g.0).collect();
+        assert_eq!(lengths, [200, 600, 6000, 6000]);
+        assert!(drawn_inside(&s, site, &Bounds2::new(Vec2::new(-200.0, -6000.0), Vec2::new(10200.0, 13200.0)))?);
+        assert!(settled(s.doc()?)?, "a second pass changes nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?, "nor after a round trip");
+        Ok(())
+    }
+
+    #[test]
+    fn a_slanting_side_of_the_lot_is_dimensioned_square_to_it() -> R {
+        // The east side's line is 2x + y = 37000; the corner (9600, 7200) is (37000 − 26400) / √5 off it.
+        let (mut s, _, site, _) = lotted(&[[-3000.0, -3000.0], [20000.0, -3000.0], [12000.0, 13000.0], [-3000.0, 13000.0]])?;
+        s.execute("autodim", &json!({ "view": site.0 }))?;
+        let got = setbacks_of(&s, site)?;
+        // The foot is 10600 / 5 twice across and once up from the corner.
+        assert!(got.contains(&(4740, [9600, 7200], [13840, 9320])), "{got:?}");
+        let square = dims_of(&s, site)?.iter().any(|d| matches!(d.kind, DimKind::Linear { rotation } if (rotation - 0.5f64.atan()).abs() < 1e-9));
+        assert!(square, "along 1 up to 2 across");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?);
         Ok(())
     }
 }

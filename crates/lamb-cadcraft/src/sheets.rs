@@ -273,13 +273,15 @@ impl Content {
         if out.ext.is_empty() {
             return out;
         }
-        let ann = d.extents(&Space::Block(annotation_block_name(view)));
+        let marks = Space::Block(annotation_block_name(view));
         if doc.views.iter().any(|v| v.id() == view && matches!(v, AnyView::Detail(_))) {
             out.notes = doc.detail_note_views.contains(&view).then_some(view);
         } else if doc.is_site_plan(view) {
-            out.ext = out.ext.union(&ann);
+            // The setback dimensions stand inside the lot, which a dimension's extents reach past by room for a text.
+            let still = d.space(&marks).into_iter().flat_map(|s| s.iter()).filter(|e| d.in_extents(e) && !matches!(e.kind, EntityKind::Dimension(_)));
+            out.ext = still.fold(out.ext, |b, e| b.union(&extent_bounds_cached(d, e, &mut cache)));
         } else {
-            out.annotation = Overhang::past(&out.ext, &ann, view_scale(d, doc, view));
+            out.annotation = Overhang::past(&out.ext, &d.extents(&marks), view_scale(d, doc, view));
         }
         out
     }
