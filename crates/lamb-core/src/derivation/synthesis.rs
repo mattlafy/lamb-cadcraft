@@ -60,18 +60,18 @@ fn rotate90ccw(v: Point2) -> Point2 {
     Point2 { x: -v.y, y: v.x }
 }
 
-/// A placed plan view's cut elevation.
+/// A placed plan view's cut elevation; `None` for a ceiling plan, which makes nothing in 3D.
 fn plan_cut_elevation(view: &ViewRef<'_>) -> Option<f64> {
     match (view.kind, view.placement) {
-        (ViewKind::Plan, Some(Placement::Plan { cut_elevation, .. })) => Some(*cut_elevation),
+        (ViewKind::Plan, Some(Placement::Plan { cut_elevation, .. })) if !view.ceiling => Some(*cut_elevation),
         _ => None,
     }
 }
 
-/// The floor of a placed plan's level.
+/// The floor of a placed plan's level; `None` for a ceiling plan, which is no storey.
 fn plan_floor(doc: &impl ProjectRead, view: &ViewRef<'_>) -> Option<f64> {
     match (view.kind, view.placement) {
-        (ViewKind::Plan, Some(Placement::Plan { level_id, .. })) => Some(doc.plane_elevation(*level_id, 0.0)),
+        (ViewKind::Plan, Some(Placement::Plan { level_id, .. })) if !view.ceiling => Some(doc.plane_elevation(*level_id, 0.0)),
         _ => None,
     }
 }

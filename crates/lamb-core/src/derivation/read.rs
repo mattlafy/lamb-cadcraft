@@ -27,6 +27,9 @@ pub struct ViewRef<'a> {
     /// True only for a vertical view whose intent is an elevation (LAMB T720: only elevations
     /// carry seen markers).
     pub elevation: bool,
+    /// A ceiling plan (LAMB T871): its lines link as any plan's do and make nothing in 3D. The
+    /// adapter sets it; [`view_ref`] gives false.
+    pub ceiling: bool,
 }
 
 impl<'a> ViewRef<'a> {
@@ -184,7 +187,7 @@ pub fn view_ref(v: &AnyView) -> ViewRef<'_> {
         AnyView::Detail(_) => ViewKind::Detail,
     };
     let elevation = matches!(v, AnyView::Vertical(vv) if vv.intent == crate::model::VerticalIntent::Elevation);
-    ViewRef { id: v.id(), name: v.name(), kind, placement: v.placement(), elevation }
+    ViewRef { id: v.id(), name: v.name(), kind, placement: v.placement(), elevation, ceiling: false }
 }
 
 /// For exports that take an entity argument.

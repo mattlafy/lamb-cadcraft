@@ -16,14 +16,14 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use cadcraft_doc::{Common, Drawing, Entity, EntityKind, Handle, Space, Transparency};
-use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewRef, view_ref};
+use lamb_core::derivation::read::{EntityRef, ProjectRead, ViewRef};
 use lamb_core::derivation::write::{ProjectWrite, RemovedEntity};
 use lamb_core::geometry::polyline::virtual_corner_entries;
 use lamb_core::geometry::{Point2, Polyline2};
 use lamb_core::model::{AiOrigin, DrawingEntity, DrawingLayer, EntityGeometry, Id, Level, LineRole, LinkRecord, ProjectDefaults};
 
 use crate::convert::{apply_corners, from_polyline, to_polyline};
-use crate::project::{LinksAt, Parsed, entities, entity_ref, links_at, links_touching, parse};
+use crate::project::{LinksAt, Parsed, entities, entity_ref, links_at, links_touching, parse, views};
 use crate::schema::{EntityData, LambDocument, SchemaError, set_entity_data, view_block_name, write_document};
 
 /// A CADCraft drawing seen as a writable LAMB document.
@@ -151,7 +151,7 @@ fn corners_for(kind: &EntityKind, p: &Polyline2) -> Vec<lamb_core::geometry::pol
 
 impl ProjectRead for DrawingProjectMut<'_> {
     fn views(&self) -> impl Iterator<Item = ViewRef<'_>> {
-        self.doc.views.iter().map(view_ref)
+        views(&self.doc)
     }
 
     fn entities(&self, view: Id) -> impl Iterator<Item = EntityRef<'_>> {

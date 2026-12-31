@@ -132,6 +132,11 @@ pub(crate) fn layer_of(l: &Layer) -> Result<DrawingLayer, SchemaError> {
     })
 }
 
+/// `ProjectRead::views` over the parsed document, its ceiling plans marked.
+pub(crate) fn views(doc: &LambDocument) -> impl Iterator<Item = ViewRef<'_>> {
+    doc.views.iter().map(move |v| ViewRef { ceiling: doc.is_ceiling_plan(v.id()), ..view_ref(v) })
+}
+
 /// `ProjectRead::entities` over a drawing and its parsed slots.
 pub(crate) fn entities<'s>(
     drawing: &'s Drawing,
@@ -191,7 +196,7 @@ impl<'a> DrawingProject<'a> {
 
 impl ProjectRead for DrawingProject<'_> {
     fn views(&self) -> impl Iterator<Item = ViewRef<'_>> {
-        self.read.doc.views.iter().map(view_ref)
+        views(&self.read.doc)
     }
 
     fn entities(&self, view: Id) -> impl Iterator<Item = EntityRef<'_>> {
@@ -229,5 +234,186 @@ impl ProjectRead for DrawingProject<'_> {
 
     fn links_touching(&self, entity: Id) -> Vec<&LinkRecord> {
         links_touching(&self.read.doc.links, &self.read.links_at, entity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bom::tests::new_handle;
+    use crate::project_mut::DrawingProjectMut;
+    use crate::props::property_group;
+    use crate::schedule::tests::layer;
+    use cadcraft_engine::Session;
+    use lamb_core::derivation::issues::{Issue, find_issues};
+    use lamb_core::derivation::markers::{DerivedSolidCut, compute_solid_cuts_for_view};
+    use lamb_core::derivation::seen_lines::{SeenLine, compute_seen_lines_for_view, reconcile_seen_lines};
+    use lamb_core::derivation::solid_cut_lines::reconcile_solid_cut_lines_once;
+    use lamb_core::derivation::synthesis::{SynthesisResult, synthesize};
+    use lamb_core::model::EntityGeometry;
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+
+    type R = std::result::Result<(), Box<dyn std::error::Error>>;
+    type T<X> = std::result::Result<X, Box<dyn std::error::Error>>;
+
+    struct Fx {
+        s: Session,
+        /// The ground plan's closed wall outline.
+        walls: Id,
+        /// The section's upright on WALL-EXT at u = 4000, which is x = 3000 in the plans.
+        upright: Id,
+        sec: Id,
+        ceiling: Id,
+        level: u64,
+    }
+
+    fn id(v: &Value) -> T<Id> {
+        Ok(Id(v.as_u64().ok_or("no id")?))
+    }
+
+    fn draw(s: &mut Session, on: &str, cmd: &str, p: Value) -> T<Id> {
+        layer(s, on)?;
+        Ok(Id(u64::from_str_radix(&new_handle(s, cmd, p)?, 16)?))
+    }
+
+    /// A 5000 x 4000 outline on the ground plan under a plan at 3000, section `A-A` along y = 2000
+    /// from x = -1000 whose local (x, y) is (u, z), and the empty ceiling plan of the ceiling drawn
+    /// there at 2700, edited. Observers installed.
+    fn house() -> T<Fx> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        crate::maintain::install(&mut s);
+        let ground = id(&s.execute("lambproject", &json!({}))?["viewId"])?;
+        let outline = json!({ "vertices": [[0, 0], [5000, 0], [5000, 4000], [0, 4000]], "closed": true });
+        let walls = draw(&mut s, "WALL-EXT", "pline", outline)?;
+        s.execute("newoffsetplan", &json!({ "mode": "height", "floorElevationMm": 3000, "name": "Upper", "inferLines": false }))?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        let cut = json!({
+            "name": "A-A", "hostViewId": ground.0, "cutFrom": {"x": -1000, "y": 2000}, "cutTo": {"x": 9000, "y": 2000}, "inferLines": false
+        });
+        let sec = id(&s.execute("newsectionline", &cut)?["viewId"])?;
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        let upright = draw(&mut s, "WALL-EXT", "line", json!({ "points": [[4000, 0], [4000, 3000]] }))?;
+        draw(&mut s, "CEILING", "line", json!({ "points": [[1500, 2700], [5500, 2700]] }))?;
+        let r = s.execute("newceilingplan", &json!({ "viewId": sec.0, "at": {"x": 3000, "y": 2700} }))?;
+        let (ceiling, level) = (id(&r["viewId"])?, r["levelId"].as_u64().ok_or("no level")?);
+        Ok(Fx { s, walls, upright, sec, ceiling, level })
+    }
+
+    /// A closed outline and an open line, both `cut`, and a `seen` line, in the edited view.
+    fn bulkheads(s: &mut Session) -> T<[Id; 3]> {
+        let outline = json!({ "vertices": [[1000, 1000], [2000, 1000], [2000, 3000], [1000, 3000]], "closed": true });
+        let closed = draw(s, "BULKHEAD", "pline", outline)?;
+        let open = draw(s, "BULKHEAD", "line", json!({ "points": [[2500, 1000], [2500, 3000]] }))?;
+        let seen = draw(s, "BULKHEAD", "line", json!({ "points": [[3500, 1000], [3500, 3000]] }))?;
+        s.execute("setrole", &json!({ "handles": [format!("{:X}", seen.0)], "role": "seen" }))?;
+        Ok([closed, open, seen])
+    }
+
+    /// The 3D, and what each view shows of it.
+    type Derived = (SynthesisResult, Vec<(Id, Vec<DerivedSolidCut>, Option<Vec<SeenLine>>)>);
+
+    fn derived(s: &Session) -> T<Derived> {
+        let dp = DrawingProject::new(s.doc()?)?;
+        let made = synthesize(&dp)?;
+        let mut shown = Vec::new();
+        for v in dp.views() {
+            let cuts = compute_solid_cuts_for_view(&dp, v.id, Some(&made.solids))?;
+            shown.push((v.id, cuts, compute_seen_lines_for_view(&dp, v.id, &made.solids)?));
+        }
+        Ok((made, shown))
+    }
+
+    /// The lines the two sweeps would draw if every view were new.
+    fn swept(s: &Session) -> T<Vec<(Id, EntityGeometry)>> {
+        let mut d = s.doc()?.clone();
+        let mut next = d.handseed;
+        let mut mint = || {
+            next += 1;
+            Id(next)
+        };
+        let mut m = DrawingProjectMut::new(&mut d)?;
+        let all: HashSet<Id> = m.views().map(|v| v.id).collect();
+        let cuts = reconcile_solid_cut_lines_once(&mut m, None, &mut mint)?;
+        let seen = reconcile_seen_lines(&mut m, &all, &mut mint)?;
+        Ok(cuts.created_entities.into_iter().chain(seen.result.created_entities).map(|c| (c.view_id, c.entity.geometry)).collect())
+    }
+
+    fn listed(s: &mut Session) -> T<(Vec<Issue>, Value)> {
+        let core = find_issues(&DrawingProject::new(s.doc()?)?)?;
+        Ok((core, s.execute("resolve", &json!({}))?))
+    }
+
+    #[test]
+    fn what_is_drawn_in_a_ceiling_plan_makes_nothing_in_3d_and_no_issue() -> R {
+        let Fx { mut s, walls, sec, ceiling, .. } = house()?;
+        let (was, was_swept, was_listed) = (derived(&s)?, swept(&s)?, listed(&mut s)?);
+        assert_eq!(was.0.solids.iter().map(|x| x.entity_ids.clone()).collect::<Vec<_>>(), [vec![walls]]);
+        let (_, cuts, seen) = was.1.iter().find(|x| x.0 == ceiling).ok_or("no ceiling plan")?;
+        assert!(cuts.is_empty() && seen.as_ref().is_some_and(Vec::is_empty), "the walls under it are not drawn in it");
+        assert!(was_swept.iter().any(|x| x.0 == sec) && !was_swept.iter().any(|x| x.0 == ceiling), "{was_swept:?}");
+        assert!(was_listed.0.iter().any(|i| i.entity_ids == [walls]), "the walls' own height is a default");
+
+        let drawn = bulkheads(&mut s)?;
+        {
+            let dp = DrawingProject::new(s.doc()?)?;
+            let roles: Vec<LineRole> = dp.entities(ceiling).map(|e| dp.role_of(&e)).collect();
+            assert_eq!(roles, [LineRole::Cut, LineRole::Cut, LineRole::Seen]);
+        }
+        assert_eq!(derived(&s)?, was);
+        assert_eq!(swept(&s)?, was_swept);
+        assert_eq!(listed(&mut s)?, was_listed);
+
+        for line in drawn {
+            let group = property_group(s.doc()?, &[Handle(line.0)], 0).ok_or("no group")?;
+            assert_eq!((group.segments, group.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>()), (0, vec!["Role"]));
+        }
+        let group = property_group(s.doc()?, &[Handle(walls.0)], 0).ok_or("no group")?;
+        assert!(group.segments == 4 && group.rows.iter().any(|r| r.label == "Height source"), "{group:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_ceiling_plans_line_links_to_the_sections_and_they_move_together() -> R {
+        let Fx { mut s, upright, sec, ceiling, .. } = house()?;
+        let wall = draw(&mut s, "WALL-EXT", "line", json!({ "points": [[3000, 1000], [3000, 3000]] }))?;
+        let links = read_document(s.doc()?)?.links;
+        let [link] = &links[..] else { return Err(format!("not one link: {links:?}").into()) };
+        assert!([link.a.entity_id, link.b.entity_id].contains(&wall) && [link.a.entity_id, link.b.entity_id].contains(&upright));
+        let on_upright = if link.a.entity_id == upright { &link.a } else { &link.b };
+        assert!((on_upright.segment_param - 0.9).abs() < 1e-6, "2700 of 3000: {on_upright:?}");
+
+        let xs = |s: &Session| -> T<(f64, f64)> {
+            let dp = DrawingProject::new(s.doc()?)?;
+            let x = |line: Id| dp.entity(line).and_then(|e| e.polyline.map(|p| p.start.x)).ok_or("no line");
+            Ok((x(wall)?, x(upright)?))
+        };
+        let near = |(a, b): (f64, f64), (c, d): (f64, f64)| (a - c).abs() < 1e-6 && (b - d).abs() < 1e-6;
+        assert!(near(xs(&s)?, (3000.0, 4000.0)));
+        for (view, line, by, then) in [(ceiling, wall, 200, (3200.0, 4200.0)), (sec, upright, -500, (2700.0, 3700.0))] {
+            s.execute("editview", &json!({ "viewId": view.0 }))?;
+            s.set_travel(vec![link.id.0]);
+            s.execute("move", &json!({ "handles": [format!("{:X}", line.0)], "delta": [by, 0] }))?;
+            assert!(near(xs(&s)?, then), "{:?}", xs(&s)?);
+        }
+        assert_eq!(read_document(s.doc()?)?.links.len(), 1, "still linked");
+        Ok(())
+    }
+
+    #[test]
+    fn unplaced_and_placed_again_a_ceiling_plan_makes_solids_like_any_plan() -> R {
+        let Fx { mut s, ceiling, level, .. } = house()?;
+        let [outline, ..] = bulkheads(&mut s)?;
+        let solid = |s: &Session| -> T<bool> { Ok(derived(s)?.0.solids.iter().any(|x| x.entity_ids.contains(&outline))) };
+        assert!(!solid(&s)?);
+        s.execute("unplaceview", &json!({ "viewId": ceiling.0 }))?;
+        assert!(!solid(&s)?, "a floating plan makes none");
+        let transform = json!({ "originX": 0, "originY": 0, "rotation": 0 });
+        let place = json!({ "viewId": ceiling.0, "kind": "plan", "levelId": level, "cutElevation": 2700, "transform": transform });
+        s.execute("placeview", &place)?;
+        assert!(solid(&s)?);
+        Ok(())
     }
 }

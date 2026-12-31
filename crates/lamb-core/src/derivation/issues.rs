@@ -107,12 +107,13 @@ fn linked_vertical_entity_ids(doc: &impl ProjectRead, entity: Id, segment_index:
     ids
 }
 
-/// Every unresolved gap in the project, in a stable, fully ordered priority list.
+/// Every unresolved gap in the project, in a stable, fully ordered priority list. The heights of a
+/// ceiling plan's lines are no gap: they make nothing in 3D. A stale link of theirs is one.
 pub fn find_issues(doc: &impl ProjectRead) -> Result<Vec<Issue>, String> {
     let mut issues: Vec<Issue> = Vec::new();
 
     for view in doc.views() {
-        if view.kind != ViewKind::Plan || view.placement.is_none() {
+        if view.kind != ViewKind::Plan || view.placement.is_none() || view.ceiling {
             continue;
         }
         for entity in doc.entities(view.id) {
