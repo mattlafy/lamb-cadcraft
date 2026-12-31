@@ -12,8 +12,7 @@
 //!   `{applied, polylines, skipped, message}`.
 //!
 //! `handles` absent: the current selection. Skipped and counted: anything that is no polyline, a
-//! polyline with width, facing down or in a tilted plane (its tags don't draw in place), objects on
-//! locked layers.
+//! polyline with width or in a tilted plane (its tags don't draw), objects on locked layers.
 //!
 //! **The test for one corner** ([`sharp_corner`]): the neighbours' full lines or circles cross at the
 //! sharp point, and tagging that point must give the drawn segment back. When two arcs in a row could
@@ -216,11 +215,11 @@ struct Target {
 fn target(s: &Session, h: Handle) -> Option<Target> {
     let e = s.doc().ok()?.entity(h)?;
     let EntityKind::LwPolyline(stored) = &e.kind else { return None };
-    if has_width(e) || e.common.extrusion.z < 0.0 || is_locked(s, h) || to_polyline(e).is_err() {
+    if has_width(e) || is_locked(s, h) || to_polyline(e).is_err() {
         return None;
     }
     let data = read_entity_data(&e.common).ok()?;
-    let mut poly = lw_to_polyline(stored, false, &mut Vec::new())?;
+    let mut poly = lw_to_polyline(stored, &mut Vec::new())?;
     apply_corners(&mut poly, &data.corners);
     Some(Target { handle: h, stored: stored.clone(), poly, data })
 }
@@ -488,7 +487,7 @@ pub(crate) fn restorechamfers_machine(_s: &Session) -> Result<Box<dyn Interactiv
 mod tests {
     //! Driven through the typed commands with the observers installed. The registries are
     //! process-global: every test calls [`crate::commands::install_app`] first, which registers once.
-    use cadcraft_doc::{Common, Entity, Space};
+    use cadcraft_doc::{Entity, Space};
     use cadcraft_render::{Options, build};
     use lamb_core::geometry::polyline::CornerEntry;
 
@@ -875,20 +874,16 @@ mod tests {
     }
 
     #[test]
-    fn a_polyline_facing_down_is_skipped() -> R {
+    fn a_polyline_facing_down_is_restored_where_it_is_drawn() -> R {
         let mut s = session()?;
-        let kind = EntityKind::LwPolyline(LwPolyline {
-            vertices: ROUNDED.iter().map(|&(x, y, bulge)| PolyVertex { bulge, ..PolyVertex::new(Vec2::new(x, y)) }).collect(),
-            closed: true,
-            const_width: 0.0,
-            elevation: 0.0,
-            plinegen: false,
-        });
-        let common = Common { extrusion: cadcraft_geom::Vec3::new(0.0, 0.0, -1.0), ..Common::default() };
-        let h = s.doc_mut()?.add(&Space::Model, common, kind)?;
-        for cmd in ["restorefillets", "applycorners"] {
-            assert_eq!(s.execute(cmd, &json!({ "handles": [h.hex()] }))?["skipped"], 1);
-        }
+        let h = draw(&mut s, &ROUNDED, true, &[])?;
+        s.doc_mut()?.modify_entity(h, |e| e.common.extrusion.z = -1.0)?;
+        let drawn = painted(&s, h)?;
+        assert_eq!(s.execute("restorefillets", &json!({ "handles": [h.hex()] }))?["restored"], 4);
+        assert_vertices(&s, h, &SHARP)?;
+        assert_tags(&s, h, &rounded_tags())?;
+        assert_painted_alike(&drawn, &painted(&s, h)?);
+        assert_eq!(s.execute("applycorners", &json!({ "handles": [h.hex()] }))?["applied"], 4);
         assert_vertices(&s, h, &ROUNDED)
     }
 

@@ -7,8 +7,11 @@
 //! turns a `Polyline2` back into the simplest entity kind. What a `Polyline2` cannot carry (Z,
 //! thickness, widths) is dropped with a [`Flattened`] warning rather than refused; an extrusion
 //! other than `(0,0,±1)` or a kind that does not participate is [`Unsupported`].
+//!
+//! CADCraft holds every object in world coordinates, one facing down (`(0,0,-1)`) included: its
+//! readers mirror the file's points and arcs. So nothing is mirrored here (LAMB T876).
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use cadcraft_doc::{Arc, Circle, Entity, EntityKind, Line, LwPolyline};
 use cadcraft_geom::{PolyVertex, Vec2, Vec3, arc_to_bulge};
@@ -69,31 +72,10 @@ fn push_once(w: &mut Vec<Flattened>, f: Flattened) {
     }
 }
 
-/// `Some(false)` for `(0,0,1)`, `Some(true)` for `(0,0,-1)` (mirrored OCS), `None` otherwise.
-fn mirrored(extrusion: Vec3) -> Option<bool> {
+/// Whether the extrusion is `(0,0,1)` or `(0,0,-1)`: the object lies in a plane parallel to XY.
+fn in_plan(extrusion: Vec3) -> bool {
     let len = extrusion.len();
-    if len <= 0.0 || !len.is_finite() {
-        return None;
-    }
-    let cos = extrusion.z / len;
-    let max = deg_to_rad(TOLERANCE.angle_deg).cos();
-    if cos >= max {
-        Some(false)
-    } else if cos <= -max {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-/// OCS -> WCS for a `(0,0,-1)` extrusion: X mirrors, bulges negate.
-fn mirror(p: &Polyline2) -> Polyline2 {
-    let m = |q: Point2| Point2 { x: -q.x, y: q.y };
-    Polyline2 {
-        start: m(p.start),
-        segments: p.segments.iter().map(|s| PolySegment { to: m(s.to), bulge: -s.bulge, corner_at_to: s.corner_at_to }).collect(),
-        closed: p.closed,
-    }
+    len > 0.0 && len.is_finite() && (extrusion.z / len).abs() >= deg_to_rad(TOLERANCE.angle_deg).cos()
 }
 
 fn seg(to: Point2, bulge: f64) -> PolySegment {
@@ -103,10 +85,8 @@ fn seg(to: Point2, bulge: f64) -> PolySegment {
 /// An entity as a WCS `Polyline2`.
 ///
 /// - Line: open, one straight segment `a -> b` (Line ignores extrusion).
-/// - Arc: open, one CCW segment from the start point to the end point. Under a `(0,0,-1)`
-///   extrusion the WCS arc runs from the image of the OCS end to the image of the OCS start, so
-///   it is still CCW (angles map `θ -> π - θ`).
-/// - Circle: exactly `circle_as_polyline` of the WCS circle.
+/// - Arc: open, one CCW segment from the start point to the end point, whichever way it faces.
+/// - Circle: exactly `circle_as_polyline` of it.
 /// - LwPolyline: segment `i` runs to vertex `i+1` with vertex `i`'s bulge; a closed one gets an
 ///   explicit closing segment (lamb-core has no implicit one), after dropping a last vertex that
 ///   repeats the first.
@@ -125,18 +105,21 @@ pub fn to_polyline(e: &Entity) -> Result<Converted, Unsupported> {
             Polyline2 { start: Point2 { x: a.x, y: a.y }, segments: vec![seg(Point2 { x: b.x, y: b.y }, 0.0)], closed: false }
         }
         EntityKind::Circle(Circle { center, radius }) => {
-            let flip = mirrored(e.common.extrusion).ok_or_else(|| fail(UnsupportedReason::Extrusion))?;
+            if !in_plan(e.common.extrusion) {
+                return Err(fail(UnsupportedReason::Extrusion));
+            }
             if center.z != 0.0 {
                 push_once(&mut warnings, Flattened::Elevation);
             }
             if *radius < TOLERANCE.coincidence_mm {
                 return Err(fail(UnsupportedReason::Degenerate));
             }
-            let cx = if flip { -center.x } else { center.x };
-            circle_as_polyline(&CircleFit { center: Point2 { x: cx, y: center.y }, radius: *radius })
+            circle_as_polyline(&CircleFit { center: Point2 { x: center.x, y: center.y }, radius: *radius })
         }
         EntityKind::Arc(Arc { center, radius, start, end }) => {
-            let flip = mirrored(e.common.extrusion).ok_or_else(|| fail(UnsupportedReason::Extrusion))?;
+            if !in_plan(e.common.extrusion) {
+                return Err(fail(UnsupportedReason::Extrusion));
+            }
             if center.z != 0.0 {
                 push_once(&mut warnings, Flattened::Elevation);
             }
@@ -144,20 +127,21 @@ pub fn to_polyline(e: &Entity) -> Result<Converted, Unsupported> {
             if sweep < deg_to_rad(TOLERANCE.angle_deg) || *radius < TOLERANCE.coincidence_mm {
                 return Err(fail(UnsupportedReason::Degenerate));
             }
-            let (cx, a0, a1) = if flip { (-center.x, PI - end, PI - start) } else { (center.x, *start, *end) };
-            let at = |a: f64| Point2 { x: cx + radius * a.cos(), y: center.y + radius * a.sin() };
-            Polyline2 { start: at(a0), segments: vec![seg(at(a1), arc_to_bulge(sweep))], closed: false }
+            let at = |a: f64| Point2 { x: center.x + radius * a.cos(), y: center.y + radius * a.sin() };
+            Polyline2 { start: at(*start), segments: vec![seg(at(*end), arc_to_bulge(sweep))], closed: false }
         }
         EntityKind::LwPolyline(lw) => {
-            let flip = mirrored(e.common.extrusion).ok_or_else(|| fail(UnsupportedReason::Extrusion))?;
-            lw_to_polyline(lw, flip, &mut warnings).ok_or_else(|| fail(UnsupportedReason::Degenerate))?
+            if !in_plan(e.common.extrusion) {
+                return Err(fail(UnsupportedReason::Extrusion));
+            }
+            lw_to_polyline(lw, &mut warnings).ok_or_else(|| fail(UnsupportedReason::Degenerate))?
         }
         _ => return Err(fail(UnsupportedReason::NonParticipating)),
     };
     Ok(Converted { polyline, warnings })
 }
 
-pub(crate) fn lw_to_polyline(lw: &LwPolyline, flip: bool, warnings: &mut Vec<Flattened>) -> Option<Polyline2> {
+pub(crate) fn lw_to_polyline(lw: &LwPolyline, warnings: &mut Vec<Flattened>) -> Option<Polyline2> {
     if lw.elevation != 0.0 {
         push_once(warnings, Flattened::Elevation);
     }
@@ -180,8 +164,7 @@ pub(crate) fn lw_to_polyline(lw: &LwPolyline, flip: bool, warnings: &mut Vec<Fla
         let last_bulge = verts.last().map_or(0.0, |v| v.bulge);
         segments.push(seg(p2(first.p), last_bulge));
     }
-    let p = Polyline2 { start: p2(first.p), segments, closed: lw.closed };
-    Some(if flip { mirror(&p) } else { p })
+    Some(Polyline2 { start: p2(first.p), segments, closed: lw.closed })
 }
 
 /// The simplest entity kind for a WCS `Polyline2`: a `Circle` when `polyline_as_circle` says so,

@@ -93,7 +93,7 @@ struct DrawnForm {
 /// tags are not drawn (width, or a polyline LAMB can't convert).
 fn drawn_form(e: &Entity, corners: &[CornerEntry]) -> Option<DrawnForm> {
     let pl = plain(e)?;
-    let mut poly = lw_to_polyline(pl, false, &mut Vec::new())?;
+    let mut poly = lw_to_polyline(pl, &mut Vec::new())?;
     apply_corners(&mut poly, corners);
     let mut seen = HashSet::new();
     let tags: Vec<CornerEntry> =
@@ -219,7 +219,7 @@ fn rebuilt(pl: &LwPolyline, held: &[Held]) -> Option<(LwPolyline, Polyline2, Vec
         i += 1;
     }
     let polyline = with_vertices(pl, vertices);
-    let mut poly = lw_to_polyline(&polyline, false, &mut Vec::new())?;
+    let mut poly = lw_to_polyline(&polyline, &mut Vec::new())?;
     // A closed polyline whose ends meet loses a vertex in LAMB, and the tags would count wrong.
     let open_end = usize::from(!poly.closed);
     if poly.segments.len() + open_end != polyline.vertices.len() {
@@ -536,6 +536,16 @@ mod tests {
         // The arc bulges down to (500, -250) and meets the vertical line at an acute angle.
         let (d, h) = drawing(&[(0.0, 0.0, 0.5), (1000.0, 0.0, 0.0), (1000.0, -1000.0, 0.0)], false, &[fillet(1, 50.0)])?;
         assert_eq!(comes_back(&d, h)?, [Some(1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_polyline_facing_down_is_written_where_it_is_drawn_and_comes_back() -> R {
+        let (mut d, h) = filleted_rectangle()?;
+        let up = drawn(&d, h)?;
+        d.modify_entity(h, |e| e.common.extrusion.z = -1.0)?;
+        assert_same(&drawn(&d, h)?, &up);
+        assert_eq!(comes_back(&d, h)?, [Some(1), Some(3), Some(5), Some(7)]);
         Ok(())
     }
 
