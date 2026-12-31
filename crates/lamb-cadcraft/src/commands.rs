@@ -1331,6 +1331,12 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_WALLS)
             .also(ALSO_MODIFY_WALLS)
             .interactive(crate::restorecorners::restorechamfers_machine),
+        CommandSpec::new("applycorners", "Apply Corners", crate::restorecorners::applycorners)
+            .alias(&["acorner"])
+            .params("{handles?} → {applied, polylines, skipped, message}")
+            .menu(MENU_WALLS)
+            .also(ALSO_MODIFY_WALLS)
+            .interactive(crate::restorecorners::applycorners_machine),
         CommandSpec::new("resolve", "Review Issues", crate::resolvecmd::resolve)
             .alias(&["res"])
             .params("{}")
@@ -1457,6 +1463,7 @@ mod tests {
                     "studmove",
                     "restorefillets",
                     "restorechamfers",
+                    "applycorners",
                     "resolve",
                 ],
             ),

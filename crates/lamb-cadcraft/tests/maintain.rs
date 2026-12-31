@@ -1273,10 +1273,10 @@ fn fillet_closing_a_polyline_reindexes_its_links() -> R {
     Ok(())
 }
 
-/// LAMB T859: RESTORECHAMFERS keeps a link on a straight side at its crossing
-/// while the side gets another number, and one undo brings the wall and the link back.
+/// LAMB T859, T860: RESTORECHAMFERS and APPLYCORNERS keep a link on a straight side at its crossing
+/// while the side gets another number, and one undo each brings the wall and the link back.
 #[test]
-fn restoring_a_corner_keeps_the_link_on_the_side() -> R {
+fn restoring_and_applying_a_corner_keep_the_link_on_the_side() -> R {
     register();
     // A 50/75 cut at (1000, -2000); the side after it, x = 1000, crosses at (1000, 0).
     let wall: &[[f64; 2]] = &[[-2000.0, -2000.0], [950.0, -2000.0], [1000.0, -1925.0], [1000.0, 1000.0]];
@@ -1291,12 +1291,17 @@ fn restoring_a_corner_keeps_the_link_on_the_side() -> R {
     install_link_maintenance(&mut s);
     hold_at(&s, &[(link, at)])?;
     s.execute("editview", &json!({"viewId": plan_view.0}))?;
-    s.set_travel(vec![link.0]);
-    s.execute("restorechamfers", &json!({"handles": [hex(e)], "distance1": 50, "distance2": 75}))?;
-    assert_eq!(resolved_segments(&poly(s.doc()?, e)?).len(), 2);
-    assert_eq!(seg_on(&find_link(&links(&s)?, link)?, e), 1);
-    assert_eq!(poly(s.doc()?, face)?, face_drawn, "nothing travels");
-    hold_at(&s, &[(link, at)])?;
+    let steps =
+        [("restorechamfers", json!({"handles": [hex(e)], "distance1": 50, "distance2": 75}), 1), ("applycorners", json!({"handles": [hex(e)]}), 2)];
+    for (cmd, params, segment) in &steps {
+        s.set_travel(vec![link.0]);
+        s.execute(cmd, params)?;
+        assert_eq!(resolved_segments(&poly(s.doc()?, e)?).len(), segment + 1, "{cmd}");
+        assert_eq!(seg_on(&find_link(&links(&s)?, link)?, e), *segment, "{cmd}");
+        assert_eq!(poly(s.doc()?, face)?, face_drawn, "{cmd}: nothing travels");
+        hold_at(&s, &[(link, at)])?;
+    }
+    s.undo()?;
     s.undo()?;
     assert_eq!(links(&s)?, original);
     assert_eq!(poly(s.doc()?, e)?, drawn);

@@ -1,11 +1,15 @@
 //! RESTOREFILLETS and RESTORECHAMFERS turn corners drawn as real arcs and cuts in the selected
-//! polylines back into virtual ones (LAMB T859). The drawn shape stays as it was.
+//! polylines back into virtual ones (LAMB T859); APPLYCORNERS does the opposite (LAMB T860). The
+//! drawn shape stays as it was.
 //!
 //! - `restorefillets {handles?}` (`rfillet`): every arc segment that is a fillet of its two
 //!   neighbours, whether or not FILLET made it. → `{restored, polylines, skipped, message}`.
 //! - `restorechamfers {handles?, distance1, distance2?}` (`rchamfer`): every straight segment
 //!   between two straight ones whose set-backs from the sharp corner are the two distances, in
 //!   either order. A cut doesn't say it is a corner, so the distances are required.
+//! - `applycorners {handles?}` (`acorner`): the virtual corners become the arcs and cuts already
+//!   drawn. A tag the geometry doesn't admit draws sharp: its vertex stays and the tag goes. →
+//!   `{applied, polylines, skipped, message}`.
 //!
 //! `handles` absent: the current selection. Skipped and counted: anything that is no polyline, a
 //! polyline with width, facing down or in a tilted plane (its tags don't draw in place), objects on
@@ -29,7 +33,7 @@ use cadcraft_engine::cmd::machines::{SelOutcome, SelectPhase, SelectRun};
 use cadcraft_engine::units::parse_distance;
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::{PolyVertex, Vec2};
-use lamb_core::geometry::fillet::{apparent_curve_intersections, bulge_for_arc, curve_from_edge, resolve_virtual_corner};
+use lamb_core::geometry::fillet::{apparent_curve_intersections, bulge_for_arc, curve_from_edge, resolve_virtual_corner, resolve_virtual_polyline};
 use lamb_core::geometry::polyline::{ResolvedSegment, arc_from_bulge, is_arc, resolved_segments, virtual_corner_at, virtual_corner_entries};
 use lamb_core::geometry::tolerance::{TOLERANCE, deg_to_rad};
 use lamb_core::geometry::{Point2, PolySegment, Polyline2, VirtualCornerEntry};
@@ -382,10 +386,28 @@ pub(crate) fn restorechamfers(s: &mut Session, p: &Value) -> Result<Value> {
     restore_selected(s, CMD, p, Find::Chamfers { distance1, distance2 })
 }
 
+/// APPLYCORNERS.
+pub(crate) fn applycorners(s: &mut Session, p: &Value) -> Result<Value> {
+    let (applied, polylines, skipped) = edit_selected(s, "applycorners", p, |t| {
+        let tags = std::mem::take(&mut t.data.corners);
+        (!tags.is_empty()).then(|| (tags.len(), resolve_virtual_polyline(&t.poly)))
+    })?;
+    let message = if applied == 0 {
+        "No virtual corners in the selection.".to_owned()
+    } else {
+        format!("{} applied in {}.", count(applied, "corner"), count(polylines, "polyline"))
+    };
+    Ok(json!({ "applied": applied, "polylines": polylines, "skipped": skipped, "message": with_skipped(message, skipped) }))
+}
+
 // ---------------- interactive ----------------
 
 pub(crate) fn restorefillets_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
     Ok(Box::new(SelectRun::new("restorefillets", "RESTOREFILLETS")))
+}
+
+pub(crate) fn applycorners_machine(_s: &Session) -> Result<Box<dyn Interactive>> {
+    Ok(Box::new(SelectRun::new("applycorners", "APPLYCORNERS")))
 }
 
 /// RESTORECHAMFERS: select objects, then the two distances.
@@ -706,6 +728,7 @@ mod tests {
         for (cmd, message) in [
             ("restorefillets", "No fillets found in the selection. 3 objects skipped."),
             ("restorechamfers", "No chamfers found in the selection. 3 objects skipped."),
+            ("applycorners", "No virtual corners in the selection. 3 objects skipped."),
         ] {
             let before = s.doc()?.entity_count();
             assert_eq!(s.execute(cmd, &hs)?["message"], message);
@@ -714,6 +737,62 @@ mod tests {
         s.undo()?;
         assert!(s.doc()?.entity(last).is_none(), "undo takes back the drawing of the last polyline");
         Ok(())
+    }
+
+    #[test]
+    fn applycorners_makes_three_fillets_and_a_chamfer_real() -> R {
+        let mut s = session()?;
+        // The wrap corner's arc is the closing segment, so the polyline starts at its far end.
+        let h = draw(&mut s, &SHARP, true, &[fillet(0, 15.0), fillet(1, 10.0), chamfer(2, 20.0, 30.0), fillet(3, 5.0)])?;
+        let plain = draw(&mut s, &SHARP, true, &[])?;
+        s.doc_mut()?.modify_entity(h, |e| {
+            if let EntityKind::LwPolyline(p) = &mut e.kind {
+                p.elevation = 7.0;
+                p.plinegen = true;
+            }
+        })?;
+        let (before, drawn, untouched) = (entity(&s, h)?, painted(&s, h)?, entity(&s, plain)?);
+        let r = s.execute("applycorners", &json!({ "handles": [h.hex(), plain.hex()] }))?;
+        assert_eq!(r, json!({ "applied": 4, "polylines": 1, "skipped": 0, "message": "4 corners applied in 1 polyline." }));
+        let mut want = ROUNDED;
+        want[3] = (200.0, 80.0, 0.0);
+        want[4] = (170.0, 100.0, 0.0);
+        assert_vertices(&s, h, &want)?;
+        assert_tags(&s, h, &[])?;
+        let now = stored(&s, h)?;
+        assert_eq!((now.elevation, now.plinegen, now.closed), (7.0, true, true));
+        assert_painted_alike(&drawn, &painted(&s, h)?);
+        assert_eq!(entity(&s, plain)?, untouched);
+        s.undo()?;
+        assert_eq!(entity(&s, h)?, before, "one undo brings back the vertices and the tags");
+        Ok(())
+    }
+
+    #[test]
+    fn applycorners_drops_a_tag_the_geometry_does_not_admit() -> R {
+        let mut s = session()?;
+        let vs = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 80.0, 0.0)];
+        let h = draw(&mut s, &vs, false, &[fillet(1, 200.0)])?;
+        assert_eq!(s.execute("applycorners", &json!({ "handles": [h.hex()] }))?["message"], "1 corner applied in 1 polyline.");
+        assert_vertices(&s, h, &vs)?;
+        assert_tags(&s, h, &[])
+    }
+
+    #[test]
+    fn restore_and_apply_undo_each_other() -> R {
+        let mut s = session()?;
+        let real = draw(&mut s, &ROUNDED, true, &[])?;
+        let tagged = draw(&mut s, &SHARP, true, &rounded_tags())?;
+        for cmd in ["restorefillets", "applycorners"] {
+            s.execute(cmd, &json!({ "handles": [real.hex()] }))?;
+        }
+        assert_vertices(&s, real, &ROUNDED)?;
+        assert_tags(&s, real, &[])?;
+        for cmd in ["applycorners", "restorefillets"] {
+            s.execute(cmd, &json!({ "handles": [tagged.hex()] }))?;
+        }
+        assert_vertices(&s, tagged, &SHARP)?;
+        assert_tags(&s, tagged, &rounded_tags())
     }
 
     fn dimension(s: &mut Session, p1: [f64; 2], p2: [f64; 2], at: [f64; 2]) -> Res<Handle> {
@@ -745,6 +824,8 @@ mod tests {
         s.execute("restorefillets", &json!({ "handles": [h.hex()] }))?;
         assert_eq!(attached(&s, far)?, (far_at.0, on(2, 3)));
         assert_eq!(attached(&s, near)?, (near_at.0, vec![("p13".to_owned(), 0)]), "the arc's end is no vertex now");
+        s.execute("applycorners", &json!({ "handles": [h.hex()] }))?;
+        assert_eq!(attached(&s, far)?, far_at);
         Ok(())
     }
 
@@ -763,6 +844,11 @@ mod tests {
         assert!(s.running.is_none());
         assert_eq!(tags(&s, h)?.len(), 4);
         assert!(s.log.iter().any(|l| l == "4 fillets restored in 1 polyline."), "{:?}", s.log);
+        s.start("acorner")?;
+        s.input(Input::Pick(vec![h]))?;
+        s.input(Input::Enter)?;
+        assert_tags(&s, h, &[])?;
+        assert!(s.log.iter().any(|l| l == "4 corners applied in 1 polyline."), "{:?}", s.log);
 
         let cut = draw(&mut s, &CUT, true, &[])?;
         s.start("rchamfer")?;
@@ -800,7 +886,9 @@ mod tests {
         });
         let common = Common { extrusion: cadcraft_geom::Vec3::new(0.0, 0.0, -1.0), ..Common::default() };
         let h = s.doc_mut()?.add(&Space::Model, common, kind)?;
-        assert_eq!(s.execute("restorefillets", &json!({ "handles": [h.hex()] }))?["skipped"], 1);
+        for cmd in ["restorefillets", "applycorners"] {
+            assert_eq!(s.execute(cmd, &json!({ "handles": [h.hex()] }))?["skipped"], 1);
+        }
         assert_vertices(&s, h, &ROUNDED)
     }
 }
