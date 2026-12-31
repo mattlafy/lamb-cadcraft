@@ -1,19 +1,25 @@
-//! OPENINGNOTE (LAMB T800): what the drafter types on a door or window — its type, remarks and a
-//! mark that no longer renumbers.
+//! OPENINGNOTE (LAMB T800): what the drafter types on a door or window — its type, remarks, height,
+//! sill and a mark that no longer renumbers.
 //!
 //! It is stored, not drawn: an [`OpeningRecord`] on the document — its plan, the opening's plan-local
-//! midpoint and the three texts, empty where nothing is typed. A record with all three empty is
-//! dropped. [`matched`] says which opening reads which record: on the record's plan, the nearest
-//! pair first, no further apart than half the opening's width, one record to one opening. A record
+//! midpoint, the three texts, empty where nothing is typed, and the two sizes. A record with none of
+//! the five is dropped. [`matched`] says which opening reads which record: on the record's plan, the
+//! nearest pair first, no further apart than half the opening's width, one record to one opening. A record
 //! whose opening is gone stays and is shown nowhere. [`crate::schedule`] shows the texts: a typed
 //! mark wherever the computed one would be, and computed marks skip it.
 //!
-//! `openingnote {viewId?, at, type?, remarks?, mark?}` (`onote`): `viewId` defaults to the edited
-//! plan, which must be placed; `at` is plan-local and takes the nearest opening whose midpoint is
+//! The height and sill (LAMB T869) are for the schedule only: each shows where neither a section nor a
+//! linked elevation draws one, SETCHECK then counts it as there, and no wall, link, 3D, elevation mark
+//! or dimension reads it. A drawn one always wins, and the message says so. One typed without the other
+//! fills in nothing for it.
+//!
+//! `openingnote {viewId?, at, type?, remarks?, height?, sill?, mark?}` (`onote`): `viewId` defaults to
+//! the edited plan, which must be placed; `at` is plan-local and takes the nearest opening whose midpoint is
 //! within half its width plus its wall's width. An absent or null text keeps what is there; an empty
-//! one or a single `-` clears it. A mark typed for another opening is refused (case apart). One undo
-//! step, none when nothing changes. Returns `{mark, type, remarks, typedMark, message}`, `mark` being
-//! the one shown and the others null when unset. Nothing is ever suggested.
+//! one or a single `-` clears it. `height` and `sill` do the same and take a number or a distance as the
+//! command line does, over 0 and 0 or more; anything else is refused. A mark typed for another opening
+//! is refused (case apart). One undo step, none when nothing changes. Returns `{mark, type, remarks,
+//! height, sill, typedMark, message}`, `mark` being the one shown and the others as typed, null when unset. Nothing is ever suggested.
 //!
 //! [`opening_note_observer`] keeps a record on its opening: when a command moves the opening that read
 //! the record before it, found again by its `opening_entity_ids`, the record's point goes to the new
@@ -23,6 +29,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cadcraft_doc::Drawing;
+use cadcraft_engine::units::parse_distance;
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::point::dist2;
@@ -32,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{bad, edited_view, id_value, other, point_param};
 use crate::project::DrawingProject;
-use crate::schedule::{Opening, block_token, openings, openings_in};
+use crate::schedule::{Opening, OpeningRow, block_token, mm, openings, openings_in, rows_of};
 use crate::schema::{EXT_KEY, LambDocument, OpeningRecord, read_document, write_document};
 
 const CMD: &str = "openingnote";
@@ -96,6 +103,22 @@ fn text_param(p: &Value, key: &str) -> Result<Option<String>> {
     }
 }
 
+/// The size to store for `key`, `height` or `sill`: `None` keeps what is there, `Some(None)` clears it.
+fn size_param(p: &Value, key: &str) -> Result<Option<Option<f64>>> {
+    let v = match p.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(t)) if t.trim().is_empty() || t.trim() == CLEAR => return Ok(Some(None)),
+        Some(Value::String(t)) => parse_distance(t),
+        Some(v) => v.as_f64(),
+    };
+    let sill = key == "sill";
+    match v.filter(|v| v.is_finite() && (*v > 0.0 || (sill && *v == 0.0))) {
+        // Never -0.
+        Some(v) => Ok(Some(Some(v.abs()))),
+        None => Err(other(if sill { "The sill must be a distance of 0 or more" } else { "The height must be a distance over 0" })),
+    }
+}
+
 fn kind(o: &Opening) -> &'static str {
     if o.door { "door" } else { "window" }
 }
@@ -116,7 +139,46 @@ fn unset(t: &str) -> Value {
     if t.is_empty() { Value::Null } else { json!(t) }
 }
 
-/// OPENINGNOTE `{viewId?, at, type?, remarks?, mark?}`. See the module doc.
+/// Puts `new` in the place of record `r`, or last; with nothing typed on it, `r` goes.
+fn store(doc: &mut LambDocument, r: Option<usize>, new: OpeningRecord) {
+    match r {
+        Some(r) if nothing_typed(&new) => {
+            doc.opening_records.remove(r);
+        }
+        Some(r) => {
+            if let Some(slot) = doc.opening_records.get_mut(r) {
+                *slot = new;
+            }
+        }
+        None => doc.opening_records.push(new),
+    }
+}
+
+fn nothing_typed(r: &OpeningRecord) -> bool {
+    r.type_mark.is_empty() && r.remarks.is_empty() && r.mark.is_empty() && r.height.is_none() && r.sill.is_none()
+}
+
+/// The schedule's row of the `own`th opening of `found`.
+fn row_of(p: &DrawingProject<'_>, found: &[Opening], own: usize) -> Option<OpeningRow> {
+    rows_of(p, found.get(own..=own)?).pop()
+}
+
+/// What the schedule shows of the opening of row `r`, and each typed size a drawn one stands in for.
+fn told(r: &OpeningRow) -> String {
+    let text = |t: &Option<String>| t.clone().unwrap_or_else(|| "—".to_owned());
+    let size = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), mm);
+    let (height, sill) = r.shown_size();
+    let (type_mark, remarks, height, sill) = (text(&r.type_mark), text(&r.remarks), size(height), size(sill));
+    let mut out = format!("{} {}: type {type_mark}, remarks {remarks}, height {height}, sill {sill}", r.kind, r.mark);
+    for (name, drawn, typed) in [("Height", r.height, r.typed_height), ("Sill", r.sill, r.typed_sill)] {
+        if let (Some(drawn), Some(typed)) = (drawn, typed) {
+            out.push_str(&format!(". {name} {} is drawn; the typed {} is not used", mm(drawn), mm(typed)));
+        }
+    }
+    out
+}
+
+/// OPENINGNOTE `{viewId?, at, type?, remarks?, height?, sill?, mark?}`. See the module doc.
 pub(crate) fn openingnote(s: &mut Session, p: &Value) -> Result<Value> {
     let plan = match p.get("viewId") {
         None | Some(Value::Null) => edited_view(s).ok_or_else(|| other("Edit a plan first (EDITVIEW), or give `viewId`"))?,
@@ -124,6 +186,7 @@ pub(crate) fn openingnote(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let at = point_param(CMD, p, "at")?;
     let (type_mark, remarks, mark) = (text_param(p, "type")?, text_param(p, "remarks")?, text_param(p, "mark")?);
+    let (height, sill) = (size_param(p, "height")?, size_param(p, "sill")?);
     let mut d = s.doc()?.clone();
     let mut doc = read_document(&d).map_err(other)?;
     let (found, own) = pick(&DrawingProject::new(s.doc()?).map_err(other)?, plan, at).map_err(other)?;
@@ -139,60 +202,57 @@ pub(crate) fn openingnote(s: &mut Session, p: &Value) -> Result<Value> {
         type_mark: String::new(),
         remarks: String::new(),
         mark: String::new(),
+        height: None,
+        sill: None,
     });
     for (field, typed) in [(&mut new.type_mark, type_mark), (&mut new.remarks, remarks), (&mut new.mark, mark)] {
         if let Some(typed) = typed {
             *field = typed;
         }
     }
-    let empty = new.type_mark.is_empty() && new.remarks.is_empty() && new.mark.is_empty();
-    if old.as_ref().map_or(!empty, |old| *old != new) {
+    new.height = height.unwrap_or(new.height);
+    new.sill = sill.unwrap_or(new.sill);
+    if old.as_ref().map_or(!nothing_typed(&new), |old| *old != new) {
         new.at = opening.mark.at;
-        match opening.record {
-            Some(r) if empty => {
-                doc.opening_records.remove(r);
-            }
-            Some(r) => {
-                if let Some(slot) = doc.opening_records.get_mut(r) {
-                    *slot = new.clone();
-                }
-            }
-            None => {
-                new.id = Id(d.new_handle().0);
-                doc.opening_records.push(new.clone());
-            }
+        if opening.record.is_none() {
+            new.id = Id(d.new_handle().0);
         }
+        store(&mut doc, opening.record, new.clone());
         write_document(&mut d, &doc).map_err(other)?;
         *s.doc_mut()? = d;
     }
-    // The mark shown now: clearing a typed one gives the computed one back.
-    let p = DrawingProject::new(s.doc()?).map_err(other)?;
-    let shown = openings(&p).get(own).map(|o| o.mark.mark.clone()).unwrap_or_default();
-    let text = |t: &str| if t.is_empty() { "—".to_owned() } else { t.to_owned() };
-    let message = format!("{} {shown}: type {}, remarks {}", if opening.door { "Door" } else { "Window" }, text(&new.type_mark), text(&new.remarks));
+    // The row shown now: clearing a typed mark gives the computed one back.
+    let row = {
+        let p = DrawingProject::new(s.doc()?).map_err(other)?;
+        row_of(&p, &openings(&p), own).ok_or_else(|| other("No door or window there"))?
+    };
+    let message = told(&row);
     s.echo(message.clone());
     Ok(json!({
-        "mark": shown,
+        "mark": row.mark,
         "type": unset(&new.type_mark),
         "remarks": unset(&new.remarks),
+        "height": new.height,
+        "sill": new.sill,
         "typedMark": unset(&new.mark),
         "message": message,
     }))
 }
 
 /// OPENINGNOTE's interactive form, in the edited plan: `Pick a door or window`, then `Type`,
-/// `Remarks` and `Mark`, each showing what stands. Enter keeps it, `-` clears it.
+/// `Remarks`, `Height`, `Sill` and `Mark`, each showing what the schedule shows. Enter keeps what is
+/// typed, `-` clears it.
 #[derive(Default)]
 struct OpeningNote {
     plan: Option<Id>,
     at: Option<Point2>,
-    /// What stands for each of the three prompts.
-    current: [String; 3],
+    /// What stands for each of the five prompts.
+    current: [String; 5],
     /// The answers so far; null keeps.
     typed: Vec<Value>,
 }
 
-const ASKED: [&str; 3] = ["Type", "Remarks", "Mark"];
+const ASKED: [&str; 5] = ["Type", "Remarks", "Height", "Sill", "Mark"];
 
 impl Interactive for OpeningNote {
     fn name(&self) -> &'static str {
@@ -231,14 +291,25 @@ impl Interactive for OpeningNote {
             }
             return Ok(Step::Continue);
         };
-        self.typed.push(match i {
+        let answer = match i {
             Input::Enter => Value::Null,
             Input::Text(t) | Input::Keyword(t) if t.trim().is_empty() => Value::Null,
             Input::Text(t) | Input::Keyword(t) => json!(t),
             _ => return Ok(Step::Continue),
-        });
-        let [type_mark, remarks, mark] = self.typed.as_slice() else { return Ok(Step::Continue) };
-        let params = json!({ "viewId": plan.0, "at": {"x": at.x, "y": at.y}, "type": type_mark, "remarks": remarks, "mark": mark });
+        };
+        let checked = match ASKED.get(self.typed.len()) {
+            Some(&"Height") => size_param(&json!({ "height": answer }), "height"),
+            Some(&"Sill") => size_param(&json!({ "sill": answer }), "sill"),
+            _ => Ok(None),
+        };
+        if let Err(e) = checked {
+            s.echo(e.to_string());
+            return Ok(Step::Continue);
+        }
+        self.typed.push(answer);
+        let [type_mark, remarks, height, sill, mark] = self.typed.as_slice() else { return Ok(Step::Continue) };
+        let params = json!({ "viewId": plan.0, "at": {"x": at.x, "y": at.y}, "type": type_mark, "remarks": remarks,
+            "height": height, "sill": sill, "mark": mark });
         if let Err(e) = openingnote(s, &params) {
             // A refused mark is asked again; what was typed before it stands.
             s.echo(e.to_string());
@@ -255,10 +326,11 @@ impl OpeningNote {
         let taken = {
             let p = DrawingProject::new(s.doc()?).map_err(other)?;
             pick(&p, plan, at).map(|(found, own)| {
-                let Some(o) = found.get(own) else { return Default::default() };
-                let record = o.record.and_then(|r| p.document().opening_records.get(r));
-                let (type_mark, remarks) = record.map(|r| (r.type_mark.clone(), r.remarks.clone())).unwrap_or_default();
-                [type_mark, remarks, o.mark.mark.clone()]
+                let Some(r) = row_of(&p, &found, own) else { return Default::default() };
+                // A typed size as typed, a drawn one as the schedule prints it.
+                let size = |drawn: Option<f64>, typed: Option<f64>| drawn.map(mm).or_else(|| typed.map(|v| v.to_string())).unwrap_or_default();
+                let (height, sill) = (size(r.height, r.typed_height), size(r.sill, r.typed_sill));
+                [r.type_mark.unwrap_or_default(), r.remarks.unwrap_or_default(), height, sill, r.mark]
             })
         };
         match taken {
@@ -350,8 +422,10 @@ mod tests {
     use super::*;
     use crate::annotations::settled;
     use crate::annotations::tests::mark_texts;
-    use crate::schedule::tests::{elevation, opening, project, walls, window_south};
-    use crate::schedule::{DEFAULT_LAYOUT, OPENING_TITLE, OpeningRow, opening_rows, titled_on};
+    use crate::schedule::tests::{
+        door_section_through, door_south, elevation, erase_view, jambs_in_elevation, opening, opening_cells, project, walls, window_south,
+    };
+    use crate::schedule::{DEFAULT_LAYOUT, OPENING_TITLE, elevation_marks, opening_rows, titled_on};
     use crate::schema::view_block_name;
     use cadcraft_geom::Vec2;
 
@@ -364,7 +438,7 @@ mod tests {
 
     fn note(s: &mut Session, x: f64, y: f64, texts: Value) -> Result<Value> {
         let mut p = json!({ "at": {"x": x, "y": y} });
-        for key in ["type", "remarks", "mark"] {
+        for key in ["type", "remarks", "height", "sill", "mark"] {
             p[key] = texts[key].clone();
         }
         s.execute(CMD, &p)
@@ -385,6 +459,11 @@ mod tests {
         (mark.into(), width, type_mark.into(), remarks.into())
     }
 
+    /// A row's Height and Sill cells.
+    fn size(height: &str, sill: &str) -> (String, String) {
+        (height.into(), sill.into())
+    }
+
     fn all(s: &Session, plan: Id) -> T<Vec<String>> {
         Ok(s.doc()?.block(&view_block_name(plan)).ok_or("no block")?.entities.iter().map(|e| e.handle.hex()).collect())
     }
@@ -403,7 +482,7 @@ mod tests {
         let (mut s, _plan) = two_windows()?;
         s.execute("sheetset", &json!({}))?;
         assert_eq!(table(&s)?[0], ["Mark", "Type", "Level", "Width", "Height", "Sill", "Jamb detail"], "nothing typed, nothing added");
-        let r = note(&mut s, 2600.0, 50.0, json!({ "type": " A1 ", "remarks": "Obscure glass" }))?;
+        let r = note(&mut s, 2600.0, 50.0, json!({ "type": " A1 ", "remarks": "Obscure glass", "height": "2100.5" }))?;
         assert_eq!((&r["mark"], &r["type"], &r["remarks"], &r["typedMark"]), (&json!("W02"), &json!("A1"), &json!("Obscure glass"), &Value::Null));
         s.execute("sheetset", &json!({}))?;
         let t = table(&s)?;
@@ -420,7 +499,85 @@ mod tests {
         let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
         assert!(settled(&back)?);
         assert_eq!(read_document(&back)?.opening_records, read_document(s.doc()?)?.opening_records);
+        assert_eq!(read_document(&back)?.opening_records.first().map(|r| (r.height, r.sill)), Some((Some(2100.5), None)));
         assert_eq!(opening_rows(&back), opening_rows(s.doc()?));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_sizes_show_until_a_section_draws_them_and_again_once_it_is_erased() -> R {
+        let (mut s, plan) = door_south()?;
+        let r = note(&mut s, 2500.0, 100.0, json!({ "height": "2100" }))?;
+        assert_eq!((&r["height"], &r["sill"], &r["type"]), (&json!(2100.0), &Value::Null, &Value::Null));
+        assert_eq!(r["message"], "Door D01: type —, remarks —, height 2100, sill —", "a door's sill is not filled in");
+        assert_eq!(opening_cells(&s)?, [size("2100", "—")]);
+        note(&mut s, 2500.0, 100.0, json!({ "sill": 0 }))?;
+        assert_eq!(opening_cells(&s)?, [size("2100", "0")]);
+        let r = s.execute("openingschedule", &json!({}))?;
+        assert_eq!((&r["rows"][0]["height"], &r["rows"][0]["sill"]), (&json!(2100.0), &json!(0.0)));
+        let t = table(&s)?;
+        assert_eq!(t[0], ["Mark", "Type", "Level", "Width", "Height", "Sill", "Jamb detail"], "sizes alone add no columns");
+        assert_eq!((t[1][4].as_str(), t[1][5].as_str()), ("2100", "0"));
+
+        let sec = door_section_through(&mut s, plan, 2032.0, 3000.0, None)?;
+        assert_eq!(opening_cells(&s)?, [size("2032", "0")], "the drawn one wins");
+        let n = undo_len(&s)?;
+        let r = note(&mut s, 2500.0, 100.0, json!({}))?;
+        assert_eq!((&r["height"], undo_len(&s)?), (&json!(2100.0), n), "still stored");
+        let message = r["message"].as_str().ok_or("no message")?;
+        assert!(message.contains("Height 2032 is drawn; the typed 2100 is not used"), "{message}");
+        erase_view(&mut s, sec, false)?;
+        assert_eq!(opening_cells(&s)?, [size("2100", "0")]);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_and_a_dash_take_typed_sizes_away_and_other_sizes_are_refused() -> R {
+        let (mut s, _plan) = door_south()?;
+        let n = undo_len(&s)?;
+        for bad in [json!(0), json!("0"), json!(-5), json!("-5"), json!("abc"), json!(true)] {
+            assert!(note(&mut s, 2500.0, 100.0, json!({ "type": "A1", "height": bad })).is_err(), "height {bad}");
+        }
+        for bad in [json!(-1), json!("-1"), json!("abc")] {
+            assert!(note(&mut s, 2500.0, 100.0, json!({ "type": "A1", "sill": bad })).is_err(), "sill {bad}");
+        }
+        assert_eq!((undo_len(&s)?, read_document(s.doc()?)?.opening_records.len()), (n, 0), "nothing changed");
+
+        note(&mut s, 2500.0, 100.0, json!({ "height": 2100, "sill": "0" }))?;
+        assert_eq!((undo_len(&s)?, opening_cells(&s)?), (n + 1, vec![size("2100", "0")]));
+        s.undo()?;
+        assert_eq!(opening_cells(&s)?, [size("—", "—")]);
+        s.redo()?;
+        note(&mut s, 2500.0, 100.0, json!({ "height": "-" }))?;
+        assert_eq!(opening_cells(&s)?, [size("—", "0")]);
+        note(&mut s, 2500.0, 100.0, json!({ "sill": "-" }))?;
+        assert!(read_document(s.doc()?)?.opening_records.is_empty(), "nothing typed is left");
+        Ok(())
+    }
+
+    #[test]
+    fn the_3d_links_and_elevation_marks_are_the_same_with_typed_sizes() -> R {
+        // Jambs whose sills disagree: linked, and still unread.
+        let (mut s, _, south) = jambs_in_elevation(&[(2000.0, 900.0, 2100.0), (3000.0, 1000.0, 2100.0)])?;
+        assert_eq!(opening_cells(&s)?, [size("—", "—")]);
+        let (scene, links) = (crate::scene::scene(s.doc()?)?, read_document(s.doc()?)?.links);
+        let (marks, texts) = (elevation_marks(s.doc()?), mark_texts(&s, south)?);
+        assert!(!scene.meshes.is_empty() && !links.is_empty() && marks.len() == 1);
+        // Drawn, these would put the mark at 700 + 2000 / 2 = 1700, not at 1200.
+        note(&mut s, 2500.0, 100.0, json!({ "height": 2000, "sill": 700 }))?;
+        assert_eq!(opening_cells(&s)?, [size("2000", "700")]);
+        assert_eq!(crate::scene::scene(s.doc()?)?, scene);
+        assert_eq!(read_document(s.doc()?)?.links, links);
+        assert_eq!((elevation_marks(s.doc()?), mark_texts(&s, south)?), (marks, texts));
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_from_before_the_sizes_reads_and_writes_unchanged() -> R {
+        let old = json!({ "id": Id(7), "plan": Id(1), "at": {"x": 2500.0, "y": 100.0}, "type": "A1" });
+        let record: OpeningRecord = serde_json::from_value(old.clone())?;
+        assert_eq!((record.height, record.sill), (None, None));
+        assert_eq!(serde_json::to_value(&record)?, old);
         Ok(())
     }
 
@@ -562,6 +719,16 @@ mod tests {
         s.input(Input::Text("A1".into()))?;
         assert_eq!(asked(&s), at("Remarks", None));
         s.input(Input::Text("Obscure glass".into()))?;
+        assert_eq!(asked(&s), at("Height", None));
+        for refused in ["abc", "0", "-5"] {
+            s.input(Input::Text(refused.into()))?;
+            assert_eq!(asked(&s), at("Height", None), "{refused}: asked again");
+        }
+        s.input(Input::Text("2100".into()))?;
+        assert_eq!(asked(&s), at("Sill", None));
+        s.input(Input::Text("-5".into()))?;
+        assert_eq!(asked(&s), at("Sill", None), "asked again");
+        s.input(Input::Text("0".into()))?;
         assert_eq!(asked(&s), at("Mark", Some("W01")));
         s.input(Input::Text("W09".into()))?;
         assert_eq!(asked(&s), at("Mark", Some("W01")), "taken: asked again");
@@ -570,6 +737,7 @@ mod tests {
         assert_eq!(shown(&s)?, [row("W09", 900.0, "", ""), row("W01", 1000.0, "A1", "Obscure glass")]);
         assert_eq!(read_document(s.doc()?)?.opening_records.last().map(|r| r.mark.clone()).as_deref(), Some(""), "the computed mark was not fixed");
         assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert_eq!(opening_cells(&s)?, [size("—", "—"), size("2100", "0")]);
 
         s.start("openingnote")?;
         s.input(Input::Point(Vec2::new(2500.0, 100.0)))?;
@@ -577,8 +745,14 @@ mod tests {
         s.input(Input::Enter)?;
         assert_eq!(asked(&s), at("Remarks", Some("Obscure glass")));
         s.input(Input::Text("-".into()))?;
+        assert_eq!(asked(&s), at("Height", Some("2100")));
+        s.input(Input::Enter)?;
+        assert_eq!(asked(&s), at("Sill", Some("0")));
+        s.input(Input::Text("-".into()))?;
         s.input(Input::Enter)?;
         assert_eq!(shown(&s)?[1], row("W01", 1000.0, "A1", ""));
+        assert_eq!(opening_cells(&s)?, [size("—", "—"), size("2100", "—")], "Enter kept the height");
+        note(&mut s, 2500.0, 100.0, json!({ "height": "-" }))?;
 
         note(&mut s, 2500.0, 100.0, json!({ "type": "-" }))?;
         assert_eq!(read_document(s.doc()?)?.opening_records.len(), 1, "a record with nothing typed is dropped");

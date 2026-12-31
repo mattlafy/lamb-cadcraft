@@ -252,7 +252,7 @@ pub struct RoomRecord {
 }
 
 /// What the drafter typed on the opening of plan `plan` whose midpoint is at or near `at`
-/// (plan-local); an empty text is not set, and one of the three always is.
+/// (plan-local); an empty text is not set, and one of the five always is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpeningRecord {
@@ -266,6 +266,11 @@ pub struct OpeningRecord {
     /// Shown in place of the computed mark.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mark: String,
+    /// The height and sill the schedule shows where nothing drawn gives one, mm. Nothing else reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sill: Option<f64>,
 }
 
 /// Two segments the user unlinked, each `(entity, segment index)`.

@@ -56,8 +56,8 @@
 //!   counts is bought in, from which the BOM says how many to order — see [`crate::stocksize`].
 //! - `openingschedule {layout?, at?}` (`osch`): the door and window schedule, marks computed in row
 //!   order, as a table on layout `A602` — see [`crate::schedule`].
-//! - `openingnote {viewId?, at, type?, remarks?, mark?}` (`onote`): the type, remarks and fixed mark of
-//!   the door or window at `at` in a placed plan — see [`crate::openingnote`].
+//! - `openingnote {viewId?, at, type?, remarks?, height?, sill?, mark?}` (`onote`): the type, remarks,
+//!   scheduled height and sill, and fixed mark of the door or window at `at` in a placed plan — see [`crate::openingnote`].
 //! - `room {viewId?, at, name, number?}` (`rm`): names the space of a placed plan containing `at`; its
 //!   tag shows name, number and the area inside the inner faces — see [`crate::rooms`].
 //! - `roomfinish {viewId?, at?, rooms?, floor?, walls?, ceiling?, height?}` (`rfin`): the floor, wall and
@@ -1066,7 +1066,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .interactive(crate::schedule::openingschedule_machine),
         CommandSpec::new("openingnote", "Opening Note", crate::openingnote::openingnote)
             .alias(&["onote"])
-            .params("{viewId?, at, type?, remarks?, mark?} → {mark, type, remarks, typedMark, message}")
+            .params("{viewId?, at, type?, remarks?, height?, sill?, mark?} → {mark, type, remarks, height, sill, typedMark, message}")
             .menu(MENU_NOTES)
             .also(ALSO_DRAW_TEXT)
             .interactive(crate::openingnote::openingnote_machine),

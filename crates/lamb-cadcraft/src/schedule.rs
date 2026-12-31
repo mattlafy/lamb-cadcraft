@@ -24,7 +24,8 @@
 //! enough; caps that disagree read nothing. A cap linked to the bottom edge of an outline takes the
 //! upright of that outline standing at the link (LAMB T831: a plan cut at its floor meets a door's
 //! outline at its corner); any other extent with no height is passed over (LAMB T822), so no row has
-//! a height of 0. An opening neither reads shows `—` in both; nothing is guessed from defaults, a
+//! a height of 0. An opening neither reads shows what OPENINGNOTE typed for each of the two (LAMB
+//! T869), which nothing but this schedule and SETCHECK reads, else `—`; nothing is guessed from defaults, a
 //! line drawn at the right place but not linked is only named by SETCHECK ([`unread`]), and blocks
 //! used as openings are not read.
 //!
@@ -50,7 +51,7 @@
 //! nothing changed. When an opening has a typed type or remarks the table is `Mark | Kind | Type |
 //! Level | Width | Height | Sill | Jamb detail | Remarks`. Returns `{layout, handle, rows: [{mark,
 //! type, typeMark, level, width, height, sill, jambDetail, remarks}], message}`: `type` is the kind,
-//! `typeMark` and `remarks` what was typed, or null.
+//! `typeMark` and `remarks` what was typed, or null; `height` and `sill` are the ones the table shows.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -106,12 +107,29 @@ pub struct OpeningRow {
     pub kind: String,
     pub level: String,
     pub width: f64,
+    /// As a section or a linked elevation draws them.
     pub height: Option<f64>,
     pub sill: Option<f64>,
     pub jamb_detail: Option<String>,
     /// The typed type and remarks ([`crate::openingnote`]).
     pub type_mark: Option<String>,
     pub remarks: Option<String>,
+    /// The typed height and sill, for the schedule only.
+    pub typed_height: Option<f64>,
+    pub typed_sill: Option<f64>,
+}
+
+impl OpeningRow {
+    /// The height and sill the schedule shows: each the drawn one, else the typed one.
+    pub fn shown_size(&self) -> (Option<f64>, Option<f64>) {
+        (self.height.or(self.typed_height), self.sill.or(self.typed_sill))
+    }
+
+    /// Whether the schedule shows no height or no sill.
+    pub(crate) fn lacks_size(&self) -> bool {
+        let (height, sill) = self.shown_size();
+        height.is_none() || sill.is_none()
+    }
 }
 
 /// Where a plan shows an opening's mark, in the plan's local coordinates.
@@ -534,11 +552,11 @@ pub(crate) enum Unread {
     },
 }
 
-/// Why each opening of `found` has no height or sill in `rows`, its row; `None` when it has both, or
+/// Why each opening of `found` shows no height or sill in `rows`, its row; `None` when it shows both, or
 /// when none of the reasons is true: a section cuts it without drawing it, or its jambs are linked to
 /// sides that disagree.
 pub(crate) fn unread(p: &DrawingProject<'_>, found: &[Opening], rows: &[OpeningRow]) -> Vec<Option<Unread>> {
-    let missing = |i: usize| rows.get(i).is_some_and(|r| r.height.is_none() || r.sill.is_none());
+    let missing = |i: usize| rows.get(i).is_some_and(OpeningRow::lacks_size);
     if !(0..found.len()).any(missing) {
         return vec![None; found.len()];
     }
@@ -667,7 +685,7 @@ fn section_cuts(p: &DrawingProject<'_>, plan: Id) -> Vec<CutLineOverlay> {
 }
 
 /// The row of each opening of `found`.
-fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
+pub(crate) fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
     let (d, doc) = (p.drawing(), p.document());
     let levels = &doc.levels;
     let name_of = |id: Id| doc.views.iter().find(|v| v.id() == id).map(|v| v.name().to_owned());
@@ -710,6 +728,8 @@ fn rows_of(p: &DrawingProject<'_>, found: &[Opening]) -> Vec<OpeningRow> {
             jamb_detail,
             type_mark: record.and_then(|r| typed(&r.type_mark)),
             remarks: record.and_then(|r| typed(&r.remarks)),
+            typed_height: record.and_then(|r| r.height),
+            typed_sill: record.and_then(|r| r.sill),
         });
     }
     rows
@@ -784,20 +804,21 @@ fn facing_marks(p: &DrawingProject<'_>, found: &[Opening], rows: &[OpeningRow]) 
 }
 
 /// Whole millimetres, never `-0`.
-fn mm(v: f64) -> String {
+pub(crate) fn mm(v: f64) -> String {
     format!("{:.0}", v.round() + 0.0)
 }
 
 /// A row's table cells, in [`HEADER`] order.
 fn cells(r: &OpeningRow) -> Vec<String> {
     let opt = |v: Option<f64>| v.map_or_else(|| NONE.to_owned(), mm);
+    let (height, sill) = r.shown_size();
     vec![
         r.mark.clone(),
         r.kind.clone(),
         r.level.clone(),
         mm(r.width),
-        opt(r.height),
-        opt(r.sill),
+        opt(height),
+        opt(sill),
         r.jamb_detail.clone().unwrap_or_else(|| NONE.to_owned()),
     ]
 }
@@ -902,8 +923,9 @@ pub(crate) fn openingschedule(s: &mut Session, p: &Value) -> Result<Value> {
     let rows: Vec<Value> = rows
         .iter()
         .map(|r| {
-            json!({ "mark": r.mark, "type": r.kind, "typeMark": r.type_mark, "level": r.level, "width": r.width, "height": r.height,
-                "sill": r.sill, "jambDetail": r.jamb_detail, "remarks": r.remarks })
+            let (height, sill) = r.shown_size();
+            json!({ "mark": r.mark, "type": r.kind, "typeMark": r.type_mark, "level": r.level, "width": r.width, "height": height,
+                "sill": sill, "jambDetail": r.jamb_detail, "remarks": r.remarks })
         })
         .collect();
     Ok(json!({ "layout": layout, "handle": format!("{:X}", handle.0), "rows": rows, "message": message }))
@@ -1044,7 +1066,7 @@ pub(crate) mod tests {
 
     /// [`section_through`]'s cut with a door: wall from `head` to `top` (and from `footing` up to
     /// z 0 when given), a `DOOR` line at u 1100 from z 0 to `head`, nothing else below it.
-    fn door_section_through(s: &mut Session, plan: Id, head: f64, top: f64, footing: Option<f64>) -> T<Id> {
+    pub(crate) fn door_section_through(s: &mut Session, plan: Id, head: f64, top: f64, footing: Option<f64>) -> T<Id> {
         let r = s.execute(
             "newsectionline",
             &json!({ "name": "A-A", "hostViewId": plan.0, "cutFrom": {"x": 2500, "y": -1000}, "cutTo": {"x": 2500, "y": 1000} }),
@@ -1066,7 +1088,7 @@ pub(crate) mod tests {
     }
 
     /// A room with door D01 at x 2000..3000 in its south wall, the plan edited.
-    fn door_south() -> T<(Session, Id)> {
+    pub(crate) fn door_south() -> T<(Session, Id)> {
         let (mut s, plan) = project()?;
         walls(&mut s, (2000.0, 3000.0), None)?;
         opening(&mut s, "DOOR", (2000.0, 100.0), (3000.0, 100.0))?;
@@ -1154,7 +1176,7 @@ pub(crate) mod tests {
         sheets.iter().map(|x| (x["layout"].as_str().unwrap_or_default().to_owned(), x["group"].as_str().unwrap_or_default().to_owned())).collect()
     }
 
-    fn erase_view(s: &mut Session, view: Id, keep_walls: bool) -> R {
+    pub(crate) fn erase_view(s: &mut Session, view: Id, keep_walls: bool) -> R {
         let block = s.doc()?.block(&view_block_name(view)).ok_or("no block")?;
         let gone: Vec<String> = block.entities.iter().filter(|e| !keep_walls || e.common.layer != "WALL-EXT").map(|e| e.handle.hex()).collect();
         s.execute("erase", &json!({ "handles": gone }))?;
@@ -1518,7 +1540,7 @@ pub(crate) mod tests {
 
     /// `window_south`, cut at 1200 as a new plan is (LAMB T849), with WALL-EXT caps closing both jambs, and a South elevation
     /// (u = x + 500) with a WALL-EXT line at each `(plan x, sill, head)`. The plan edited.
-    fn jambs_in_elevation(jambs: &[(f64, f64, f64)]) -> T<(Session, Id, Id)> {
+    pub(crate) fn jambs_in_elevation(jambs: &[(f64, f64, f64)]) -> T<(Session, Id, Id)> {
         let (mut s, plan) = window_south()?;
         layer(&mut s, "WALL-EXT")?;
         for x in [2000.0, 3000.0] {

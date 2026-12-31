@@ -14,7 +14,7 @@
 //!    is not there. Only the text counts, a continued table as its parts joined. SHEETSET leaves a
 //!    table with nothing left to list as it was, so that is no finding;
 //! 5. `roomSpace`: a room in no closed space; `roomNumber`: rooms sharing a number; `openingSize`: an
-//!    opening on a sheeted plan with no height or sill, and why ([`schedule::unread`], LAMB T831);
+//!    opening on a sheeted plan that shows no height or sill, drawn or typed, and why ([`schedule::unread`], LAMB T831);
 //! 6. `unframed`: the walls of a placed plan with an edge tag that no detail is laid on, a line for each
 //!    width and reason, a wall counted in pieces between its junctions and openings (LAMB T845);
 //! 7. `proposedLines`: a sheeted view's unaccepted AI lines;
@@ -319,10 +319,10 @@ impl<'a> Checker<'a> {
         let mut unread: Vec<(usize, String, Id, String)> = rows
             .iter()
             .zip(found.iter().zip(reasons))
-            .filter(|(r, _)| r.height.is_none() || r.sill.is_none())
+            .filter(|(r, _)| r.lacks_size())
             .filter_map(|(r, (o, reason))| {
                 let sheet = self.sheet_of(o.mark.plan)?;
-                let missing = match (r.height, r.sill) {
+                let missing = match r.shown_size() {
                     (Some(_), None) => "sill",
                     (None, Some(_)) => "height",
                     _ => "height or sill",
@@ -782,6 +782,19 @@ mod tests {
             of(&mut s, "openingSize")?,
             one(Some("A101"), Some(plan), "A101: door D01 in Ground Floor has no height or sill: no section cuts it")
         );
+        // Typed sizes do as well (LAMB T869); the one still missing is named.
+        let at = json!({ "x": 1450, "y": 2050 });
+        s.execute("openingnote", &json!({ "at": at, "height": "2100" }))?;
+        let no_sill = one(Some("A101"), Some(plan), "A101: door D01 in Ground Floor has no sill: no section cuts it");
+        assert_eq!(of(&mut s, "openingSize")?, no_sill);
+        s.execute("openingnote", &json!({ "at": at, "sill": 0 }))?;
+        assert!(of(&mut s, "openingSize")?.is_empty());
+        s.execute("openingnote", &json!({ "at": at, "height": "-" }))?;
+        assert_eq!(of(&mut s, "openingSize")?, one(Some("A101"), Some(plan), "A101: door D01 in Ground Floor has no height: no section cuts it"));
+        s.undo()?;
+        assert!(of(&mut s, "openingSize")?.is_empty());
+        s.undo()?;
+        assert_eq!(of(&mut s, "openingSize")?, no_sill);
         Ok(())
     }
 
