@@ -14,8 +14,14 @@
 //! the floor that room stands on ([`floor_areas_mm2`]). Walls that stand open enclose nothing and
 //! are not subtracted.
 //!
+//! With a lot in a site plan ([`crate::lot`], LAMB T867) three rows follow the total, their figures in the
+//! `Gross` column: `Lot area`, `Building footprint` and `Lot coverage`, the footprint in percent of the
+//! lot. With lots in several site plans the first in document order is used, and the message names the
+//! others.
+//!
 //! One undo step; no closed walls at all is refused, nothing changed. Returns `{layout, handle, rows:
-//! [{level, plan, gross_m2, inside_m2}], notMeasured: [plan name], message}`.
+//! [{level, plan, gross_m2, inside_m2}], notMeasured: [plan name], lot: {plan, area_m2, footprint_m2,
+//! coverage} | null, message}`, `coverage` in percent.
 
 use cadcraft_doc::{Drawing, Table};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
@@ -27,6 +33,7 @@ use serde_json::{Value, json};
 use crate::bom::{self, Refreshed};
 use crate::commands::{name_input, other};
 use crate::detailtags::graph_and_sides;
+use crate::lot::{Lot, SiteLot, site_lot};
 use crate::project::DrawingProject;
 use crate::schedule::write_schedule;
 use crate::schema::read_document;
@@ -78,21 +85,31 @@ pub fn floor_areas(d: &Drawing) -> Vec<FloorArea> {
         .collect()
 }
 
-/// The Floor Areas table with its top-left corner at `at` (paper mm): a row per level, then the total.
-pub fn floor_area_table(rows: &[FloorArea], at: Point2) -> Table {
+/// The Floor Areas table with its top-left corner at `at` (paper mm): a row per level, then the total,
+/// then the lot's three.
+pub fn floor_area_table(rows: &[FloorArea], lot: Option<&Lot>, at: Point2) -> Table {
     let line = |name: &str, gross: f64, inside: f64| vec![name.to_owned(), format!("{gross:.1}"), format!("{inside:.1}")];
     let mut cells: Vec<Vec<String>> = rows.iter().map(|r| line(&r.level, r.gross_m2, r.inside_m2)).collect();
     cells.push(line("Total", rows.iter().map(|r| r.gross_m2).sum(), rows.iter().map(|r| r.inside_m2).sum()));
+    if let Some(lot) = lot {
+        let figures = [
+            ("Lot area", format!("{:.1}", lot.area_m2)),
+            ("Building footprint", format!("{:.1}", lot.footprint_m2)),
+            ("Lot coverage", format!("{:.1} %", lot.coverage())),
+        ];
+        cells.extend(figures.map(|(name, figure)| vec![name.to_owned(), figure, String::new()]));
+    }
     bom::schedule_table(FLOOR_AREAS_TITLE, &HEADER, &COL_WIDTHS, &cells, at)
 }
 
-/// Refreshes the Floor Areas table on its set sheet from [`floor_areas`]; no rows touches nothing.
+/// Refreshes the Floor Areas table on its set sheet from [`floor_areas`] and [`site_lot`]; no rows touches nothing.
 pub(crate) fn refresh_floor_areas(d: &mut Drawing) -> Result<Option<Refreshed>> {
     let rows = floor_areas(d);
     if rows.is_empty() {
         return Ok(None);
     }
-    bom::refresh_table(d, DEFAULT_LAYOUT, FLOOR_AREAS_TITLE, None, &|at| floor_area_table(&rows, at))
+    let site = site_lot(d);
+    bom::refresh_table(d, DEFAULT_LAYOUT, FLOOR_AREAS_TITLE, None, &|at| floor_area_table(&rows, site.lot(), at))
 }
 
 /// FLOORAREAS `{layout?, at?}`. See the module doc.
@@ -101,17 +118,30 @@ pub(crate) fn floorareas(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.is_empty() {
         return Err(other("No floor areas: no placed plan has walls that close"));
     }
-    let (layout, handle) = write_schedule(s, "floorareas", p, DEFAULT_LAYOUT, FLOOR_AREAS_TITLE, &|at| floor_area_table(&rows, at), None)?;
+    let site = site_lot(s.doc()?);
+    let make = |at: Point2| floor_area_table(&rows, site.lot(), at);
+    let (layout, handle) = write_schedule(s, "floorareas", p, DEFAULT_LAYOUT, FLOOR_AREAS_TITLE, &make, None)?;
     let gross: f64 = rows.iter().map(|r| r.gross_m2).sum();
     let mut message =
         format!("{FLOOR_AREAS_TITLE} on \"{layout}\": {} level{}, {gross:.1} m² gross.", rows.len(), if rows.len() == 1 { "" } else { "s" });
     for r in rows.iter().filter(|r| !r.others.is_empty()) {
         message.push_str(&format!(" {} is measured from {}, not {}.", r.level, r.plan, r.others.join(", ")));
     }
+    match &site {
+        SiteLot::NoSite => {}
+        SiteLot::NotClosed(plan) => message.push_str(&format!(" No lot area: draw the lot in {plan} as one closed polyline.")),
+        SiteLot::Measured(lot) => {
+            if !lot.others.is_empty() {
+                message.push_str(&format!(" The lot is measured from {}, not {}.", lot.plan, lot.others.join(", ")));
+            }
+            message.push_str(&format!(" Lot {:.1} m², coverage {:.1} %.", lot.area_m2, lot.coverage()));
+        }
+    }
+    let lot = site.lot().map(|l| json!({ "plan": l.plan, "area_m2": l.area_m2, "footprint_m2": l.footprint_m2, "coverage": l.coverage() }));
     let not_measured: Vec<&String> = rows.iter().flat_map(|r| &r.others).collect();
     let out: Vec<Value> =
         rows.iter().map(|r| json!({ "level": r.level, "plan": r.plan, "gross_m2": r.gross_m2, "inside_m2": r.inside_m2 })).collect();
-    Ok(json!({ "layout": layout, "handle": format!("{:X}", handle.0), "rows": out, "notMeasured": not_measured, "message": message }))
+    Ok(json!({ "layout": layout, "handle": format!("{:X}", handle.0), "rows": out, "notMeasured": not_measured, "lot": lot, "message": message }))
 }
 
 /// FLOORAREAS: `Enter layout for the floor areas <A605>:`.
@@ -273,6 +303,139 @@ mod tests {
         assert_eq!(undo_len(&s)?, n + 1, "a second run changes nothing");
         s.undo()?;
         assert_eq!(cells(&s, "A605", FLOOR_AREAS_TITLE)?[1][1], "80.0");
+        Ok(())
+    }
+
+    /// A new site plan `name`, opened, its layer `LOT` current.
+    fn site(s: &mut Session, name: &str) -> T<Id> {
+        let r = s.execute("newplan", &json!({ "name": name, "site": true }))?;
+        let id = Id(r["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": id.0 }))?;
+        layer(s, "LOT")?;
+        Ok(id)
+    }
+
+    /// A 9.6 × 7.2 m house, its outside corner at the origin, on the edited plan.
+    fn small_house(s: &mut Session) -> R {
+        layer(s, "WALL-EXT")?;
+        rect(s, 0.0, 0.0, 9600.0, 7200.0)?;
+        rect(s, 200.0, 200.0, 9400.0, 7000.0)
+    }
+
+    /// The first two cells of the table's last three rows.
+    fn lot_rows(s: &Session) -> T<Vec<[String; 2]>> {
+        let all = cells(s, "A605", FLOOR_AREAS_TITLE)?;
+        let last = all.get(all.len().saturating_sub(3)..).ok_or("no rows")?;
+        assert!(last.iter().all(|r| r.get(2).is_some_and(String::is_empty)), "Inside walls is blank: {last:?}");
+        last.iter().map(|r| Ok([r.first().ok_or("no name")?.clone(), r.get(1).ok_or("no figure")?.clone()])).collect()
+    }
+
+    fn figures(lot: &str, footprint: &str, coverage: &str) -> Vec<[String; 2]> {
+        [("Lot area", lot), ("Building footprint", footprint), ("Lot coverage", coverage)].map(|(a, b)| [a.to_owned(), b.to_owned()]).to_vec()
+    }
+
+    fn message(r: &Value) -> &str {
+        r["message"].as_str().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_lot_round_the_house_gives_its_area_the_footprint_and_the_coverage() -> R {
+        let (mut s, _plan) = project()?;
+        small_house(&mut s)?;
+        let r = s.execute("floorareas", &json!({}))?;
+        assert!(r["lot"].is_null() && message(&r).ends_with(" m² gross."), "no site plan: {r}");
+        assert_eq!(cells(&s, "A605", FLOOR_AREAS_TITLE)?.len(), 3);
+        site(&mut s, "Site Plan")?;
+        // 18 × 32 m; a drive inside it, and a bigger rectangle whose west side runs through the house.
+        rect(&mut s, -4000.0, -8000.0, 14000.0, 24000.0)?;
+        rect(&mut s, 10000.0, -8000.0, 13000.0, 0.0)?;
+        rect(&mut s, 5000.0, -20000.0, 60000.0, 40000.0)?;
+        let r = s.execute("floorareas", &json!({}))?;
+        // 9.6 × 7.2 = 69.12 of 576.
+        assert_eq!(lot_rows(&s)?, figures("576.0", "69.1", "12.0 %"));
+        assert!(message(&r).ends_with(" m² gross. Lot 576.0 m², coverage 12.0 %."), "{r}");
+        assert_eq!(r["lot"]["plan"], "Site Plan");
+        for (key, want) in [("area_m2", 576.0), ("footprint_m2", 69.12), ("coverage", 12.0)] {
+            assert!((r["lot"][key].as_f64().ok_or("no figure")? - want).abs() < 1e-6, "{key}: {r}");
+        }
+
+        site(&mut s, "Phase 2")?;
+        rect(&mut s, -10000.0, -10000.0, 20000.0, 30000.0)?;
+        let r = s.execute("floorareas", &json!({}))?;
+        assert!(message(&r).ends_with(" The lot is measured from Site Plan, not Phase 2. Lot 576.0 m², coverage 12.0 %."), "{r}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_building_adds_a_marked_courtyard_comes_off_and_an_arc_side_counts() -> R {
+        let (mut s, plan) = project()?;
+        layer(&mut s, "WALL-EXT")?;
+        rect(&mut s, 0.0, 0.0, 12000.0, 12000.0)?;
+        rect(&mut s, 200.0, 200.0, 11800.0, 11800.0)?;
+        rect(&mut s, 4000.0, 4000.0, 8000.0, 8000.0)?;
+        rect(&mut s, 4200.0, 4200.0, 7800.0, 7800.0)?;
+        site(&mut s, "Site Plan")?;
+        // 40 × 20 m with a half circle of radius 10 m on its east side: 800 + 157.08.
+        let v = |x: f64, y: f64, bulge: f64| json!({ "p": [x, y], "bulge": bulge });
+        let sides = [v(-10000.0, -4000.0, 0.0), v(30000.0, -4000.0, 1.0), v(30000.0, 16000.0, 0.0), v(-10000.0, 16000.0, 0.0)];
+        s.execute("pline", &json!({ "vertices": sides, "closed": true }))?;
+        s.execute("floorareas", &json!({}))?;
+        assert_eq!(lot_rows(&s)?, figures("957.1", "144.0", "15.0 %"));
+
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        layer(&mut s, "WALL-EXT")?;
+        rect(&mut s, 15000.0, 1000.0, 18000.0, 7000.0)?;
+        rect(&mut s, 15200.0, 1200.0, 17800.0, 6800.0)?;
+        s.execute("floorareas", &json!({}))?;
+        assert_eq!(lot_rows(&s)?, figures("957.1", "162.0", "16.9 %"));
+
+        // The courtyard is 3.6 m square to its walls' faces: 162 less 12.96.
+        s.execute("outsidepoint", &json!({ "point": {"x": 6000, "y": 6000} }))?;
+        s.execute("floorareas", &json!({}))?;
+        assert_eq!(lot_rows(&s)?, figures("957.1", "149.0", "15.6 %"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lot_of_four_lines_gives_no_rows_and_the_message_says_to_close_it() -> R {
+        let (mut s, _plan) = project()?;
+        small_house(&mut s)?;
+        site(&mut s, "Site Plan")?;
+        let corners = [[-4000.0, -8000.0], [14000.0, -8000.0], [14000.0, 24000.0], [-4000.0, 24000.0]];
+        for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            s.execute("line", &json!({ "points": [a, b] }))?;
+        }
+        let r = s.execute("floorareas", &json!({}))?;
+        assert!(r["lot"].is_null(), "{r}");
+        assert!(message(&r).ends_with(" No lot area: draw the lot in Site Plan as one closed polyline."), "{r}");
+        assert_eq!(cells(&s, "A605", FLOOR_AREAS_TITLE)?.len(), 3, "header, level and total");
+        Ok(())
+    }
+
+    #[test]
+    fn sheetset_updates_the_lot_rows_after_a_moved_wall_and_setcheck_has_no_more_to_say() -> R {
+        let (mut s, plan) = project()?;
+        small_house(&mut s)?;
+        site(&mut s, "Site Plan")?;
+        rect(&mut s, -4000.0, -8000.0, 14000.0, 24000.0)?;
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(lot_rows(&s)?, figures("576.0", "69.1", "12.0 %"));
+        let stale = |s: &mut Session| -> T<bool> {
+            let r = s.execute("setcheck", &json!({}))?;
+            let found = r["findings"].as_array().ok_or("no findings")?;
+            Ok(found.iter().any(|f| f["text"].as_str().is_some_and(|t| t.contains("A605 Floor Areas is out of date"))))
+        };
+        assert!(!stale(&mut s)?);
+        // The east wall moves 2.4 m out: 12 × 7.2.
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        erase_all(&mut s, plan)?;
+        layer(&mut s, "WALL-EXT")?;
+        rect(&mut s, 0.0, 0.0, 12000.0, 7200.0)?;
+        rect(&mut s, 200.0, 200.0, 11800.0, 7000.0)?;
+        assert!(stale(&mut s)?);
+        s.execute("sheetset", &json!({}))?;
+        assert_eq!(lot_rows(&s)?, figures("576.0", "86.4", "15.0 %"));
+        assert!(!stale(&mut s)?);
         Ok(())
     }
 

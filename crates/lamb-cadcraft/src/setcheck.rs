@@ -38,6 +38,7 @@ use crate::annotations::is_elevation;
 use crate::assembly::assembly_lines;
 use crate::commands::other;
 use crate::detailtags::{graph_and_sides, resolve_view_details, tags_in};
+use crate::lot::site_lot;
 use crate::outside::is_partition;
 use crate::project::DrawingProject;
 use crate::schema::{LambDocument, read_document, read_entity_data, view_block_name};
@@ -244,7 +245,12 @@ impl<'a> Checker<'a> {
                 (!type_rows.is_empty()).then(|| walltypes::wall_type_table(&type_rows, at)),
                 true,
             ),
-            (floorareas::DEFAULT_LAYOUT, floorareas::FLOOR_AREAS_TITLE, (!areas.is_empty()).then(|| floorareas::floor_area_table(&areas, at)), false),
+            (
+                floorareas::DEFAULT_LAYOUT,
+                floorareas::FLOOR_AREAS_TITLE,
+                (!areas.is_empty()).then(|| floorareas::floor_area_table(&areas, site_lot(d).lot(), at)),
+                false,
+            ),
         ];
         let mut stale: Vec<(usize, String, String)> = Vec::new();
         for (own, title, want, long) in tables {
