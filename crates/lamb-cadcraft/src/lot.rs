@@ -82,7 +82,7 @@ pub fn site_lot(d: &Drawing) -> SiteLot {
 /// (virtual corners resolved), in the site plan's coordinates.
 pub(crate) fn lot_outline(d: &Drawing, site: Id, building: &[Vec<Point2>]) -> Option<Polyline2> {
     let block = d.block(&view_block_name(site))?;
-    let closed = block.entities.iter().filter_map(closed_polyline);
+    let closed = block.entities.iter().filter_map(|e| closed_polyline(e));
     let holding = closed.filter(|p| {
         let round = sampled(p);
         building.iter().all(|b| holds(&round, b))

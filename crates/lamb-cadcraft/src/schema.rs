@@ -141,7 +141,7 @@ pub struct LambDocument {
     /// [`LambDocument::is_ceiling_plan`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ceiling_plans: Vec<CeilingPlanRecord>,
-    /// Edge detail views given generated layer notes ([`crate::detailnotes`], `detailnotes`).
+    /// Detail views given generated layer notes ([`crate::detailnotes`], `detailnotes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detail_note_views: Vec<Id>,
     /// The paper new sheets are made on (`sheetsize`, [`crate::sheets::sheet_page`]), a canonical

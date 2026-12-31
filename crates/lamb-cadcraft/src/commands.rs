@@ -34,7 +34,7 @@
 //!   {view?, on}` (`lhs`) and the query `layerfills {view?}`: a layer's one hatch, the per-view
 //!   switch that fills every closed shape on hatched layers, and the fills a view gets — see
 //!   [`crate::layerhatch`].
-//! - `detailnotes {viewId?, off?}` (`dnote`): an edge detail's generated layer notes with leaders,
+//! - `detailnotes {viewId?, off?}` (`dnote`): a detail's generated layer notes with leaders,
 //!   on or off — see [`crate::detailnotes`].
 //! - `sheetsize {paper}` (`ssize`): the paper new sheets are made on, ARCH D landscape until set;
 //!   existing sheets keep their size — see [`crate::sheetset`].

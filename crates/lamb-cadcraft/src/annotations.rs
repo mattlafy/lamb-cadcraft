@@ -19,7 +19,7 @@
 //! beside its wall (LAMB T714).
 //! A plan or section in `wall_tag_plans` gets each wall type tag, its mark in a hexagon inside the run
 //! ([`crate::walltypes::wall_tags`], LAMB T690, T810).
-//! An edge detail in `detail_note_views` gets a leader and a `<thickness> <material>` note per layer
+//! A detail in `detail_note_views` gets a leader and a `<thickness> <material>` note per layer
 //! and one per repeat ([`crate::detailnotes`], LAMB T689).
 //! A placed plan, section or elevation with an enlarged sheet gets a box around each enlarged area and
 //! `<n>/<layout>` above its top-left corner ([`crate::sheets::enlarged_windows`], LAMB T655).
