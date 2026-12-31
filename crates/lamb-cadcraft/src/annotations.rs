@@ -7,7 +7,9 @@
 //! level's projected floor elevation spanning the view block's extents ±[`LEVEL_OVERRUN_MM`], and
 //! `"<name> <±elev>"` standing on its right end, plus a vertical floor-to-floor dimension per
 //! pair of consecutive levels by elevation (LAMB T500), a span from the top level to the highest
-//! drawn geometry and an overall dimension from the lowest level to it (LAMB T715). Plan cut elevations stay overlay-only. A
+//! drawn geometry and an overall dimension from the lowest level to it (LAMB T715). Each ceiling plan gets a line and
+//! label like a level's at its cut elevation, the ceiling's surface, and no dimension ([`ceiling_marks`], LAMB T873). Any
+//! other plan's cut elevation stays overlay-only. A
 //! plan in `auto_dim_plans` also gets its exterior dimension strings ([`crate::autodim`], LAMB T641), one
 //! in `auto_dim_interior_plans` its rooms' clear dimensions (LAMB T686), one in `auto_dim_locate_plans`
 //! the setting-out strings locating its interior walls (LAMB T694), one in `auto_dim_grid_plans` its
@@ -1017,7 +1019,7 @@ struct Stops {
     circles: Vec<(Vec2, f64)>,
 }
 
-/// How many of the first of [`level_lines`]' items are level lines and their names: all before the dimensions.
+/// How many of the first of [`level_lines`]' items are levels' and ceilings' lines and their names: all before the dimensions.
 fn level_items(items: &[Item]) -> usize {
     items.iter().take_while(|i| matches!(i, Item::LevelLine(..) | Item::Label(..))).count()
 }
@@ -1487,9 +1489,58 @@ fn building_extents(d: &Drawing, dp: &DrawingProject, id: Id) -> Bounds2 {
         .fold(Bounds2::EMPTY, |b, e| b.union(&extent_bounds_cached(d, e, &mut cache)))
 }
 
+/// The ceiling plans' marks among the `levels`' heights: each ceiling's elevation, its label, and whether that stands
+/// under its own line, `height` high. Plans within `TOLERANCE.height_agreement_mm` share one, their names joined; one at a
+/// level has none. `y_of` is where an elevation is drawn. A label goes under where the one next above leaves it no room.
+fn ceiling_marks(dp: &DrawingProject, levels: &[f64], y_of: &dyn Fn(f64) -> f64, height: f64) -> Vec<(f64, String, bool)> {
+    let doc = dp.document();
+    let agree = |a: f64, b: f64| (a - b).abs() <= TOLERANCE.height_agreement_mm;
+    let mut ceilings: Vec<(f64, &str)> = doc
+        .views
+        .iter()
+        .filter_map(|v| match v {
+            AnyView::Plan(p) if doc.is_ceiling_plan(p.id) => match &p.placement {
+                Some(Placement::Plan { cut_elevation, .. }) => Some((*cut_elevation, p.name.as_str())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|(z, _)| !levels.iter().any(|l| agree(*z, *l)))
+        .collect();
+    ceilings.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable: document order at one height
+    let mut shared: Vec<(f64, String)> = Vec::new();
+    for (z, name) in ceilings {
+        match shared.last_mut() {
+            Some((at, names)) if agree(*at, z) => {
+                names.push_str(", ");
+                names.push_str(name);
+            }
+            _ => shared.push((z, name.to_owned())),
+        }
+    }
+    // Every line with whether its label is under it, the levels' first; the ceilings from the top down.
+    let mut placed: Vec<(f64, bool)> = levels.iter().map(|z| (y_of(*z), false)).collect();
+    shared.sort_by(|a, b| y_of(b.0).total_cmp(&y_of(a.0)));
+    let mut out: Vec<(f64, String, bool)> = Vec::new();
+    for (z, names) in shared {
+        let y = y_of(z);
+        let above = placed.iter().filter(|(at, _)| *at > y).min_by(|a, b| a.0.total_cmp(&b.0));
+        // A label reaches 1.5 heights from its line.
+        let under = above.is_some_and(|(at, hangs)| {
+            let room = if *hangs { 3.0 } else { 1.5 };
+            at - y < room * height
+        });
+        placed.push((y, under));
+        out.push((z, format!("{names} {}", signed_mm(z)), under));
+    }
+    out.reverse();
+    out
+}
+
 /// Placed vertical view `id`'s level lines at 1:`scale`: per LEVEL (by `order`, then id) a LINE at
 /// its projected floor elevation across the view's building ([`building_extents`]) ±[`LEVEL_OVERRUN_MM`] and on
-/// under the longest label, then its label ([`level_mark`]). Then the floor-to-floor dimensions between consecutive levels, a top span from the top
+/// under the longest label, then its label ([`level_mark`]). Then the same for each ceiling ([`ceiling_marks`]), which no
+/// dimension measures. Then the floor-to-floor dimensions between consecutive levels, a top span from the top
 /// level to the building's highest drawn geometry when that is above it, and, when that chain has
 /// two or more spans, an overall dimension from the lowest level to that top (LAMB T715). Geometry
 /// below the lowest level is not dimensioned. A view with no building drawn wants none.
@@ -1507,11 +1558,22 @@ fn level_lines(d: &Drawing, dp: &DrawingProject, id: Id, scale: f64) -> Vec<Item
     let (font, height, gap) = (text_font(d), LEVEL_TEXT_MM * f, LEVEL_TEXT_GAP_MM * f);
     let labels: Vec<(f64, String)> =
         levels.iter().map(|l| (l.floor_elevation.value, format!("{} {}", l.name, signed_mm(l.floor_elevation.value)))).collect();
-    let longest = labels.iter().map(|(_, s)| text_width(&font, s, height, 1.0)).fold(0.0, f64::max);
+    let mut zs: Vec<f64> = levels.iter().map(|l| l.floor_elevation.value).collect();
+    let ceilings = ceiling_marks(dp, &zs, &y_of, height);
+    let longest =
+        labels.iter().map(|(_, s)| s).chain(ceilings.iter().map(|(_, s, _)| s)).map(|s| text_width(&font, s, height, 1.0)).fold(0.0, f64::max);
     // The lines' right end, where the dimensions' extension lines begin.
     let end = x1 + longest.max(LEVEL_DIM_OFFSET_MM * f - gap);
     let mut out: Vec<Item> = labels.into_iter().flat_map(|(z, s)| level_mark((x0, x1, end), y_of(z), s, height)).collect();
-    let mut zs: Vec<f64> = levels.iter().map(|l| l.floor_elevation.value).collect();
+    for (z, s, under) in ceilings {
+        let [line, mut label] = level_mark((x0, x1, end), y_of(z), s, height);
+        if let Item::Label(at, ..) = &mut label
+            && under
+        {
+            at.y -= 2.0 * height;
+        }
+        out.extend([line, label]);
+    }
     zs.sort_by(f64::total_cmp);
     let mut spans = 0;
     for w in zs.windows(2) {
@@ -3313,6 +3375,123 @@ pub(crate) mod tests {
         let before = block_of(&s, upper).ok_or("no block")?;
         s.execute("line", &json!({ "points": [[100, 100], [200, 100]] }))?;
         assert!(Arc::ptr_eq(&before, &block_of(&s, upper).ok_or("no block")?), "a second command rewrites nothing");
+        Ok(())
+    }
+
+    /// Ceiling lines drawn in `sec` at each of `zs`, 4 m long, and a ceiling plan made from each: (line handle, plan).
+    fn ceilings(s: &mut Session, sec: Id, zs: &[f64]) -> T<Vec<(String, Id)>> {
+        let mut out = Vec::new();
+        for &z in zs {
+            s.execute("editview", &json!({ "viewId": sec.0 }))?;
+            crate::schedule::tests::layer(s, "CEILING")?;
+            let y = local_y(s, sec, z)?;
+            let r = s.execute("line", &json!({ "points": [[0.0, y], [4000.0, y]] }))?;
+            let line = r["handles"][0].as_str().ok_or("no handle")?.to_owned();
+            let r = s.execute("newceilingplan", &json!({ "viewId": sec.0, "at": {"x": 2000.0, "y": y} }))?;
+            out.push((line, Id(r["viewId"].as_u64().ok_or("no id")?)));
+        }
+        Ok(out)
+    }
+
+    /// The level and ceiling labels of `view`: (text, its line's elevation, whether it stands under that line).
+    fn named_lines(s: &Session, view: Id) -> T<Vec<(String, i64, bool)>> {
+        let zero = local_y(s, view, 0.0)?;
+        let mut line = f64::NAN;
+        let mut out = Vec::new();
+        for i in items(s, view)? {
+            match i {
+                Item::LevelLine(a, _) => line = a.y,
+                Item::Label(at, t, h) => {
+                    assert!(((at.y - line).abs() - h).abs() < 1e-6, "{t} stands off its line");
+                    out.push((t, (line - zero).round() as i64, at.y < line));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn named(text: &str, z: i64, under: bool) -> (String, i64, bool) {
+        (text.to_owned(), z, under)
+    }
+
+    #[test]
+    fn a_ceiling_plan_gets_a_dashed_line_in_sections_and_elevations_and_no_dimension() -> R {
+        let (mut s, plan, sec, ..) = levelled()?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let cut = json!({ "name": "North", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 8000}, "cutTo": {"x": 5000, "y": 8000} });
+        let el = Id(s.execute("newelevationline", &cut)?["viewId"].as_u64().ok_or("no id")?);
+        s.execute("editview", &json!({ "viewId": el.0 }))?;
+        s.execute("line", &json!({ "points": [[0, 0], [5000, 0]] }))?;
+        let measured_in = |s: &Session| -> T<Vec<f64>> { Ok(spans_of(s, sec)?.iter().map(|x| x.3).collect()) };
+        let without = measured_in(&s)?;
+        let floors = [named("Level 1 +0", 0, false), named("Level 2 +3000", 3000, false)];
+        assert_eq!(named_lines(&s, sec)?, floors);
+
+        let made = ceilings(&mut s, sec, &[2700.0])?;
+        let (line, rcp) = made.first().ok_or("no plan")?;
+        // 300 under the floor: less than 1.5 × 250, so the label is under its line.
+        let want = |z: i64| [floors[0].clone(), floors[1].clone(), named(&format!("Ground Floor Ceiling +{z}"), z, true)];
+        for view in [sec, el] {
+            assert_eq!(named_lines(&s, view)?, want(2700));
+        }
+        assert_eq!(measured_in(&s)?, without, "the dimensions read as without it");
+        // They still stand clear of the longest label.
+        assert_spans(&s, sec, &[(0.0, 3000.0, 1.0, 3000.0)])?;
+        assert!(settled(s.doc()?)?);
+
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        let n = undo_len(&s)?;
+        s.execute("move", &json!({ "handles": [line], "delta": [0, -100] }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        for view in [sec, el] {
+            assert_eq!(named_lines(&s, view)?, [floors[0].clone(), floors[1].clone(), named("Ground Floor Ceiling +2600", 2600, false)]);
+        }
+        let block = block_of(&s, sec).ok_or("no block")?;
+        s.execute("layer.new", &json!({ "name": "OTHER" }))?;
+        assert!(Arc::ptr_eq(&block, &block_of(&s, sec).ok_or("no block")?), "an unrelated command rewrites nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?);
+        s.undo()?;
+        s.undo()?;
+        assert_eq!(named_lines(&s, sec)?, want(2700));
+
+        s.execute("unplaceview", &json!({ "viewId": rcp.0 }))?;
+        assert_eq!(named_lines(&s, sec)?, floors, "an ordinary plan prints no cut");
+        Ok(())
+    }
+
+    #[test]
+    fn ceilings_at_one_height_share_a_line_and_each_label_has_room() -> R {
+        let (mut s, _plan, sec, ..) = levelled()?;
+        ceilings(&mut s, sec, &[2400.0, 2401.5, 2900.0, 2999.0])?;
+        // The one at 2999 is at Level 2. 2900 is 100 under it; 2400 is 500 under 2900, whose label reaches 375 down.
+        let want = [
+            named("Level 1 +0", 0, false),
+            named("Level 2 +3000", 3000, false),
+            named("Ground Floor Ceiling, Ground Floor Ceiling 2 +2400", 2400, true),
+            named("Ground Floor Ceiling 3 +2900", 2900, true),
+        ];
+        assert_eq!(named_lines(&s, sec)?, want);
+        // No label covers another.
+        let font = text_font(s.doc()?);
+        let labels: Vec<Bounds2> = items(&s, sec)?.iter().filter(|i| matches!(i, Item::Label(..))).map(|i| item_bounds(&font, i)).collect();
+        for (i, a) in labels.iter().enumerate() {
+            assert!(labels.iter().skip(i + 1).all(|b| a.max.y <= b.min.y || b.max.y <= a.min.y), "{labels:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_ceilings_line_breaks_round_a_text_it_crosses() -> R {
+        let (mut s, _plan, sec, ..) = levelled()?;
+        ceilings(&mut s, sec, &[2000.0])?;
+        let y = local_y(&s, sec, 2000.0)?;
+        assert_eq!(pieces_at(&s, sec, f64::NAN, y)?.1.len(), 1);
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        s.execute("text", &json!({ "at": [1500.0, y - 100.0], "text": "HALL", "height": 200 }))?;
+        assert_eq!(pieces_at(&s, sec, f64::NAN, y)?.1.len(), 2);
+        assert_eq!(struck(&s, sec)?, Vec::<String>::new());
         Ok(())
     }
 

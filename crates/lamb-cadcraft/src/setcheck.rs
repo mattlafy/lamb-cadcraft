@@ -7,7 +7,8 @@
 //! 1. `notOnSheet`: a placed plan, a drawn placed elevation or section, or an assigned detail that no
 //!    sheet shows;
 //! 2. `lostView`: a set sheet's viewport whose view is gone or not placed; `emptySheet`: a set sheet
-//!    with nothing on it but its generated border and title strip;
+//!    with nothing on it but its generated border and title strip; `lostCeiling`: a ceiling plan, on a sheet
+//!    or not, whose ceiling line is gone or no longer level (LAMB T873);
 //! 3. `noReference`: a section mark, elevation mark or detail bubble on a set sheet whose view is on
 //!    no sheet. An enlarged area's box exists only with the sheet it names, so it always has one;
 //! 4. `outOfDate`: a table SHEETSET writes that does not read as SHEETSET would write it now, or that
@@ -31,11 +32,12 @@ use lamb_core::derivation::detail_tags::{RunClass, RunDetail, run_classes};
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
 use lamb_core::derivation::walls::WallRun;
 use lamb_core::geometry::Point2;
-use lamb_core::model::{AnyView, Id};
+use lamb_core::model::{AnyView, Id, Placement};
 use serde_json::{Value, json};
 
-use crate::annotations::is_elevation;
+use crate::annotations::{is_elevation, signed_mm};
 use crate::assembly::assembly_lines;
+use crate::ceilingplan::line_stands;
 use crate::commands::other;
 use crate::detailtags::{graph_and_sides, resolve_view_details, tags_in};
 use crate::lot::site_lot;
@@ -192,6 +194,22 @@ impl<'a> Checker<'a> {
                 let text = format!("{sheet} has no viewport and no table");
                 self.add("emptySheet", Some(sheet), None, text, "sheets are empty");
             }
+        }
+    }
+
+    fn lost_ceilings(&mut self) {
+        let mut lost: Vec<(Option<String>, Id, String)> = Vec::new();
+        for v in &self.doc.views {
+            let Some(Placement::Plan { cut_elevation, .. }) = v.placement() else { continue };
+            if self.doc.is_ceiling_plan(v.id()) && !line_stands(self.d, &self.doc, v.id()) {
+                let at = signed_mm(*cut_elevation);
+                let text = format!("{} stands at {at}, where its ceiling was last drawn: tie it to a line with NEWCEILINGPLAN", v.name());
+                lost.push((self.sheet_of(v.id()), v.id(), text));
+            }
+        }
+        lost.sort_by_key(|(sheet, ..)| self.tab(sheet.as_deref())); // stable: document order within a sheet
+        for (sheet, view, text) in lost {
+            self.add("lostCeiling", sheet, Some(view), text, "ceiling plans have lost their ceiling line");
         }
     }
 
@@ -452,6 +470,7 @@ pub(crate) fn findings(d: &Drawing) -> Result<Vec<Finding>> {
     let mut c = Checker::new(d)?;
     c.views_on_no_sheet();
     c.sheets_showing_nothing();
+    c.lost_ceilings();
     c.marks_without_a_sheet(&p)?;
     c.tables(&openings)?;
     c.rooms();
@@ -616,6 +635,29 @@ mod tests {
         assert_eq!(of(&mut s, "emptySheet")?, one(Some("A109"), None, "A109 has no viewport and no table"));
         s.doc_mut()?.layouts.retain(|l| l.name != "A109");
         assert_eq!(message(&mut s)?, COMPLETE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_ceiling_plan_whose_line_is_erased_is_listed_until_it_is_tied_again() -> R {
+        let (mut s, _, sec) = house()?;
+        let ceiling = |s: &mut Session, z: f64| -> T<String> {
+            s.execute("editview", &json!({ "viewId": sec.0 }))?;
+            layer(s, "CEILING")?;
+            let r = s.execute("line", &json!({ "points": [[1200.0, z], [1900.0, z]] }))?;
+            Ok(r["handles"][0].as_str().ok_or("no handle")?.to_owned())
+        };
+        let line = ceiling(&mut s, 2700.0)?;
+        let r = s.execute("newceilingplan", &json!({ "viewId": sec.0, "at": {"x": 1500.0, "y": 2700.0}, "name": "RCP" }))?;
+        let rcp = Id(r["viewId"].as_u64().ok_or("no id")?);
+        assert!(of(&mut s, "lostCeiling")?.is_empty());
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        s.execute("erase", &json!({ "handles": [line] }))?;
+        let text = "RCP stands at +2700, where its ceiling was last drawn: tie it to a line with NEWCEILINGPLAN";
+        assert_eq!(of(&mut s, "lostCeiling")?, one(None, Some(rcp), text));
+        ceiling(&mut s, 2600.0)?;
+        s.execute("newceilingplan", &json!({ "planViewId": rcp.0, "viewId": sec.0, "at": {"x": 1500.0, "y": 2600.0} }))?;
+        assert!(of(&mut s, "lostCeiling")?.is_empty());
         Ok(())
     }
 

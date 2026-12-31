@@ -247,6 +247,11 @@ fn standing(d: &Drawing, doc: &LambDocument, record: &CeilingPlanRecord) -> Opti
     Some((level_height(&view, &seg)?, holder.name().to_owned()))
 }
 
+/// Whether ceiling plan `plan`'s ceiling line is there, shown or hidden, and level.
+pub(crate) fn line_stands(d: &Drawing, doc: &LambDocument, plan: Id) -> bool {
+    doc.ceiling_plans.iter().any(|c| c.view == plan && standing(d, doc, c).is_some())
+}
+
 /// Why the cut of `plan` cannot be set by hand: it is a ceiling plan and its line stands.
 pub(crate) fn held_cut(d: &Drawing, doc: &LambDocument, plan: Id) -> Option<String> {
     let record = doc.ceiling_plans.iter().find(|c| c.view == plan)?;
