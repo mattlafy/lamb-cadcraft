@@ -2,7 +2,7 @@
 //! on a sheet layout, and the mark each opening shows on its plan.
 //!
 //! Computed on demand, never stored: one row per opening bridge of the wall graph of every placed
-//! plan, by level order, then document order, then x and y of the bridge's midpoint. Marks are
+//! plan but a ceiling plan (LAMB T872), by level order, then document order, then x and y of the bridge's midpoint. Marks are
 //! `D01`, `D02`, … and `W01`, `W02`, … over the whole project in row order, so **they renumber when
 //! an opening is added or moves past another**, unless OPENINGNOTE typed one: a typed mark shows as
 //! typed, computed marks skip it ([`crate::openingnote`], LAMB T800), and should two openings carry
@@ -242,8 +242,12 @@ fn internal_layers(p: &DrawingProject<'_>) -> Vec<String> {
     p.layers().iter().filter(|l| internal_layer(p.drawing(), &l.name)).map(|l| l.name.clone()).collect()
 }
 
-/// [`openings_of_plan`] of one plan, kept or added to what is kept, which stays.
+/// [`openings_of_plan`] of one plan, kept or added to what is kept, which stays. A ceiling plan's none are
+/// not kept: they would hold for the ordinary plan it is once unplaced.
 pub(crate) fn openings_in(p: &DrawingProject<'_>, plan: Id) -> Arc<Vec<Opening>> {
+    if p.document().is_ceiling_plan(plan) {
+        return Arc::default();
+    }
     let internal = internal_layers(p);
     let holds = |k: &KeptOpenings| k.layers == p.layers() && k.internal == internal;
     let key = block_token(p.drawing(), plan).map(|token| (plan, token));
@@ -277,7 +281,7 @@ fn openings_by_plan(p: &DrawingProject<'_>, plans: &[Id]) -> Vec<Arc<Vec<Opening
     found
 }
 
-/// Every opening of every placed plan in row order, marked; their `level` indexes the document's.
+/// Every opening of every placed plan but the ceiling plans in row order, marked; their `level` indexes the document's.
 /// A plan with nothing on an opening layer costs no wall graph.
 pub(crate) fn openings(p: &DrawingProject<'_>) -> Vec<Opening> {
     let doc = p.document();
@@ -289,7 +293,7 @@ pub(crate) fn openings(p: &DrawingProject<'_>) -> Vec<Opening> {
         .enumerate()
         .filter_map(|(vi, v)| match v {
             AnyView::Plan(pv) => match &pv.placement {
-                Some(Placement::Plan { level_id, .. }) => Some((vi, pv.id, *level_id)),
+                Some(Placement::Plan { level_id, .. }) if !doc.is_ceiling_plan(pv.id) => Some((vi, pv.id, *level_id)),
                 _ => None,
             },
             _ => None,
@@ -1706,6 +1710,31 @@ pub(crate) mod tests {
         s.execute("editview", &json!({ "viewId": plan.0 }))?;
         assert!(!read_document(s.doc()?)?.links.is_empty());
         assert_eq!(height_and_sill(&s)?, pair(NONE, NONE));
+        Ok(())
+    }
+
+    #[test]
+    fn a_ceiling_plan_made_erased_or_unplaced_renumbers_no_opening() -> R {
+        let (mut s, ground, _first) = two_levels()?;
+        let before = rows(&s)?;
+        assert_eq!(before.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["D01", "W01", "D02"]);
+
+        let erased = crate::bom::tests::traced_ceiling(&mut s, ground, true)?;
+        assert_eq!(rows(&s)?, before, "made");
+        s.execute("editview", &json!({ "viewId": erased.0 }))?;
+        erase_view(&mut s, erased, false)?;
+        assert_eq!(rows(&s)?, before, "erased");
+
+        let ceiling = crate::bom::tests::traced_ceiling(&mut s, ground, true)?;
+        assert!(openings_in(&DrawingProject::new(s.doc()?)?, ceiling).is_empty());
+        s.execute("unplaceview", &json!({ "viewId": ceiling.0 }))?;
+        assert_eq!(rows(&s)?, before, "unplaced");
+
+        // Placed again it is an ordinary plan, whose door and window count.
+        let level = read_document(s.doc()?)?.levels.iter().find(|l| l.name == "Level 1").ok_or("no level")?.id;
+        let t = json!({ "originX": 0, "originY": 0, "rotation": 0 });
+        s.execute("placeview", &json!({ "viewId": ceiling.0, "kind": "plan", "levelId": level.0, "cutElevation": 1200, "transform": t }))?;
+        assert_eq!(rows(&s)?.len(), 5);
         Ok(())
     }
 }

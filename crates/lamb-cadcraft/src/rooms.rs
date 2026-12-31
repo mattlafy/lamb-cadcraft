@@ -7,7 +7,7 @@
 //! ([`inner_area_mm2`]), not along the centrelines.
 //!
 //! `room {viewId?, at, name, number?}` (`rm`): `viewId` defaults to the edited plan, `at` is
-//! plan-local. A placed plan only, and `at` must be inside a closed space. A point in a space that
+//! plan-local. A placed plan only, not a ceiling plan (LAMB T872), and `at` must be inside a closed space. A point in a space that
 //! already has a room edits that room (its `id` and `at` stay); an empty `name` removes it. A new
 //! room's `number` defaults to the plan's level ordinal (1-based, levels by floor elevation) and the
 //! lowest unused two digits on that level: `101`, `102`, …, `201` on the second level. One undo
@@ -107,6 +107,9 @@ fn level_ordinal(doc: &LambDocument, plan: Id) -> std::result::Result<(usize, Id
             let Some(Placement::Plan { level_id, .. }) = &pv.placement else {
                 return Err(format!("{} is floating: place it on a level before naming its rooms", pv.name));
             };
+            if doc.is_ceiling_plan(plan) {
+                return Err(format!("{} is a ceiling plan: name the room in the floor plan", pv.name));
+            }
             let mut levels: Vec<_> = doc.levels.iter().collect();
             levels.sort_by(|a, b| a.floor_elevation.value.total_cmp(&b.floor_elevation.value).then(a.order.total_cmp(&b.order)));
             let i = levels.iter().position(|l| l.id == *level_id).ok_or("The plan's level is gone")?;

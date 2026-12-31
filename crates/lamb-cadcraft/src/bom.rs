@@ -69,7 +69,8 @@
 //! it differ in slope or in detail. Overhangs count, as the outline has them; chimneys and skylights are
 //! not deducted.
 //!
-//! A plan's level is its placement's level; a floating plan is skipped. In a vertical view a run
+//! A plan's level is its placement's level; a floating plan is skipped, and so is a ceiling plan, whose
+//! walls the floor plan has (LAMB T872). In a vertical view a run
 //! belongs to the level with the greatest floor elevation at or below its centreline's mid-point
 //! height (view-local y is absolute z), a corner or opening to the one below the mid-point of its
 //! placed lines; none → level `—`. Rows are keyed (level, item, view), so two sections through
@@ -681,12 +682,12 @@ fn cut_basis(views: &[AnyView], view: usize) -> Option<VerticalBasis> {
     vertical_basis(&vr, &view_ref(host)).ok()
 }
 
-/// Every closed polyline of a placed plan on a layer starting `ROOF`, in project-global XY, each once
+/// Every closed polyline of a placed plan, not a ceiling plan, on a layer starting `ROOF`, in project-global XY, each once
 /// however many plans draw it.
 fn roof_outlines(p: &DrawingProject<'_>, views: &[AnyView]) -> Vec<Polyline2> {
     let on_roof = |layer: &str| p.layers().iter().any(|l| l.id == layer && starts_with_ci(&l.name, "ROOF"));
     let mut out: Vec<Polyline2> = Vec::new();
-    for v in views.iter().filter(|v| matches!(v, AnyView::Plan(pv) if pv.placement.is_some())) {
+    for v in views.iter().filter(|v| matches!(v, AnyView::Plan(pv) if pv.placement.is_some() && !p.document().is_ceiling_plan(pv.id))) {
         let vr = view_ref(v);
         for e in p.entities(v.id()).filter(|e| on_roof(e.layer_id)) {
             let Some(poly) = e.polyline.as_ref().filter(|poly| poly.closed) else { continue };
@@ -940,7 +941,7 @@ fn counted(d: &Drawing) -> (Vec<BomRow>, Vec<String>) {
         // The level of a point in this view's local space: a plan's fixed one, or by height.
         let (fixed, vertical) = match v {
             AnyView::Plan(pv) => match &pv.placement {
-                Some(Placement::Plan { level_id, .. }) => (doc.levels.iter().find(|l| l.id == *level_id), None),
+                Some(Placement::Plan { level_id, .. }) if !doc.is_ceiling_plan(id) => (doc.levels.iter().find(|l| l.id == *level_id), None),
                 _ => continue,
             },
             AnyView::Vertical(_) => (None, Some(view_ref(v))),
@@ -1428,7 +1429,7 @@ pub(crate) mod tests {
         clad_room, corner_detail, d_room, free_wall_section, gap_room, line, relayer_reference, room_with, undo_len, window_room, window_section,
         without_assembly,
     };
-    use crate::schema::{read_document, write_document};
+    use crate::schema::{CeilingPlanRecord, read_document, write_document};
     use lamb_core::derivation::walls::RunFace;
     use lamb_core::geometry::IDENTITY_TRANSFORM;
     use lamb_core::model::{Actor, LinkAnchor, authored_field};
@@ -3165,6 +3166,105 @@ pub(crate) mod tests {
         let (length, face) = clad("CLAD")?;
         assert!(length > 0.0 && close(length, face), "{length} on a {face} face");
         assert!(close(length, clad("REF")?.0), "as with the inner line alone");
+        Ok(())
+    }
+
+    /// The floating plan `name`, everything in `under` copied into it on the same layers.
+    fn copied(s: &mut Session, under: Id, name: &str) -> T<Id> {
+        let id = Id(s.execute("newplan", &json!({ "name": name }))?["viewId"].as_u64().ok_or("no id")?);
+        let d = s.doc_mut()?;
+        let from = d.block(&view_block_name(under)).ok_or("no block")?;
+        let entities: Vec<_> = from.entities.iter().map(|e| (e.common.clone(), e.kind.clone())).collect();
+        for (common, kind) in entities {
+            d.add(&Space::Block(view_block_name(id)), common, kind)?;
+        }
+        Ok(id)
+    }
+
+    /// The ceiling plan `Ceiling` over the placed plan `under`, on its level, with everything in `under`
+    /// copied into it; the first view of the document with `first`, else the last.
+    pub(crate) fn traced_ceiling(s: &mut Session, under: Id, first: bool) -> T<Id> {
+        let id = copied(s, under, "Ceiling")?;
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d)?;
+        let placed = doc.views.iter().find(|v| v.id() == under).and_then(|v| v.placement().cloned());
+        let Some(Placement::Plan { level_id, transform, .. }) = placed else { return Err("not a placed plan".into()) };
+        let at = doc.views.iter().position(|v| v.id() == id).ok_or("no view")?;
+        let mut view = doc.views.remove(at);
+        if let AnyView::Plan(pv) = &mut view {
+            pv.placement = Some(Placement::Plan { level_id, cut_elevation: 2700.0, transform });
+        }
+        let at = if first { 0 } else { doc.views.len() };
+        doc.views.insert(at, view);
+        doc.ceiling_plans.push(CeilingPlanRecord { view: id, entity_id: Id(1), segment_index: 0 });
+        write_document(d, &doc)?;
+        Ok(id)
+    }
+
+    /// Two floors of the same tagged walls, `Ground` on `Level 1` and `Upper` on `Level 2`, the top one:
+    /// studs in the wall detail, jamb details, two windows and a door each, and a room in `Ground`.
+    pub(crate) fn traced_house() -> T<(Session, [Id; 2])> {
+        let (mut s, ground) = window_room(true, true)?;
+        let left = |e: &cadcraft_doc::Entity| matches!(&e.kind, EntityKind::Line(l) if e.common.layer == "WINDOW" && l.a.x == 100.0);
+        let block = s.doc()?.block(&view_block_name(ground)).ok_or("no block")?;
+        let door = block.entities.iter().find(|e| left(e)).ok_or("no left window")?.handle.hex();
+        use_layer(&mut s, "DOOR")?;
+        s.execute("properties.set", &json!({ "handles": [door], "layer": "DOOR" }))?;
+        let detail = read_document(s.doc()?)?.views.iter().find(|v| v.name() == "D1").ok_or("no detail")?.id();
+        repeat_on(&mut s, detail, "STUD")?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        let (l1, l2) = (add_level(&mut s, "Level 1", 0.0)?, add_level(&mut s, "Level 2", 3000.0)?);
+        place(&mut s, ground, l1)?;
+        let upper = copied(&mut s, ground, "Upper")?;
+        place(&mut s, upper, l2)?;
+        s.execute("room", &json!({ "viewId": ground.0, "at": {"x": 2500, "y": 2000}, "name": "Living" }))?;
+        Ok((s, [ground, upper]))
+    }
+
+    #[test]
+    fn a_ceiling_plan_with_the_walls_traced_in_it_is_in_no_table() -> R {
+        const TABLES: [&str; 5] = ["bomtable", "openingschedule", "walltypes", "floorareas", "roomschedule"];
+        let counts = |s: &mut Session| -> T<Vec<[Value; 4]>> {
+            let mut out = Vec::new();
+            for table in TABLES {
+                let r = s.execute(table, &json!({}))?;
+                out.push(["rows", "totals", "notMeasured", "message"].map(|k| r[k].clone()));
+            }
+            Ok(out)
+        };
+        let (mut s, _) = traced_house()?;
+        let without = counts(&mut s)?;
+        let rows: Vec<usize> = without.iter().map(|[rows, ..]| rows.as_array().map_or(0, Vec::len)).collect();
+        // Three openings and one floor area on each of the two levels, and the one room.
+        assert_eq!((rows.get(1), rows.get(3), rows.get(4)), (Some(&6), Some(&2), Some(&1)), "{without:?}");
+
+        for (level, first) in [(0, false), (0, true), (1, false), (1, true)] {
+            let (mut s, plans) = traced_house()?;
+            traced_ceiling(&mut s, plans[level], first)?;
+            assert_eq!(counts(&mut s)?, without, "over floor {level}, first: {first}");
+
+            // The same plan without its record is an ordinary one, and is counted.
+            let d = s.doc_mut()?;
+            let mut doc = read_document(d)?;
+            doc.ceiling_plans.clear();
+            write_document(d, &doc)?;
+            for ((table, with), without) in TABLES.iter().zip(counts(&mut s)?).zip(&without).take(4) {
+                assert_ne!(&with, without, "{table} over floor {level}, first: {first}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_roof_outline_traced_in_a_ceiling_plan_is_no_second_outline() -> R {
+        let (mut s, [ground, _]) = traced_house()?;
+        use_layer(&mut s, "ROOF")?;
+        s.execute("pline", &json!({ "vertices": [[-400, -400], [5400, -400], [5400, 4400], [-400, 4400]], "closed": true }))?;
+        let ceiling = traced_ceiling(&mut s, ground, true)?;
+        s.execute("editview", &json!({ "viewId": ceiling.0 }))?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [5000, 0], [5000, 4000], [0, 4000]], "closed": true }))?;
+        let views = read_document(s.doc()?)?.views;
+        assert_eq!(roof_outlines(&DrawingProject::new(s.doc()?)?, &views).len(), 1);
         Ok(())
     }
 }
