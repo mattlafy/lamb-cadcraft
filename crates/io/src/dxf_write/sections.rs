@@ -1748,11 +1748,11 @@ fn table_block_definitions(
     table_defs
 }
 
-fn plan_dimension_associations(d: &Drawing, all_spaces: &[&EntityStore], w: &mut W, cx: &mut Ctx) {
+fn plan_dimension_associations(d: &Drawing, all_spaces: &[&EntityStore], rewritten: &HashSet<Handle>, w: &mut W, cx: &mut Ctx) {
     for st in all_spaces {
         for e in st.iter() {
             if let EntityKind::Dimension(dm) = &e.kind {
-                let (flags, refs) = std_assoc_refs(d, dm);
+                let (flags, refs) = std_assoc_refs(d, dm, rewritten);
                 if !refs.is_empty() {
                     let assoc = AssocObj { xdict: w.h(), handle: w.h(), flags, refs };
                     // Source geometry must name the DIMASSOC as well, or other readers do not
@@ -1851,6 +1851,9 @@ pub(super) fn tags_kept_for(
     // An in-place block edit in progress is not written: the drawing as before it.
     let committed = d.committed();
     let d: &Drawing = &committed;
+    // What the file shows of objects stored otherwise than they are drawn.
+    let (form, as_stored) = (crate::save_form::before_write(d), HashSet::new());
+    let (d, rewritten) = form.as_ref().map_or((d, &as_stored), |f| (&f.drawing, &f.rewritten));
     // XCLIP boundaries go into the foreign data the raw writer places on the references.
     let clipped = crate::dxf_clip::prepare(d);
     let d: &Drawing = clipped.as_ref().unwrap_or(d);
@@ -1941,7 +1944,7 @@ pub(super) fn tags_kept_for(
     cx.mlines = crate::dxf_mline::plan(d, every.iter().copied(), || w.h());
     cx.edge_fit_counts = bridge || target >= Version::R2010;
     cx.linked_texts = crate::dxf_read::mtext_dxf::linked_texts(every.iter().copied());
-    plan_dimension_associations(d, &all_spaces, &mut w, &mut cx);
+    plan_dimension_associations(d, &all_spaces, rewritten, &mut w, &mut cx);
     // GROUP members name their group as a persistent reactor, as AutoCAD writes it (#4578).
     // The handles are allocated here, before the entities are written, so common_x can give
     // each member its back-pointer; write_objects reuses them. Entities kept as raw records

@@ -533,6 +533,7 @@ fn read_budgeted(
     // Every record is placed now, and an object holding a reserved handle keeps it from new
     // objects by itself. Kept, the set would be copied with every undo step of the drawing.
     d.reserved_handles.clear();
+    crate::save_form::after_read(&mut d);
     remember_text_fits(&mut d);
     Ok(d)
 }

@@ -1273,6 +1273,41 @@ fn fillet_closing_a_polyline_reindexes_its_links() -> R {
     Ok(())
 }
 
+/// LAMB T859, T860: RESTORECHAMFERS and APPLYCORNERS keep a link on a straight side at its crossing
+/// while the side gets another number, and one undo each brings the wall and the link back.
+#[test]
+fn restoring_and_applying_a_corner_keep_the_link_on_the_side() -> R {
+    register();
+    // A 50/75 cut at (1000, -2000); the side after it, x = 1000, crosses at (1000, 0).
+    let wall: &[[f64; 2]] = &[[-2000.0, -2000.0], [950.0, -2000.0], [1000.0, -1925.0], [1000.0, 1000.0]];
+    let d = plans_and_faces(&[wall], &[&face_at(1000.0)], &[(0, 2, 1925.0 / 2925.0, 0, 1, 0.5)])?;
+    let original = read_document(&d)?.links;
+    let (link, e, at) = (original[0].id, original[0].a.entity_id, Point2 { x: 1000.0, y: 0.0 });
+    let (plan_view, drawn) = (view_of(&d, e)?, poly(&d, e)?);
+    let face = original[0].b.entity_id;
+    let face_drawn = poly(&d, face)?;
+    let mut s = Session::new();
+    s.open_drawing(d, "t859", None);
+    install_link_maintenance(&mut s);
+    hold_at(&s, &[(link, at)])?;
+    s.execute("editview", &json!({"viewId": plan_view.0}))?;
+    let steps =
+        [("restorechamfers", json!({"handles": [hex(e)], "distance1": 50, "distance2": 75}), 1), ("applycorners", json!({"handles": [hex(e)]}), 2)];
+    for (cmd, params, segment) in &steps {
+        s.set_travel(vec![link.0]);
+        s.execute(cmd, params)?;
+        assert_eq!(resolved_segments(&poly(s.doc()?, e)?).len(), segment + 1, "{cmd}");
+        assert_eq!(seg_on(&find_link(&links(&s)?, link)?, e), *segment, "{cmd}");
+        assert_eq!(poly(s.doc()?, face)?, face_drawn, "{cmd}: nothing travels");
+        hold_at(&s, &[(link, at)])?;
+    }
+    s.undo()?;
+    s.undo()?;
+    assert_eq!(links(&s)?, original);
+    assert_eq!(poly(s.doc()?, e)?, drawn);
+    Ok(())
+}
+
 /// The section entity of `wall_link`'s link and its crossing segment's u (local x).
 fn face_u(d: &Drawing, link: &LinkRecord, plan_e: Id) -> Result<(Id, f64), Box<dyn std::error::Error>> {
     let sec_e = if link.a.entity_id == plan_e { link.b.entity_id } else { link.a.entity_id };

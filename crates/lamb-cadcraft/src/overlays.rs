@@ -388,6 +388,7 @@ pub fn register_providers() -> Result<(), &'static str> {
         crate::viewpick::register()?;
         crate::fillet::register()?;
         crate::rounding::register()?;
+        crate::saveform::register()?;
         cadcraft_doc::register_model_hidden(crate::views::model_hidden)
     })
 }

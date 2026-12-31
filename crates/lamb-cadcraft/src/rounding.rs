@@ -22,7 +22,7 @@ fn display_kind(_d: &Drawing, e: &Entity) -> Option<EntityKind> {
 }
 
 /// The resolved shape of a tagged polyline, and the polyline with its tags.
-fn rounded(e: &Entity) -> Option<(EntityKind, Polyline2)> {
+pub(crate) fn rounded(e: &Entity) -> Option<(EntityKind, Polyline2)> {
     let EntityKind::LwPolyline(pl) = &e.kind else { return None };
     if !e.common.ext.contains_key(EXT_KEY) {
         return None;

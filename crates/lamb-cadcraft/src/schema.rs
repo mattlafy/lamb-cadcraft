@@ -17,6 +17,7 @@
 use std::fmt;
 
 use cadcraft_doc::{Common, Drawing, Extension, Layer};
+use lamb_core::geometry::Point2;
 use lamb_core::geometry::polyline::CornerEntry;
 use lamb_core::model::{AiOrigin, AnyView, Id, Level, LineRole, LinkRecord, ProjectDefaults, empty_project};
 use serde::de::DeserializeOwned;
@@ -418,6 +419,10 @@ pub struct EntityData {
     /// skipped there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corners: Vec<CornerEntry>,
+    /// In a file only, in place of `corners`: the entity is written with its corners rounded and
+    /// cut, and these give the virtual corners back on reading ([`crate::saveform`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_corners: Vec<SavedCorner>,
     /// On a `Leader` in a plan or section view's block: a detail tag (`cadcraft-integration.md` §9),
     /// its tip `vertices[0]`; on a closed `LwPolyline` there, a callout-box tag, its tip
     /// [`DetailTag::anchor`] ([`crate::detailtags`]).
@@ -462,6 +467,20 @@ pub struct EntityData {
     /// ([`crate::viewscale`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_scaled: Option<f64>,
+}
+
+/// A virtual corner of a polyline written as its drawn shape ([`crate::saveform`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedCorner {
+    /// The tag, `corner_index` counting the sharp polyline's vertices.
+    pub corner: CornerEntry,
+    /// The sharp vertex, in the entity's own coordinates.
+    pub at: Point2,
+    /// The written polyline's segment that replaced the vertex; `None` where the geometry doesn't
+    /// admit the tag, so the vertex itself is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<usize>,
 }
 
 /// A view hole's source: the parallel placed vertical view whose line work it reveals.
@@ -531,6 +550,7 @@ impl Default for EntityData {
             assembly_of: None,
             enlarged: false,
             corners: Vec::new(),
+            saved_corners: Vec::new(),
             detail_tag: None,
             detail_ref: None,
             repeat: None,
