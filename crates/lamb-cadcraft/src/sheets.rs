@@ -414,6 +414,24 @@ pub(crate) fn assembly_scale(d: &Drawing, doc: &LambDocument, view: Id) -> f64 {
         .unwrap_or(50.0)
 }
 
+/// The model box of what the LAMB viewport `e` shows, its view's or assembly's drawing with the marks,
+/// dimensions and notes round it at the size they are drawn now; `None` for an enlarged viewport, one
+/// showing no LAMB view, and nothing drawn.
+pub(crate) fn shown_bounds(d: &Drawing, doc: &LambDocument, e: &Entity) -> Option<Bounds2> {
+    let data = read_entity_data(&e.common).ok().filter(|x| !x.enlarged)?;
+    let (content, n) = match (data.assembly_of, data.view_id) {
+        (Some(plan), _) => (Content::of_assembly(d, doc, plan), assembly_scale(d, doc, plan)),
+        (None, Some(v)) => (Content::of(d, doc, v), view_scale(d, doc, v)),
+        (None, None) => return None,
+    };
+    let ext = content.ext;
+    if ext.is_empty() || !(ext.width().is_finite() && ext.height().is_finite()) {
+        return None;
+    }
+    let o = content.overhang(d, n);
+    Some(Bounds2::new(Vec2::new(ext.min.x - o.left * n, ext.min.y - o.bottom * n), Vec2::new(ext.max.x + o.right * n, ext.max.y + o.top * n)))
+}
+
 /// The frozen-layer list of a viewport showing block `shown`: every LAMB view layer and every
 /// assembly layer except `shown`, sorted.
 fn frozen_except(view_layers: &[String], assembly_layers: &[String], shown: &str) -> Vec<String> {

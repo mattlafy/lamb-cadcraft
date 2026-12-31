@@ -1,8 +1,10 @@
 //! Drawing titles under sheet viewports (LAMB T626): every single-view viewport on any layout —
 //! the ones [`crate::sheets::sheet_refs`] numbers, so a detail tag's `<n>/<layout>` names the
 //! title `n` on that layout — carries an `Insert` of a title block in its layout's paper space, on
-//! layer [`TITLE_LAYER`], with its bottom-left corner's insert point [`TITLE_DROP_MM`] below the
-//! viewport's bottom-left corner. The block is a Ø 10 mm circle, an underline and a graphic scale
+//! layer [`TITLE_LAYER`], with its insert point [`TITLE_DROP_MM`] below the viewport's bottom-left
+//! corner. A viewport alone on its layout has its title under the drawing instead (LAMB T841): below
+//! everything the viewport shows, marks included, and level with its left edge ([`under_drawing`]).
+//! The block is a Ø 10 mm circle, an underline and a graphic scale
 //! bar; its attributes are `NUM` (the viewport's `n`, centred in the circle), `NAME` (the
 //! view's name), `SCALE` (`1:<n>`, [`crate::sheets::viewport_scale`]) and the invisible `VP` (the
 //! viewport's `id`, the title's identity). All have Lock position set.
@@ -23,9 +25,10 @@
 //!
 //! [`vptitle_observer`] reconciles every layout's titles after every command: a title whose `VP`
 //! matches is updated in place (same handle) when its place or text is off — so a title moved by
-//! hand snaps back under its viewport — missing ones are added and the rest erased, and the drawing
+//! hand snaps back to its place — missing ones are added and the rest erased, and the drawing
 //! is written back only when something changed, so the change lands in the command's own undo
-//! step. Non-LAMB viewports get no title.
+//! step. It runs after [`crate::annotations::annotation_observer`], whose marks a title keeps clear of.
+//! Non-LAMB viewports get no title.
 
 use std::sync::Arc;
 
@@ -33,14 +36,14 @@ use cadcraft_doc::{
     Attrib, AttribModes, Block, Circle, Common, Drawing, Entity, EntityKind, HAlign, Handle, Insert, Line, Space, Text, VAlign, Viewport,
 };
 use cadcraft_engine::Session;
-use cadcraft_geom::Vec3;
+use cadcraft_geom::{Bounds2, Vec2, Vec3};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::tolerance::TOLERANCE;
 use lamb_core::geometry::transform2d::{IDENTITY_TRANSFORM, world_to_local_dir2};
 use lamb_core::model::{AnyView, Id, Placement};
 
-use crate::schema::{read_document, read_entity_data, view_block_name};
-use crate::sheets::{numbered_viewports, viewport_scale};
+use crate::schema::{LambDocument, read_document, read_entity_data, view_block_name};
+use crate::sheets::{numbered_viewports, shown_bounds, viewport_scale};
 use cadcraft_doc::color::Color;
 
 /// Every title block's name starts with this; a block by exactly this name is an older drawing's.
@@ -70,6 +73,8 @@ const ARROW_HEAD_DEG: f64 = 25.0;
 /// and inside the viewport above's clearance and [`crate::sheets`]' title room below.
 const ARROW_N_AT_MM: f64 = 5.6;
 const ARROW_N_MM: f64 = 2.5;
+/// How far a title reaches right of its insert point: a plan's `N` when it points right.
+const TITLE_WIDTH_MM: f64 = ARROW_X_MM + ARROW_N_AT_MM + ARROW_N_MM / 2.0;
 
 /// One title a viewport wants.
 #[derive(Clone, Debug, PartialEq)]
@@ -291,6 +296,33 @@ fn ensure_block(d: &mut Drawing, name: &str, n: f64, north: Option<i32>) -> Resu
     Ok(())
 }
 
+/// Where a title goes under viewport `vp`: [`TITLE_DROP_MM`] below its bottom-left corner.
+fn under_viewport(vp: &Viewport) -> Vec3 {
+    Vec3::new(vp.center.x - vp.width / 2.0, vp.center.y - vp.height / 2.0 - TITLE_DROP_MM, 0.0)
+}
+
+/// Where the title of `e`, a viewport alone on its layout, goes: [`TITLE_DROP_MM`] below what the
+/// viewport shows and level with its left edge, but no lower than [`under_viewport`] and, sideways,
+/// within the viewport. `None` when it shows no whole view plainly: enlarged, off, clipped, twisted or
+/// seen from below, or with nothing of the drawing in its window.
+fn under_drawing(d: &Drawing, doc: &LambDocument, e: &Entity) -> Option<Vec3> {
+    let EntityKind::Viewport(vp) = &e.kind else { return None };
+    let n = viewport_scale(vp);
+    if !vp.on || vp.clip.is_some() || vp.from_below || vp.view_twist() != 0.0 || !n.is_finite() || n <= 0.0 {
+        return None;
+    }
+    let shown = shown_bounds(d, doc, e)?;
+    let on_paper = |p: Vec2| Vec2::new(vp.center.x + (p.x - vp.view_center.x) / n, vp.center.y + (p.y - vp.view_center.y) / n);
+    let drawing = Bounds2::new(on_paper(shown.min), on_paper(shown.max));
+    let half = Vec2::new(vp.width / 2.0, vp.height / 2.0);
+    let window = Bounds2::new(Vec2::new(vp.center.x - half.x, vp.center.y - half.y), Vec2::new(vp.center.x + half.x, vp.center.y + half.y));
+    if !window.intersects(&drawing) {
+        return None;
+    }
+    let x = drawing.min.x.min(window.max.x - TITLE_WIDTH_MM).max(window.min.x);
+    Some(Vec3::new(x, drawing.min.y.max(window.min.y) - TITLE_DROP_MM, 0.0))
+}
+
 /// Every layout's changes that make its titles equal what its single-view viewports want.
 fn plan(d: &Drawing) -> Result<Vec<LayoutPlan>, String> {
     let doc = read_document(d).map_err(|e| e.to_string())?;
@@ -301,12 +333,14 @@ fn plan(d: &Drawing) -> Result<Vec<LayoutPlan>, String> {
     let mut out = Vec::new();
     for l in &d.layouts {
         let mut wanted: Vec<Wanted> = Vec::new();
+        let mut ports = l.entities.iter().filter(|e| matches!(&e.kind, EntityKind::Viewport(vp) if !vp.is_sheet()));
+        let alone = ports.next().filter(|_| ports.next().is_none());
         let view_name = |view: Id| view_of(view).map(|v| v.name().to_owned());
         let title = |vp: &Viewport, num: usize, name: String, view: Id| {
             let tenths = scale_tenths(viewport_scale(vp));
             let north = view_of(view).and_then(|v| plan_north(north_deg, v));
             Wanted {
-                at: Vec3::new(vp.center.x - vp.width / 2.0, vp.center.y - vp.height / 2.0 - TITLE_DROP_MM, 0.0),
+                at: alone.and_then(|e| under_drawing(d, &doc, e)).unwrap_or_else(|| under_viewport(vp)),
                 vp: vp.id.to_string(),
                 num: num.to_string(),
                 name,
@@ -422,6 +456,7 @@ pub fn vptitle_observer(s: &mut Session, _before: &Arc<Drawing>) {
 mod tests {
     use super::*;
     use crate::assembly::tests::{room_with, undo_len};
+    use crate::schema::{annotation_block_name, assembly_block_name, framing_annotation_block_name};
     use cadcraft_doc::{Layout, PageSetup};
     use serde_json::json;
 
@@ -460,6 +495,133 @@ mod tests {
 
     fn corner(vp: &Viewport) -> (f64, f64) {
         (vp.center.x - vp.width / 2.0, vp.center.y - vp.height / 2.0 - TITLE_DROP_MM)
+    }
+
+    /// The insert point of a title under model point `p`, the lower left of what `vp` shows.
+    fn under(vp: &Viewport, p: (f64, f64)) -> (f64, f64) {
+        let n = vp.view_height / vp.height;
+        (vp.center.x + (p.0 - vp.view_center.x) / n, vp.center.y + (p.1 - vp.view_center.y) / n - TITLE_DROP_MM)
+    }
+
+    fn assert_at(got: (f64, f64), want: (f64, f64)) {
+        assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6, "{got:?}, not {want:?}");
+    }
+
+    /// The box round everything in `blocks`.
+    fn extents(s: &Session, blocks: &[String]) -> T<Bounds2> {
+        let d = s.doc()?;
+        Ok(blocks.iter().fold(Bounds2::EMPTY, |b, name| b.union(&d.extents(&Space::Block(name.clone())))))
+    }
+
+    /// Detail `D2`, a 1000 x 500 rectangle from the origin, alone on sheet `A502`: (session, viewport).
+    fn lone_detail() -> T<(Session, Handle)> {
+        let (mut s, ..) = room()?;
+        let detail = s.execute("newdetail", &json!({ "name": "D2" }))?["viewId"].as_u64().ok_or("no id")?;
+        s.execute("editview", &json!({ "viewId": detail }))?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [1000, 0], [1000, 500], [0, 500]], "closed": true }))?;
+        let out = s.execute("newsheet", &json!({ "name": "A502", "viewIds": [detail] }))?;
+        let h = hx(&out["viewports"][0])?;
+        Ok((s, h))
+    }
+
+    /// Sheet `name`'s only title: its handle and insert point.
+    fn only_title(s: &Session, name: &str) -> T<(Handle, (f64, f64))> {
+        match titles(s, name)?.as_slice() {
+            [t] => Ok((t.0, t.1)),
+            other => Err(format!("not one title: {other:?}").into()),
+        }
+    }
+
+    /// Changes viewport `h` directly, then draws a line inside `D2`'s rectangle, which runs the observers.
+    fn change_viewport(s: &mut Session, h: Handle, f: impl Fn(&mut Viewport)) -> R {
+        s.doc_mut()?.modify_entity(h, |e| {
+            if let EntityKind::Viewport(vp) = &mut e.kind {
+                f(vp);
+            }
+        })?;
+        s.execute("line", &json!({ "points": [[100, 100], [200, 100]] }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_alone_on_its_sheet_has_its_title_under_the_drawing() -> R {
+        let (mut s, h) = lone_detail()?;
+        let vp = viewport(&s, h)?;
+        assert_eq!(viewport_scale(&vp), 5.0);
+        // 1000 x 500 at 1:5 is 200 x 100 on paper, centred on the viewport.
+        let (handle, at) = only_title(&s, "A502")?;
+        let first = (vp.center.x - 100.0, vp.center.y - 50.0 - 8.0);
+        assert_at(at, first);
+        assert!(at.1 > corner(&vp).1 + 100.0, "far above the viewport's edge");
+        assert!(super::plan(s.doc()?)?.is_empty(), "settled in the command that made the sheet");
+
+        // The drawing grows 500 mm down, 100 on paper: the title follows in the same undo step.
+        let n = undo_len(&s)?;
+        s.execute("line", &json!({ "points": [[0, 0], [0, -500]] }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        let (same, at) = only_title(&s, "A502")?;
+        assert_eq!(same, handle);
+        assert_at(at, (first.0, first.1 - 100.0));
+        s.undo()?;
+        assert_at(only_title(&s, "A502")?.1, first);
+
+        // Moved by hand it goes back.
+        s.execute("move", &json!({ "handles": [handle.hex()], "delta": [40, 40] }))?;
+        assert_at(only_title(&s, "A502")?.1, first);
+
+        // With another viewport on the sheet it stands under its own again.
+        let other = Viewport { center: Vec3::new(50.0, 50.0, 0.0), width: 40.0, height: 40.0, view_height: 4000.0, id: 50, ..Viewport::default() };
+        s.doc_mut()?.add(&Space::Paper("A502".into()), Common::default(), EntityKind::Viewport(other))?;
+        s.execute("line", &json!({ "points": [[100, 100], [200, 100]] }))?;
+        assert_at(only_title(&s, "A502")?.1, corner(&vp));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lone_views_title_stays_with_its_viewport() -> R {
+        let (mut s, h) = lone_detail()?;
+        let vp = viewport(&s, h)?;
+
+        // The window's bottom edge halfway up the rectangle: no lower than under the viewport.
+        change_viewport(&mut s, h, |v| v.view_center.y = 250.0 + v.view_height / 2.0)?;
+        assert_at(only_title(&s, "A502")?.1, (vp.center.x - 100.0, corner(&vp).1));
+
+        // The rectangle's left edge 10 mm on paper from the window's right one: the title moves left to fit.
+        change_viewport(&mut s, h, |v| v.view_center = Vec2::new(50.0 - v.width * 5.0 / 2.0, 250.0))?;
+        assert_at(only_title(&s, "A502")?.1, (vp.center.x + vp.width / 2.0 - TITLE_WIDTH_MM, vp.center.y - 58.0));
+
+        // Panned right out of it, back, and twisted.
+        change_viewport(&mut s, h, |v| v.view_center = Vec2::new(100_000.0, 250.0))?;
+        assert_at(only_title(&s, "A502")?.1, corner(&vp));
+        change_viewport(&mut s, h, |v| v.view_center = Vec2::new(500.0, 250.0))?;
+        assert_at(only_title(&s, "A502")?.1, (vp.center.x - 100.0, vp.center.y - 58.0));
+        change_viewport(&mut s, h, |v| v.twist = 0.5)?;
+        assert_at(only_title(&s, "A502")?.1, corner(&vp));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lone_plans_title_is_clear_of_its_marks() -> R {
+        let (mut s, plan, _) = room()?;
+        let out = s.execute("newsheet", &json!({ "name": "A501", "viewIds": [plan.0] }))?;
+        let vp = viewport(&s, hx(&out["viewports"][0])?)?;
+        let shown = extents(&s, &[view_block_name(plan), annotation_block_name(plan)])?;
+        assert!(shown.min.y < -900.0, "the detail tag's bubble hangs 1 m below the walls: {shown:?}");
+        assert_at(only_title(&s, "A501")?.1, under(&vp, (shown.min.x, shown.min.y)));
+        assert!(super::plan(s.doc()?)?.is_empty(), "settled in the command that made the sheet");
+        Ok(())
+    }
+
+    #[test]
+    fn an_enlarged_viewports_title_stays_under_it() -> R {
+        let (mut s, plan, _) = room()?;
+        let level = s.execute("level", &json!({ "mode": "create", "name": "L1", "floorElevationMm": 0 }))?["levelId"].as_u64().ok_or("no id")?;
+        let t = json!({ "originX": 0.0, "originY": 0.0, "rotation": 0.0 });
+        s.execute("placeview", &json!({ "viewId": plan.0, "kind": "plan", "levelId": level, "cutElevation": 1200, "transform": t }))?;
+        let r = s.execute("enlargedsheet", &json!({ "viewId": plan.0, "from": {"x": -500, "y": -500}, "to": {"x": 1000, "y": 1000} }))?;
+        let vp = viewport(&s, hx(&r["viewport"])?)?;
+        assert_at(only_title(&s, r["layout"].as_str().ok_or("no layout")?)?.1, corner(&vp));
+        Ok(())
     }
 
     fn hx(v: &serde_json::Value) -> T<Handle> {
@@ -538,7 +700,11 @@ mod tests {
         let vp = viewport(&s, hx(&out["viewports"][0])?)?;
         let t = titles(&s, "A1")?;
         let rows: Vec<_> = t.iter().map(|t| (t.1, t.3.as_str(), t.4.as_str(), t.5.clone(), t.6.clone())).collect();
-        assert_eq!(rows, [(corner(&vp), "1", "Ground framing", scale_label(viewport_scale(&vp)), vp.id.to_string())]);
+        let at = t.first().ok_or("no title")?.1;
+        assert_eq!(rows, [(at, "1", "Ground framing", scale_label(viewport_scale(&vp)), vp.id.to_string())]);
+        // Alone on its sheet: under the assembly and the marks round it.
+        let shown = extents(&s, &[assembly_block_name(plan), framing_annotation_block_name(plan)])?;
+        assert_at(at, under(&vp, (shown.min.x, shown.min.y)));
         assert_eq!(crate::sheets::view_sheet_ref(s.doc()?, plan), None, "no number a bubble could name");
 
         // On a sheet with views the assembly comes last.
@@ -581,6 +747,7 @@ mod tests {
     fn a_dxf_round_trip_keeps_the_titles() -> R {
         let (mut s, plan, detail) = room()?;
         s.execute("newsheet", &json!({ "name": "A501", "viewIds": [plan.0, detail.0] }))?;
+        s.execute("newsheet", &json!({ "name": "A502", "viewIds": [plan.0] }))?;
         let bytes = cadcraft_io::write(s.doc()?, "t.dxf").map_err(|e| format!("{e:?}"))?;
         let back = cadcraft_io::read(&bytes, "t.dxf").map_err(|e| format!("{e:?}"))?;
         let p = super::plan(&back)?;
@@ -706,6 +873,7 @@ mod tests {
         assert_eq!(blocks_of(&s, "A501")?, ["LAMB_VTITLE_100_N0"]);
         let t = titles(&s, "A501")?;
         assert_eq!((t[0].0, t[0].5.as_str()), (handle, "1:100"), "same handle");
+        assert!(super::plan(s.doc()?)?.is_empty(), "placed by the marks as they are at the new scale");
         let (lines, texts, _) = drawn(&s, "LAMB_VTITLE_100_N0")?;
         assert_eq!(lines[1], ((30.0, -3.0), (50.0, -3.0)), "2 m over 20 mm");
         assert_eq!(texts[1].0, "2 m");
