@@ -5,7 +5,8 @@
 //! without viewports when absent) at paper point `at`, placed and replaced as [`crate::schedule`]'s
 //! opening schedule is. A row per level with a placed plan whose walls close, by floor elevation then
 //! order, then a `Total` row summing the unrounded areas. Several plans on one level: the first in
-//! document order whose walls close is measured, and the message names the others.
+//! document order whose walls close is measured, and the message names the others. A ceiling plan is
+//! neither measured nor named (LAMB T872).
 //!
 //! Gross is the area inside the outside walls' outer faces, openings bridged; a detached building on
 //! the level adds its own. A courtyard counts until OUTSIDEPOINT marks it outside; then the area
@@ -68,7 +69,12 @@ pub fn floor_areas(d: &Drawing) -> Vec<FloorArea> {
                 .views
                 .iter()
                 .filter_map(|v| match v {
-                    AnyView::Plan(pv) if matches!(&pv.placement, Some(Placement::Plan { level_id, .. }) if *level_id == level.id) => Some(pv),
+                    AnyView::Plan(pv)
+                        if matches!(&pv.placement, Some(Placement::Plan { level_id, .. }) if *level_id == level.id)
+                            && !doc.is_ceiling_plan(pv.id) =>
+                    {
+                        Some(pv)
+                    }
                     _ => None,
                 })
                 .collect();

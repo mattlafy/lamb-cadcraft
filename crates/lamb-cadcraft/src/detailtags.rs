@@ -244,7 +244,7 @@ pub(crate) fn place_target(graph: &WallGraph, corner: bool, ends: bool, tip: Poi
 /// [`place_target`] in `view`.
 fn view_target(d: &Drawing, view: Id, corner: bool, tip: Point2) -> std::result::Result<Target, String> {
     let p = DrawingProject::new(d).map_err(|e| e.to_string())?;
-    let graph = wall_graph(&p, view, &wall_params_with(&p, view, &[tip]));
+    let graph = view_graph(&p, view, &[tip]);
     place_target(&graph, corner, true, tip).map_err(|e| {
         // A tip on a line that makes no wall: say which layer and why (LAMB T681).
         let lone = graph.runs.is_empty() || (!corner && !on_face_corner(&graph, tip) && attach_run(&graph, tip).is_none());
@@ -291,13 +291,23 @@ pub(crate) fn attach_bridge(graph: &WallGraph, tip: Point2) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// `view`'s wall graph, with `extra_tips` as [`wall_params_with`] takes them. A ceiling plan has none: the
+/// walls and openings traced in it are the floor plan's, which counts them (LAMB T872).
+fn view_graph(p: &DrawingProject<'_>, view: Id, extra_tips: &[Point2]) -> WallGraph {
+    if p.document().is_ceiling_plan(view) {
+        return WallGraph { runs: Vec::new(), junctions: Vec::new(), free_ends: Vec::new(), bridges: Vec::new() };
+    }
+    wall_graph(p, view, &wall_params_with(p, view, extra_tips))
+}
+
 /// The view's wall graph and sides, with `WALL-EXT*` layers exterior, the view's outside pick
 /// points ([`crate::outside::outside_points`]) marking their regions outside, and then each edge
 /// tag's side carried along its wall chain ([`crate::outside::apply_tag_sides`], LAMB T615);
 /// then a plan's undecided partitions ([`crate::outside::apply_partition_sides`], LAMB T845) and,
 /// last, a section's undecided outside walls by their place ([`crate::outside::apply_outermost_sides`], LAMB T826).
+/// Both are empty for a ceiling plan ([`view_graph`]).
 pub(crate) fn graph_and_sides(p: &DrawingProject<'_>, view: Id) -> (WallGraph, WallSides) {
-    let graph = wall_graph(p, view, &wall_params(p, view));
+    let graph = view_graph(p, view, &[]);
     let mut sides = wall_sides(
         p,
         &graph,
@@ -487,7 +497,7 @@ fn wall_view(d: &Drawing, view: Id) -> std::result::Result<(), String> {
 pub fn view_detail_tags(d: &Drawing, view: Id) -> std::result::Result<ViewTags, String> {
     wall_view(d, view)?;
     let p = DrawingProject::new(d).map_err(|e| e.to_string())?;
-    let graph = wall_graph(&p, view, &wall_params(&p, view));
+    let graph = view_graph(&p, view, &[]);
     graph_tags(d, view, &graph)
 }
 
@@ -643,6 +653,16 @@ pub(crate) fn edited_wall_view(s: &Session) -> std::result::Result<Id, String> {
     Ok(view)
 }
 
+/// [`edited_wall_view`] for placing a tag, which a ceiling plan has no wall for.
+fn taggable_view(s: &Session) -> std::result::Result<Id, String> {
+    let view = edited_wall_view(s)?;
+    let doc = read_document(s.doc().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    match doc.views.iter().find(|v| v.id() == view) {
+        Some(v) if doc.is_ceiling_plan(view) => Err(format!("{} is a ceiling plan: tag the wall in the floor plan", v.name())),
+        _ => Ok(view),
+    }
+}
+
 /// `id`'s cut direction, if it is a detail view.
 fn detail_direction(d: &Drawing, id: Id) -> Option<CutDirection> {
     let doc = read_document(d).ok()?;
@@ -686,7 +706,7 @@ pub(crate) fn detailtag(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad("detailtag", "`bubble` or `box` is required")),
     };
     // Every refusal before `doc_mut`, so a refusal records nothing.
-    let view = edited_wall_view(s).map_err(other)?;
+    let view = taggable_view(s).map_err(other)?;
     // The tag, a saved detail's copy and, for a view's first tag, its assembly plan land together:
     // one undo step.
     let mut after = s.doc()?.clone();
@@ -1037,7 +1057,7 @@ impl Interactive for DetailTagM {
         }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
-        let view = match edited_wall_view(s) {
+        let view = match taggable_view(s) {
             Ok(v) => v,
             Err(e) => {
                 s.echo(e);
@@ -1898,6 +1918,37 @@ mod tests {
         s.start("dtag")?;
         s.input(Input::Text("JD".into()))?;
         assert_eq!(s.current_prompt().map(|p| p.message).as_deref(), Some("Specify tag point at a wall corner, opening or wall end"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_ceiling_plan_takes_no_tag_or_room_and_shows_no_wall_tags_or_dimensions() -> R {
+        let (mut s, [ground, _]) = crate::bom::tests::traced_house()?;
+        crate::maintain::install(&mut s);
+        let ceiling = crate::bom::tests::traced_ceiling(&mut s, ground, false)?;
+        let detail = read_document(s.doc()?)?.views.iter().find(|v| v.name() == "D1").ok_or("no detail")?.id();
+        s.execute("editview", &json!({ "viewId": ceiling.0 }))?;
+
+        let n = s.state()?.undo.len();
+        let e = tag(&mut s, detail, false, (4000.0, 0.0)).err().ok_or("tagged")?.to_string();
+        assert!(e.contains("Ceiling is a ceiling plan: tag the wall in the floor plan"), "{e}");
+        s.start("detailtag")?;
+        assert!(s.current_prompt().is_none(), "refused at once");
+        assert!(s.log.iter().any(|l| l.contains("Ceiling is a ceiling plan")), "{:?}", s.log);
+        let e = s.execute("room", &json!({ "at": {"x": 2500, "y": 2000}, "name": "Living" })).err().ok_or("named")?.to_string();
+        assert!(e.contains("Ceiling is a ceiling plan: name the room in the floor plan"), "{e}");
+        assert_eq!(s.state()?.undo.len(), n, "refusals leave no undo step");
+
+        for (view, drawn) in [(ground, true), (ceiling, false)] {
+            let r = s.execute("walltags", &json!({ "viewId": view.0 }))?;
+            assert_eq!(r["tags"].as_u64().is_some_and(|n| n > 0), drawn, "{r}");
+            let r = s.execute("autodim", &json!({ "view": view.0 }))?;
+            assert_eq!(r["dimensions"].as_u64().is_some_and(|n| n > 0), drawn, "{r}");
+            let block = s.doc()?.block(&crate::schema::annotation_block_name(view));
+            let dims = block.is_some_and(|b| b.entities.iter().any(|e| matches!(e.kind, EntityKind::Dimension(_))));
+            assert_eq!(dims, drawn);
+        }
+        assert!(crate::walltypes::wall_tags(s.doc()?).iter().all(|t| t.plan == ground));
         Ok(())
     }
 }
