@@ -891,4 +891,45 @@ mod tests {
         }
         assert_vertices(&s, h, &ROUNDED)
     }
+
+    /// `dxf` with every polyline moved by 1000 in X, its LAMB data left as it was: what a program
+    /// that doesn't know the data does.
+    fn moved_elsewhere(dxf: &str) -> Res<String> {
+        let lines: Vec<&str> = dxf.lines().collect();
+        let (mut out, mut in_polyline) = (String::new(), false);
+        for pair in lines.chunks(2) {
+            let [code, value] = pair else { return Err("a group code without a value".into()) };
+            if code.trim() == "0" {
+                in_polyline = value.trim() == "LWPOLYLINE";
+            }
+            let moved = if in_polyline && code.trim() == "10" { (value.trim().parse::<f64>()? + 1000.0).to_string() } else { (*value).to_owned() };
+            out.push_str(&format!("{code}\n{moved}\n"));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn restorefillets_repairs_a_file_changed_elsewhere() -> R {
+        let mut s = session()?;
+        let h = draw(&mut s, &SHARP, true, &rounded_tags())?;
+        let d = cadcraft_io::read_dxf(moved_elsewhere(&cadcraft_io::write_dxf(s.doc()?))?.as_bytes())?;
+        assert!(d.read_notes.iter().any(|n| n.starts_with("4 corners were changed") && n.contains("RESTOREFILLETS")), "{:?}", d.read_notes);
+        s.open_drawing(d, "changed", None);
+        assert_tags(&s, h, &[])?;
+        assert_vertices(&s, h, &ROUNDED.map(|(x, y, b)| (x + 1000.0, y, b)))?;
+        s.execute("restorefillets", &json!({ "handles": [h.hex()] }))?;
+        assert_vertices(&s, h, &SHARP.map(|(x, y, b)| (x + 1000.0, y, b)))?;
+        assert_tags(&s, h, &rounded_tags())
+    }
+
+    #[test]
+    fn applied_corners_stay_real_after_a_save() -> R {
+        let mut s = session()?;
+        let h = draw(&mut s, &SHARP, true, &rounded_tags())?;
+        s.execute("applycorners", &json!({ "handles": [h.hex()] }))?;
+        let d = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes())?;
+        s.open_drawing(d, "saved", None);
+        assert_vertices(&s, h, &ROUNDED)?;
+        assert_tags(&s, h, &[])
+    }
 }

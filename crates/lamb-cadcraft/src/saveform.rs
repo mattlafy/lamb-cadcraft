@@ -32,9 +32,9 @@ pub(crate) fn register() -> Result<(), &'static str> {
 /// The note on open for `n` corners that are no longer virtual.
 fn changed_note(n: usize) -> String {
     if n == 1 {
-        "1 corner was changed by another program and is an ordinary arc or cut now.".to_owned()
+        "1 corner was changed by another program and is an ordinary arc or cut now. RESTOREFILLETS makes it adjustable again.".to_owned()
     } else {
-        format!("{n} corners were changed by another program and are ordinary arcs or cuts now.")
+        format!("{n} corners were changed by another program and are ordinary arcs or cuts now. RESTOREFILLETS makes them adjustable again.")
     }
 }
 
