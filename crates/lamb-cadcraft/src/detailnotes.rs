@@ -798,7 +798,8 @@ mod tests {
 
     #[test]
     fn a_corner_details_notes_fit_the_viewport_detailsheets_gives_it_and_change_no_schedule() -> R {
-        let (mut s, plan) = crate::assembly::tests::room("exterior_face", true)?;
+        // A placed plan: an unplaced one has no BOM.
+        let (mut s, plan) = crate::bom::tests::stud_room()?;
         let cd = crate::assembly::tests::corner_detail(&mut s, plan, "exterior_face", false, (0.0, 0.0))?;
         crate::maintain::install(&mut s);
         s.execute("editview", &json!({ "viewId": cd.0 }))?;
