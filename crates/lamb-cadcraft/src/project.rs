@@ -240,7 +240,6 @@ impl ProjectRead for DrawingProject<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bom::tests::new_handle;
     use crate::project_mut::DrawingProjectMut;
     use crate::props::property_group;
     use crate::schedule::tests::layer;
@@ -272,9 +271,16 @@ mod tests {
         Ok(Id(v.as_u64().ok_or("no id")?))
     }
 
+    /// The entity `cmd` adds to the edited view's own block: a line in a section also redraws the level
+    /// lines in its annotation block.
     fn draw(s: &mut Session, on: &str, cmd: &str, p: Value) -> T<Id> {
         layer(s, on)?;
-        Ok(Id(u64::from_str_radix(&new_handle(s, cmd, p)?, 16)?))
+        let block = view_block_name(crate::commands::edited_view(s).ok_or("no view open")?);
+        let all = |s: &Session| -> T<Vec<Handle>> { Ok(s.doc()?.block(&block).ok_or("no block")?.entities.iter().map(|e| e.handle).collect()) };
+        let before = all(s)?;
+        s.execute(cmd, &p)?;
+        let new = all(s)?.into_iter().find(|h| !before.contains(h)).ok_or("nothing added")?;
+        Ok(Id(new.0))
     }
 
     /// A 5000 x 4000 outline on the ground plan under a plan at 3000, section `A-A` along y = 2000
