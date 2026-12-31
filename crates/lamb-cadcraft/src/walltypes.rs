@@ -9,6 +9,12 @@
 //! runs in graph order — and the table lists W, then F, then R. A detail whose build-up cannot be
 //! read ([`detail_layers`]) is skipped.
 //!
+//! One wall has one mark on plans and sections (LAMB T864): a `W` detail first met in a section joins
+//! the type of the one plan detail whose build-up reads the same — the same layers in the same order,
+//! each as thick in whole mm, from the same reference face — unless both have repeats and those
+//! differ. The type then keeps the plan detail's mark and place, `Detail` names both details, plan
+//! first, and `Used in` the views of both.
+//!
 //! `walltypes {layout?, at?}` (`wtype`): the `Wall Types` table (`Mark | Detail | Build-up |
 //! Thickness | Repeats | Used in`) on layout `layout` (default `A604`, its sheet in the set
 //! ([`crate::sheetset`]), created without viewports when absent) at paper point `at`, placed and
@@ -16,7 +22,7 @@
 //! then its name, `·`-separated from the reference face (`13 GYP · 140 STUD`; a zero-thickness layer
 //! shows its name alone, a layer met twice is listed twice, and an undrawn cavity reads `25 cavity`); Thickness the distance across the
 //! layers and the reference; Repeats `STUD @ 406` per repeat (its
-//! first member's layer and pitch length); Used in the views' names in document order. One undo
+//! first member's layer and pitch length), the plan detail's when it has any, else the section detail's; Used in the views' names in document order. One undo
 //! step; no wall types is refused, nothing changed. Returns `{layout, handle, rows: [{mark, detail,
 //! buildUp, thicknessMm, repeats, usedIn}], message}`.
 //!
@@ -49,7 +55,7 @@ use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::repeats::detail_repeats;
 use crate::schedule::write_schedule;
-use crate::schema::{LambDocument, read_document, view_block_name, write_document};
+use crate::schema::{DetailRefKind, LambDocument, read_document, view_block_name, write_document};
 use crate::sheets::view_scale;
 
 pub const WALL_TYPES_TITLE: &str = "Wall Types";
@@ -61,8 +67,9 @@ const COL_WIDTHS: [f64; 6] = [12.0, 40.0, 90.0, 20.0, 35.0, 50.0];
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallTypeRow {
     pub mark: String,
+    /// The type's first detail: the plan one, when a section's detail has joined it.
     pub detail: Id,
-    /// The detail view's name.
+    /// The detail views' names, `, `-separated.
     pub name: String,
     pub build_up: String,
     /// The largest band offset, whole mm.
@@ -116,58 +123,141 @@ fn is_section(v: &AnyView) -> bool {
     matches!(v, AnyView::Vertical(x) if x.intent == VerticalIntent::Section)
 }
 
-/// One wall type: its detail, its mark and the names of the views using it.
+fn is_plan(v: &AnyView) -> bool {
+    matches!(v, AnyView::Plan(_))
+}
+
+/// One wall type: its details (the plan one first), its mark and the names of the views using it.
 struct WallType {
-    detail: Id,
+    details: Vec<Id>,
     mark: String,
     used_in: Vec<String>,
 }
 
-/// Every wall type, W then F then R, each letter in first-met order, a type whose build-up cannot be
-/// read left out: the one numbering the legend and the tags both read. An unreadable drawing has none.
-fn wall_types(d: &Drawing) -> Vec<WallType> {
-    let Ok(doc) = read_document(d) else { return Vec::new() };
-    let mut found: Vec<(Id, char, Vec<String>)> = Vec::new();
-    for v in doc.views.iter().filter(|v| matches!(v, AnyView::Plan(_) | AnyView::Vertical(_))) {
+/// A wall type before it is numbered.
+struct MetType {
+    /// The detail first met, then those that joined it ([`join_sections`]).
+    details: Vec<Id>,
+    /// What the reference line of the detail first met stands for.
+    face: DetailRefKind,
+    /// That detail's layers as the table prints them.
+    build_up: Vec<String>,
+    letter: char,
+    /// The views using it, as positions in the document's views.
+    views: Vec<usize>,
+}
+
+impl MetType {
+    /// Whether the first view using it is one `is` accepts.
+    fn first_met_in(&self, doc: &LambDocument, is: fn(&AnyView) -> bool) -> bool {
+        self.views.first().and_then(|i| doc.views.get(*i)).is_some_and(is)
+    }
+}
+
+/// The repeats of a type made of `details`: those of the first detail that has any.
+fn type_repeats(d: &Drawing, details: &[Id]) -> String {
+    details.iter().map(|id| repeats_text(d, *id)).find(|r| !r.is_empty()).unwrap_or_default()
+}
+
+/// Every edge detail on a run of a plan or a vertical view, in first-met order; one whose build-up
+/// cannot be read is left out.
+fn met_types(d: &Drawing, doc: &LambDocument) -> Vec<MetType> {
+    let mut found: Vec<MetType> = Vec::new();
+    for (at, v) in doc.views.iter().enumerate().filter(|(_, v)| matches!(v, AnyView::Plan(_) | AnyView::Vertical(_))) {
         let Ok((runs, _)) = resolve_view_details(d, v.id()) else { continue };
         // Read only for a section where some type is first met.
         let mut section = None;
         for detail in runs.iter().filter_map(named) {
-            let edge = matches!(detail_reference(d, detail), Ok(Some(r)) if r.corner.is_none());
-            if !edge {
+            if let Some(t) = found.iter_mut().find(|t| t.details.contains(&detail)) {
+                if t.views.last() != Some(&at) {
+                    t.views.push(at);
+                }
                 continue;
             }
-            let name = v.name().to_owned();
-            match found.iter_mut().find(|(id, ..)| *id == detail) {
-                Some((.., views)) if !views.contains(&name) => views.push(name),
-                Some(_) => {}
-                None => {
-                    if section.is_none() && is_section(v) {
-                        section = DrawingProject::new(d).ok().map(|p| {
-                            let graph = graph_and_sides(&p, v.id()).0;
-                            (p, graph)
-                        });
-                    }
-                    // The type's longest run there: a short one can pair the ends of the walls above
-                    // and below a floor.
-                    let letter = section.as_ref().and_then(|(p, graph)| {
-                        let its = graph.runs.iter().zip(&runs).filter(|(_, r)| named(r) == Some(detail)).map(|(run, _)| run);
-                        Some(section_letter(p, its.max_by(|a, b| run_length(a).total_cmp(&run_length(b)))?))
-                    });
-                    found.push((detail, letter.unwrap_or('W'), vec![name]));
-                }
+            let Ok(Some(r)) = detail_reference(d, detail) else { continue };
+            // A corner detail has none.
+            let Ok(layers) = detail_layers(d, detail) else { continue };
+            if section.is_none() && is_section(v) {
+                section = DrawingProject::new(d).ok().map(|p| {
+                    let graph = graph_and_sides(&p, v.id()).0;
+                    (p, graph)
+                });
             }
+            // The type's longest run there: a short one can pair the ends of the walls above
+            // and below a floor.
+            let letter = section.as_ref().and_then(|(p, graph)| {
+                let its = graph.runs.iter().zip(&runs).filter(|(_, r)| named(r) == Some(detail)).map(|(run, _)| run);
+                Some(section_letter(p, its.max_by(|a, b| run_length(a).total_cmp(&run_length(b)))?))
+            });
+            found.push(MetType {
+                details: vec![detail],
+                face: r.kind,
+                build_up: layers.iter().map(|l| l.text(&l.layer)).collect(),
+                letter: letter.unwrap_or('W'),
+                views: vec![at],
+            });
         }
     }
-    found.retain(|(detail, ..)| detail_layers(d, *detail).is_ok());
-    let mut out = Vec::new();
-    for letter in LETTERS {
-        let of_letter = found.iter().filter(|(_, l, _)| *l == letter);
-        out.extend(of_letter.enumerate().map(|(i, (detail, _, views))| WallType {
-            detail: *detail,
-            mark: format!("{letter}{}", i + 1),
-            used_in: views.clone(),
-        }));
+    found
+}
+
+/// Moves each `W` type first met in a section into the one plan type that reads the same (LAMB
+/// T864; see the module doc). With two plan types reading the same it joins neither.
+fn join_sections(d: &Drawing, doc: &LambDocument, found: Vec<MetType>) -> Vec<MetType> {
+    // Decided before anything joins, since joining adds a section's views to a plan type.
+    let plans: Vec<bool> = found.iter().map(|t| t.first_met_in(doc, is_plan)).collect();
+    let mut types: Vec<Option<MetType>> = found.into_iter().map(Some).collect();
+    for i in 0..types.len() {
+        let Some(section) = types.get_mut(i).and_then(|t| t.take_if(|t| t.letter == 'W' && t.first_met_in(doc, is_section))) else { continue };
+        let mut same = types
+            .iter_mut()
+            .zip(&plans)
+            .filter_map(|(t, plan)| t.as_mut().filter(|t| *plan && t.face == section.face && t.build_up == section.build_up));
+        let joined = match (same.next(), same.next()) {
+            (Some(plan), None) => {
+                let (own, of_plan) = (type_repeats(d, &section.details), type_repeats(d, &plan.details));
+                let fits = own.is_empty() || of_plan.is_empty() || own == of_plan;
+                if fits {
+                    plan.details.extend(&section.details);
+                    plan.views.extend(&section.views);
+                }
+                fits
+            }
+            _ => false,
+        };
+        if !joined && let Some(t) = types.get_mut(i) {
+            *t = Some(section);
+        }
+    }
+    types.into_iter().flatten().collect()
+}
+
+/// The names of the views at `at` in the document, in its order, each once.
+fn view_names(doc: &LambDocument, mut at: Vec<usize>) -> Vec<String> {
+    at.sort_unstable();
+    let mut names: Vec<String> = Vec::new();
+    for v in at.iter().filter_map(|i| doc.views.get(*i)) {
+        if !names.iter().any(|n| n == v.name()) {
+            names.push(v.name().to_owned());
+        }
+    }
+    names
+}
+
+/// Every wall type, W then F then R, each letter in first-met order, a type whose build-up cannot be
+/// read left out and a section's wall detail joined to its plan one: the one numbering the legend and
+/// the tags both read. An unreadable drawing has none.
+fn wall_types(d: &Drawing) -> Vec<WallType> {
+    let Ok(doc) = read_document(d) else { return Vec::new() };
+    let mut found = join_sections(d, &doc, met_types(d, &doc));
+    // Stable, so each letter keeps its first-met order.
+    found.sort_by_key(|t| LETTERS.iter().position(|l| *l == t.letter));
+    let mut out: Vec<WallType> = Vec::new();
+    let (mut letter, mut n) = (None, 0);
+    for t in found {
+        n = if letter == Some(t.letter) { n + 1 } else { 1 };
+        letter = Some(t.letter);
+        out.push(WallType { mark: format!("{}{n}", t.letter), used_in: view_names(&doc, t.views), details: t.details });
     }
     out
 }
@@ -176,13 +266,14 @@ fn wall_types(d: &Drawing) -> Vec<WallType> {
 pub fn wall_type_rows(d: &Drawing) -> Vec<WallTypeRow> {
     let Ok(doc) = read_document(d) else { return Vec::new() };
     let mut rows = Vec::new();
-    for WallType { detail, mark, used_in } in wall_types(d) {
+    for WallType { details, mark, used_in } in wall_types(d) {
+        let Some(&detail) = details.first() else { continue };
         let Ok(layers) = detail_layers(d, detail) else { continue };
-        let Some(view) = doc.views.iter().find(|v| v.id() == detail) else { continue };
+        let name = details.iter().filter_map(|id| doc.views.iter().find(|v| v.id() == *id)).map(|v| v.name()).collect::<Vec<_>>().join(", ");
         let build_up = layers.iter().map(|l| l.text(&l.layer)).collect::<Vec<_>>().join(" · ");
         let inner = layers.iter().map(|l| l.offset + l.thickness).fold(0.0, f64::max);
         let thickness_mm = (inner - layers.iter().map(|l| l.offset).fold(0.0, f64::min)).round();
-        rows.push(WallTypeRow { mark, detail, name: view.name().to_owned(), build_up, thickness_mm, repeats: repeats_text(d, detail), used_in });
+        rows.push(WallTypeRow { mark, detail, name, build_up, thickness_mm, repeats: type_repeats(d, &details), used_in });
     }
     rows
 }
@@ -268,7 +359,7 @@ pub fn wall_tags(d: &Drawing) -> Vec<WallTag> {
         let min = MIN_TAGGED_RUN_MM * k(view_scale(d, &doc, plan));
         let (graph, sides) = graph_and_sides(&p, plan);
         for (i, rd) in details.iter().enumerate() {
-            let Some(t) = named(rd).and_then(|id| types.iter().find(|t| t.detail == id)) else { continue };
+            let Some(t) = named(rd).and_then(|id| types.iter().find(|t| t.details.contains(&id))) else { continue };
             let Some(run) = graph.runs.get(i).filter(|r| run_length(r) >= min) else { continue };
             let left = left_at_mid(run);
             let inward = match sides.runs.get(i).and_then(outside_on_left) {
@@ -1018,6 +1109,190 @@ mod tests {
         }
         let section = doc.views.iter().find(|v| is_section(v)).ok_or("no section")?.id();
         assert!(check_view(&doc, section).is_err_and(|e| e.contains("A-A is floating: place it")));
+        Ok(())
+    }
+
+    /// `name` as the current layer, made when the drawing has none.
+    fn on_layer(s: &mut Session, name: &str) -> R {
+        if s.execute("layer.new", &json!({ "name": name, "current": true })).is_err() {
+            s.execute("layer.current", &json!({ "name": name }))?;
+        }
+        Ok(())
+    }
+
+    /// An edge detail `name` drawn in `cut` (`plan` or `vertical`): a reference (0,0)–(1000,0) of
+    /// `kind`, alone on layer 0, and a line across at each of `lines`' offsets, on its layer.
+    fn layered_detail(s: &mut Session, name: &str, cut: &str, kind: &str, lines: &[(&str, f64)]) -> T<Id> {
+        let d = id(&s.execute("newdetail", &json!({ "name": name, "cutDirection": cut }))?)?;
+        s.execute("editview", &json!({ "viewId": d.0 }))?;
+        on_layer(s, "0")?;
+        let r = line(s, [0.0, 0.0], [1000.0, 0.0])?;
+        s.execute("detailref", &json!({ "handle": r.hex(), "kind": kind }))?;
+        for &(layer, y) in lines {
+            on_layer(s, layer)?;
+            line(s, [0.0, y], [1000.0, y])?;
+        }
+        Ok(d)
+    }
+
+    /// Repeats a new STUD at `pitch` along detail `detail`.
+    fn add_repeat(s: &mut Session, detail: Id, pitch: f64) -> R {
+        s.execute("editview", &json!({ "viewId": detail.0 }))?;
+        on_layer(s, "STUD")?;
+        let before = view_handles(s)?;
+        s.execute("pline", &json!({ "vertices": [[100, 50], [138, 50], [138, 150], [100, 150]], "closed": true }))?;
+        let stud = view_handles(s)?.into_iter().find(|h| !before.contains(h)).ok_or("no stud")?;
+        let before = view_handles(s)?;
+        s.execute("dimaligned", &json!({ "p1": [100, 0], "p2": [100.0 + pitch, 0], "at": [300, -300] }))?;
+        let dim = view_handles(s)?.into_iter().find(|h| !before.contains(h)).ok_or("no dimension")?;
+        s.execute("repeat", &json!({ "dimension": dim.hex(), "handles": [stud.hex()] }))?;
+        Ok(())
+    }
+
+    /// 20 CLAD then 180 GYP from the reference face.
+    const PLAN_WALL: [(&str, f64); 2] = [("CLAD", 20.0), ("GYP", 200.0)];
+
+    /// A placed plan with a closed 5000 × 4000 room of 200 mm walls, and a section `A-A` with one
+    /// 200 mm wall at x 0..200; observers installed. `plans` plan details of [`PLAN_WALL`], `P1` on
+    /// the bottom wall and `P2` on the top one, and a vertical detail `S1` of `section` (its
+    /// reference's kind and its lines) on the section's wall. Returns (session, plan, section, the plan
+    /// details, S1).
+    fn plan_and_section(plans: usize, section: (&str, &[(&str, f64)])) -> T<(Session, Id, Id, Vec<Id>, Id)> {
+        crate::commands::install_app()?;
+        let mut s = Session::new();
+        s.new_drawing(true);
+        crate::maintain::install(&mut s);
+        let plan = id(&s.execute("lambproject", &json!({}))?)?;
+        let details = (1..=plans).map(|i| layered_detail(&mut s, &format!("P{i}"), "plan", "exterior_face", &PLAN_WALL)).collect::<T<Vec<_>>>()?;
+        let s1 = layered_detail(&mut s, "S1", "vertical", section.0, section.1)?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        let r =
+            s.execute("newsectionline", &json!({ "name": "A-A", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 0}, "cutTo": {"x": 5000, "y": 0} }))?;
+        let sec = id(&r)?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        on_layer(&mut s, "WALL-EXT")?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [5000, 0], [5000, 4000], [0, 4000]], "closed": true }))?;
+        s.execute("pline", &json!({ "vertices": [[200, 200], [4800, 200], [4800, 3800], [200, 3800]], "closed": true }))?;
+        on_layer(&mut s, "TAGS")?;
+        for (detail, (y, bubble)) in details.iter().zip([(0.0, -1000.0), (4000.0, 5000.0)]) {
+            s.execute("detailtag", &json!({ "detailViewId": detail.0, "tip": {"x": 2500.0, "y": y}, "bubble": {"x": 2500.0, "y": bubble} }))?;
+        }
+        section_wall(&mut s, sec, s1, 0.0)?;
+        Ok((s, plan, sec, details, s1))
+    }
+
+    /// Draws a 200 mm wall 2700 high in section `sec`, its outer face at `x`, tagged with `detail`.
+    fn section_wall(s: &mut Session, sec: Id, detail: Id, x: f64) -> R {
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        on_layer(s, "WALL-EXT")?;
+        cut_line(s, [x, 0.0], [x, 2700.0])?;
+        cut_line(s, [x + 200.0, 0.0], [x + 200.0, 2700.0])?;
+        on_layer(s, "TAGS")?;
+        s.execute("detailtag", &json!({ "detailViewId": detail.0, "tip": {"x": x, "y": 1350.0}, "bubble": {"x": x - 1000.0, "y": 1350.0} }))?;
+        Ok(())
+    }
+
+    /// Each row's mark, details and repeats.
+    fn listed(s: &Session) -> T<Vec<[String; 3]>> {
+        Ok(wall_type_rows(s.doc()?).into_iter().map(|r| [r.mark, r.name, r.repeats]).collect())
+    }
+
+    /// The marks on `view`'s wall tags, each once.
+    fn marks_on(s: &Session, view: Id) -> T<Vec<String>> {
+        let mut m: Vec<String> = hexagons(s, view)?.into_iter().map(|h| h.2).collect();
+        m.sort();
+        m.dedup();
+        Ok(m)
+    }
+
+    #[test]
+    fn a_wall_detailed_in_plan_and_in_section_is_one_type_with_one_mark() -> R {
+        let (mut s, plan, sec, details, s1) = plan_and_section(1, ("exterior_face", &PLAN_WALL))?;
+        assert_eq!(wall_type_rows(s.doc()?).iter().map(|r| r.detail).collect::<Vec<_>>(), details, "the plan detail's row");
+        for v in [plan, sec] {
+            s.execute("walltags", &json!({ "viewId": v.0 }))?;
+            assert_eq!(marks_on(&s, v)?, ["W1"]);
+        }
+        let r = s.execute("walltypes", &json!({}))?;
+        assert_eq!(r["rows"][0]["detail"], "P1, S1", "{r}");
+        assert_eq!(body(&s)?, [["W1", "P1, S1", "20 CLAD · 180 GYP", "200", "", "Ground Floor, A-A"]]);
+        s.execute("sheetset", &json!({}))?;
+        let stale = |s: &mut Session| -> T<Vec<String>> {
+            let r = s.execute("setcheck", &json!({}))?;
+            let texts = r["findings"].as_array().ok_or("no findings")?.iter().filter_map(|f| f["text"].as_str());
+            Ok(texts.filter(|t| t.contains(WALL_TYPES_TITLE)).map(str::to_owned).collect())
+        };
+        assert!(stale(&mut s)?.is_empty(), "{:?}", stale(&mut s)?);
+        // One more line makes S1 a 210 mm wall: it takes its own mark, and the table is behind.
+        s.execute("editview", &json!({ "viewId": s1.0 }))?;
+        on_layer(&mut s, "GYP")?;
+        line(&mut s, [0.0, 210.0], [1000.0, 210.0])?;
+        assert_eq!((marks_on(&s, plan)?, marks_on(&s, sec)?), (vec!["W1".to_owned()], vec!["W2".to_owned()]));
+        assert_eq!(stale(&mut s)?.len(), 1, "{:?}", stale(&mut s)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_section_detail_joins_only_when_its_build_up_reads_the_same() -> R {
+        let own = [["W1", "P1", ""], ["W2", "S1", ""]];
+        let exterior = "exterior_face";
+        let (s, ..) = plan_and_section(1, (exterior, &[("CLAD", 20.0), ("GYP", 201.0)]))?;
+        assert_eq!(listed(&s)?, own, "1 mm thicker");
+        let (s, ..) = plan_and_section(1, (exterior, &[("GYP", 180.0), ("CLAD", 200.0)]))?;
+        assert_eq!(listed(&s)?, own, "the layers the other way round");
+        let (s, ..) = plan_and_section(1, ("interior_face", &PLAN_WALL))?;
+        assert_eq!(listed(&s)?, own, "read from the other face");
+        let (s, ..) = plan_and_section(1, (exterior, &[("CLAD", 20.0), ("GYP", 200.4)]))?;
+        assert_eq!(listed(&s)?, [["W1", "P1, S1", ""]], "the same in whole mm");
+        Ok(())
+    }
+
+    #[test]
+    fn a_section_detail_reading_like_two_plan_types_joins_neither() -> R {
+        let (mut s, _, _, details, s1) = plan_and_section(2, ("exterior_face", &PLAN_WALL))?;
+        for (detail, pitch) in details.iter().zip([406.0, 610.0]) {
+            add_repeat(&mut s, *detail, pitch)?;
+        }
+        let rows = |s: &Session| -> T<Vec<[String; 2]>> {
+            let mut rows: Vec<[String; 2]> = listed(s)?.into_iter().map(|[_, name, repeats]| [name, repeats]).collect();
+            rows.sort();
+            Ok(rows)
+        };
+        assert_eq!(rows(&s)?, [["P1", "STUD @ 406"], ["P2", "STUD @ 610"], ["S1", ""]]);
+        add_repeat(&mut s, s1, 610.0)?;
+        assert_eq!(rows(&s)?, [["P1", "STUD @ 406"], ["P2", "STUD @ 610"], ["S1", "STUD @ 610"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn repeats_keep_two_details_apart_only_when_both_have_them_and_they_differ() -> R {
+        let (mut s, _, sec, details, s1) = plan_and_section(1, ("exterior_face", &PLAN_WALL))?;
+        let p1 = *details.first().ok_or("no P1")?;
+        add_repeat(&mut s, s1, 406.0)?;
+        assert_eq!(listed(&s)?, [["W1", "P1, S1", "STUD @ 406"]], "the section detail's, the plan one having none");
+        // A second section detail with studs of its own cannot be the type that lists S1's.
+        let s2 = layered_detail(&mut s, "S2", "vertical", "exterior_face", &PLAN_WALL)?;
+        add_repeat(&mut s, s2, 610.0)?;
+        section_wall(&mut s, sec, s2, 3000.0)?;
+        assert_eq!(listed(&s)?, [["W1", "P1, S1", "STUD @ 406"], ["W2", "S2", "STUD @ 610"]]);
+        add_repeat(&mut s, p1, 610.0)?;
+        assert_eq!(listed(&s)?, [["W1", "P1, S2", "STUD @ 610"], ["W2", "S1", "STUD @ 406"]], "the plan detail's own decide");
+        Ok(())
+    }
+
+    #[test]
+    fn a_floor_and_a_roof_built_like_a_plan_wall_keep_their_letters() -> R {
+        let (mut s, plan, ..) = built_section()?;
+        // FD and RD read `300 GYP` too, WD `200 GYP`.
+        let pd = edge_detail(&mut s, "PD", [150.0, 300.0])?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        on_layer(&mut s, "WALL-EXT")?;
+        s.execute("pline", &json!({ "vertices": [[0, 0], [5000, 0], [5000, 4000], [0, 4000]], "closed": true }))?;
+        s.execute("pline", &json!({ "vertices": [[300, 300], [4700, 300], [4700, 3700], [300, 3700]], "closed": true }))?;
+        on_layer(&mut s, "TAGS")?;
+        s.execute("detailtag", &json!({ "detailViewId": pd.0, "tip": {"x": 2500.0, "y": 0.0}, "bubble": {"x": 2500.0, "y": -1000.0} }))?;
+        let rows: Vec<[String; 3]> = wall_type_rows(s.doc()?).into_iter().map(|r| [r.mark, r.name, r.build_up]).collect();
+        assert_eq!(rows, [["W1", "PD", "300 GYP"], ["W2", "WD", "200 GYP"], ["F1", "FD", "300 GYP"], ["R1", "RD", "300 GYP"]]);
         Ok(())
     }
 }
