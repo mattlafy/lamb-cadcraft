@@ -66,9 +66,10 @@ const NO_LINE: &str = "No line there";
 const NO_MARK: &str = "This view shows no height or slope mark to remove";
 const NEEDS_VIEW: &str = "HEIGHTMARK needs a placed section or elevation: open one from the Views palette or with EDITVIEW.";
 
-/// The segments of `view`'s lines (or of just `entity`) that a mark can be on: drawn and visible, and
+/// The segments of `view`'s lines (or of just `entity`) that a mark, or a ceiling plan
+/// ([`crate::ceilingplan`]), can be on: drawn and visible, and
 /// not annotation, a datum, a break line, a detail tag or a detail reference.
-fn segments_of(dp: &DrawingProject, view: Id, entity: Option<Id>) -> Vec<(Id, ResolvedSegment)> {
+pub(crate) fn segments_of(dp: &DrawingProject, view: Id, entity: Option<Id>) -> Vec<(Id, ResolvedSegment)> {
     let d = dp.drawing();
     let mut out = Vec::new();
     for e in dp.entities(view).filter(|e| entity.is_none_or(|id| id == e.id)) {

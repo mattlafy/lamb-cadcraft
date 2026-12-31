@@ -137,6 +137,10 @@ pub struct LambDocument {
     /// Plans made as site plans (`newplan {site: true}`). See [`LambDocument::is_site_plan`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub site_plans: Vec<Id>,
+    /// Plans made at a ceiling's surface ([`crate::ceilingplan`], `newceilingplan`). See
+    /// [`LambDocument::is_ceiling_plan`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ceiling_plans: Vec<CeilingPlanRecord>,
     /// Edge detail views given generated layer notes ([`crate::detailnotes`], `detailnotes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detail_note_views: Vec<Id>,
@@ -184,6 +188,16 @@ pub struct HiddenView {
     pub links: Vec<LinkRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers_on: Vec<(String, bool)>,
+}
+
+/// A ceiling plan: plan `view`, made at the height of segment `segment_index` of line `entity_id`, the
+/// ceiling drawn in a placed section or elevation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CeilingPlanRecord {
+    pub view: Id,
+    pub entity_id: Id,
+    pub segment_index: usize,
 }
 
 /// An explicit name for the building grid that datum segment `segment_index` of `entity_id` in
@@ -351,6 +365,7 @@ impl LambDocument {
             auto_dim_sections: Vec::new(),
             wall_tag_plans: Vec::new(),
             site_plans: Vec::new(),
+            ceiling_plans: Vec::new(),
             detail_note_views: Vec::new(),
             sheet_paper: None,
             sheet_info: None,
@@ -368,6 +383,13 @@ impl LambDocument {
     /// project's global X and Y. Once placed it is an ordinary plan.
     pub(crate) fn is_site_plan(&self, view: Id) -> bool {
         self.site_plans.contains(&view) && self.views.iter().any(|v| matches!(v, AnyView::Plan(p) if p.id == view && p.placement.is_none()))
+    }
+
+    /// Whether `view` is a ceiling plan: a placed plan in `ceiling_plans`, its cut elevation a ceiling's
+    /// surface. Once unplaced it is an ordinary plan.
+    pub(crate) fn is_ceiling_plan(&self, view: Id) -> bool {
+        self.ceiling_plans.iter().any(|c| c.view == view)
+            && self.views.iter().any(|v| matches!(v, AnyView::Plan(p) if p.id == view && p.placement.is_some()))
     }
 }
 

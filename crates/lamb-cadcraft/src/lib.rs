@@ -36,6 +36,7 @@ pub mod assistant_lint;
 pub mod autodim;
 pub mod bom;
 pub mod bubbles;
+mod ceilingplan;
 mod choices;
 mod clearance;
 pub mod cli;
