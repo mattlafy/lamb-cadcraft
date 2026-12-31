@@ -9,6 +9,10 @@
 //! program changed keeps its real arc or cut, its record is thrown away, and a note counts it; no
 //! other segment is searched for one that would match. Files with sharp vertices and `corners` open
 //! as they are.
+//!
+//! A curved side beside a cut is written as the part of its circle that is left, and runs on to the
+//! sharp vertex again on reading. Files saved before LAMB T878 have the whole side's bulge on the
+//! shortened side; their corners come back too ([`Sides::Whole`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,7 +20,7 @@ use cadcraft_doc::{AssocSnap, DimAssoc, Drawing, Entity, EntityKind, Handle, LwP
 use cadcraft_geom::{PolyVertex, Vec2};
 use cadcraft_io::{SaveForm, SaveFormHook, register_save_form};
 use lamb_core::geometry::fillet::{resolve_virtual_corner, resolve_virtual_polyline};
-use lamb_core::geometry::polyline::{CornerEntry, virtual_corner_at};
+use lamb_core::geometry::polyline::{CornerEntry, arc_from_bulge, virtual_corner_at};
 use lamb_core::geometry::tolerance::{TOLERANCE, deg_to_rad};
 use lamb_core::geometry::{Point2, Polyline2, VirtualCornerEntry};
 
@@ -93,7 +97,7 @@ struct DrawnForm {
 /// tags are not drawn (width, or a polyline LAMB can't convert).
 fn drawn_form(e: &Entity, corners: &[CornerEntry]) -> Option<DrawnForm> {
     let pl = plain(e)?;
-    let mut poly = lw_to_polyline(pl, false, &mut Vec::new())?;
+    let mut poly = lw_to_polyline(pl, &mut Vec::new())?;
     apply_corners(&mut poly, corners);
     let mut seen = HashSet::new();
     let tags: Vec<CornerEntry> =
@@ -135,15 +139,33 @@ struct Held {
     cut: bool,
 }
 
+/// What the bulge of a side beside a cut is in the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sides {
+    /// That of the side as drawn, cut back.
+    Drawn,
+    /// That of the whole side, up to the sharp vertices: files saved before LAMB T878.
+    Whole,
+}
+
 /// `pl` with every record of `saved` that draws its segment again exactly put back as a sharp vertex.
 fn sharp_form(pl: &LwPolyline, saved: &[SavedCorner]) -> SharpForm {
+    let form = sharp_form_with(pl, saved, Sides::Drawn);
+    if form.lost == 0 {
+        return form;
+    }
+    let older = sharp_form_with(pl, saved, Sides::Whole);
+    if older.lost < form.lost { older } else { form }
+}
+
+fn sharp_form_with(pl: &LwPolyline, saved: &[SavedCorner], sides: Sides) -> SharpForm {
     let cuts = saved.iter().filter(|s| s.segment.is_some()).count();
     let mut held = placed(pl, saved);
     while !held.is_empty() {
-        let Some((polyline, poly, corners)) = rebuilt(pl, &held) else { break };
+        let Some((polyline, poly, corners)) = rebuilt(pl, &held, sides) else { break };
         let fits: Vec<bool> = held.iter().zip(&corners).map(|(h, c)| given_back(pl, &poly, h, c)).collect();
         if fits.iter().all(|f| *f) {
-            if !same_shape(pl, &resolve_virtual_polyline(&poly)) {
+            if !same_shape(pl, &resolve_virtual_polyline(&poly), sides) {
                 break;
             }
             let kept = held.iter().filter(|h| h.cut).count();
@@ -192,15 +214,44 @@ fn sharp(h: &Held, out: &PolyVertex) -> PolyVertex {
     PolyVertex { p: Vec2::new(h.at.x, h.at.y), ..*out }
 }
 
+/// The bulge of the arc `a` -> `b` once it runs on along its circle to `from` and `to`, each less than
+/// half a turn away.
+fn run_on(a: Vec2, b: Vec2, bulge: f64, from: Vec2, to: Vec2) -> f64 {
+    let point = |v: Vec2| Point2 { x: v.x, y: v.y };
+    let Some(arc) = arc_from_bulge(point(a), point(b), bulge) else { return bulge };
+    let centre = Vec2::new(arc.center.x, arc.center.y);
+    let turn = |p: Vec2, q: Vec2| {
+        let (p, q) = (p - centre, q - centre);
+        (p.x * q.y - p.y * q.x).atan2(p.x * q.x + p.y * q.y)
+    };
+    (bulge.atan() + (turn(from, a) + turn(b, to)) / 4.0).tan()
+}
+
+/// Gives the sides of the rebuilt `vertices` that end elsewhere than in `pl` the bulge that keeps
+/// them on their circle. `leaves`: the vertex of `pl` each one's side starts at.
+fn run_sides_on(pl: &LwPolyline, vertices: &mut [PolyVertex], leaves: &[usize]) {
+    let points: Vec<Vec2> = vertices.iter().map(|v| v.p).collect();
+    let wrap = if pl.closed { points.first() } else { None };
+    let ends = points.iter().skip(1).chain(wrap);
+    for ((v, to), leave) in vertices.iter_mut().zip(ends).zip(leaves) {
+        let Some(a) = pl.vertices.get(*leave) else { continue };
+        let Some(b) = pl.vertices.get(leave + 1).or_else(|| pl.vertices.first()) else { continue };
+        if v.p != a.p || *to != b.p {
+            v.bulge = run_on(a.p, b.p, a.bulge, v.p, *to);
+        }
+    }
+}
+
 /// `pl` with the sharp vertex of each held cut in place of its segment: as an entity, and tagged;
 /// and each record's tag there, in the order of `held`.
-fn rebuilt(pl: &LwPolyline, held: &[Held]) -> Option<(LwPolyline, Polyline2, Vec<CornerEntry>)> {
+fn rebuilt(pl: &LwPolyline, held: &[Held], sides: Sides) -> Option<(LwPolyline, Polyline2, Vec<CornerEntry>)> {
     let n = pl.vertices.len();
     let starts: HashMap<usize, &Held> = held.iter().map(|h| (h.first, h)).collect();
     // The cut that ends at vertex 0, which its sharp vertex replaces.
     let wrap = held.iter().find(|h| h.cut && h.first + 1 == n);
     let mut index: HashMap<usize, usize> = wrap.iter().map(|h| (h.first, 0)).collect();
     let mut vertices = Vec::with_capacity(n);
+    let mut leaves = Vec::with_capacity(n);
     let mut i = 0;
     while let Some(v) = pl.vertices.get(i) {
         match starts.get(&i) {
@@ -208,18 +259,26 @@ fn rebuilt(pl: &LwPolyline, held: &[Held]) -> Option<(LwPolyline, Polyline2, Vec
             Some(h) if h.cut => {
                 index.insert(i, vertices.len());
                 i += 1;
+                leaves.push(i);
                 vertices.push(sharp(h, pl.vertices.get(i)?));
             }
             Some(_) => {
                 index.insert(i, vertices.len());
+                leaves.push(i);
                 vertices.push(*v);
             }
-            None => vertices.push(if i == 0 { wrap.map_or(*v, |h| sharp(h, v)) } else { *v }),
+            None => {
+                leaves.push(i);
+                vertices.push(if i == 0 { wrap.map_or(*v, |h| sharp(h, v)) } else { *v });
+            }
         }
         i += 1;
     }
+    if sides == Sides::Drawn {
+        run_sides_on(pl, &mut vertices, &leaves);
+    }
     let polyline = with_vertices(pl, vertices);
-    let mut poly = lw_to_polyline(&polyline, false, &mut Vec::new())?;
+    let mut poly = lw_to_polyline(&polyline, &mut Vec::new())?;
     // A closed polyline whose ends meet loses a vertex in LAMB, and the tags would count wrong.
     let open_end = usize::from(!poly.closed);
     if poly.segments.len() + open_end != polyline.vertices.len() {
@@ -246,12 +305,16 @@ fn given_back(pl: &LwPolyline, poly: &Polyline2, h: &Held, c: &CornerEntry) -> b
     }
 }
 
-/// Whether `drawn` is `pl`, vertex by vertex.
-fn same_shape(pl: &LwPolyline, drawn: &Polyline2) -> bool {
+/// Whether `drawn` is `pl`, vertex by vertex. An older file's sides bend as the whole ones do, so
+/// there only the vertices are compared; the bends of the cuts are [`given_back`]'s to test.
+fn same_shape(pl: &LwPolyline, drawn: &Polyline2, sides: Sides) -> bool {
     let last_bulge = pl.vertices.last().map_or(0.0, |v| v.bulge);
     let drawn = entity_vertices(drawn, last_bulge);
     drawn.len() == pl.vertices.len()
-        && drawn.iter().zip(&pl.vertices).all(|(a, b)| near(b.p, Point2 { x: a.p.x, y: a.p.y }) && same_bend(a.bulge, b.bulge))
+        && drawn
+            .iter()
+            .zip(&pl.vertices)
+            .all(|(a, b)| near(b.p, Point2 { x: a.p.x, y: a.p.y }) && (sides == Sides::Whole || same_bend(a.bulge, b.bulge)))
 }
 
 /// The hook's first half: the drawing with every tagged polyline as it is drawn.
@@ -496,7 +559,13 @@ mod tests {
         assert_eq!(*entity(d, h)?, before, "a save changes nothing in the open drawing");
         assert_same(&written(&dxf)?, &drawn(d, h)?);
         let back = read_dxf(dxf.as_bytes())?;
-        assert_eq!(entity(&back, h)?.kind, before.kind);
+        let sharp = vertices_of(&before.kind)?;
+        if sharp.iter().all(|v| v.bulge == 0.0) {
+            assert_eq!(entity(&back, h)?.kind, before.kind);
+        } else {
+            // A curved side's bulge is worked out from its circle again.
+            assert_same(&vertices_of(&entity(&back, h)?.kind)?, &sharp);
+        }
         assert_eq!(data(&back, h)?, read_entity_data(&before.common)?);
         assert!(back.read_notes.is_empty(), "{:?}", back.read_notes);
         let form = drawn_form(&before, &read_entity_data(&before.common)?.corners).ok_or("nothing to write")?;
@@ -533,9 +602,61 @@ mod tests {
         let (d, h) = drawing(&square, true, &[fillet(0, 100.0)])?;
         assert_eq!(comes_back(&d, h)?, [Some(4)]);
 
-        // The arc bulges down to (500, -250) and meets the vertical line at an acute angle.
-        let (d, h) = drawing(&[(0.0, 0.0, 0.5), (1000.0, 0.0, 0.0), (1000.0, -1000.0, 0.0)], false, &[fillet(1, 50.0)])?;
+        let (d, h) = curved_side()?;
         assert_eq!(comes_back(&d, h)?, [Some(1)]);
+        Ok(())
+    }
+
+    /// An arc that bulges down to (500, -250) and meets a vertical line at an acute angle.
+    fn curved_side() -> Res<(Drawing, Handle)> {
+        drawing(&[(0.0, 0.0, 0.5), (1000.0, 0.0, 0.0), (1000.0, -1000.0, 0.0)], false, &[fillet(1, 50.0)])
+    }
+
+    #[test]
+    fn a_curved_side_is_written_on_its_own_circle() -> R {
+        let (d, h) = curved_side()?;
+        let file = written(&write_dxf(&d))?;
+        let point = |v: &PolyVertex| Point2 { x: v.p.x, y: v.p.y };
+        // Chord 1000, bulge 1/2: radius 1000 * 1.25 / 2, centre 1000 * 0.75 / 2 above the chord.
+        let arc = arc_from_bulge(point(&file[0]), point(&file[1]), file[0].bulge).ok_or("the side is straight")?;
+        assert!((arc.radius - 625.0).abs() < 1e-6 && near(Vec2::new(500.0, 375.0), arc.center), "{arc:?}");
+        assert_same(&file, &drawn(&d, h)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_with_the_whole_bulge_on_a_shortened_side_comes_back() -> R {
+        // What LAMB wrote before T878.
+        let (d, h) = curved_side()?;
+        let (dxf, _) = changed_elsewhere(&write_dxf(&d), |v| v[0].bulge = 0.5)?;
+        let back = read_dxf(dxf.as_bytes())?;
+        assert!(back.read_notes.is_empty(), "{:?}", back.read_notes);
+        assert_eq!(entity(&back, h)?.kind, entity(&d, h)?.kind);
+        assert_eq!(data(&back, h)?.corners, [fillet(1, 50.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_curved_side_between_two_fillets_comes_back_and_keeps_one_when_the_other_changed() -> R {
+        // A quarter of the circle of radius 50 about the origin, clockwise, between two lines.
+        let shape = [(-150.0, 0.0, 0.0), (-50.0, 0.0, -quarter()), (0.0, 50.0, 0.0), (0.0, 150.0, 0.0)];
+        let (d, h) = drawing(&shape, false, &[fillet(1, 10.0), fillet(2, 10.0)])?;
+        assert_eq!(comes_back(&d, h)?, [Some(1), Some(3)]);
+        let (dxf, vertices) = changed_elsewhere(&write_dxf(&d), |v| v[3].bulge = 0.1)?;
+        let back = read_dxf(dxf.as_bytes())?;
+        assert_eq!(data(&back, h)?.corners, [fillet(1, 10.0)]);
+        assert_eq!(back.read_notes, [changed_note(1)]);
+        assert_same(&drawn(&back, h)?, &vertices);
+        Ok(())
+    }
+
+    #[test]
+    fn a_polyline_facing_down_is_written_where_it_is_drawn_and_comes_back() -> R {
+        let (mut d, h) = filleted_rectangle()?;
+        let up = drawn(&d, h)?;
+        d.modify_entity(h, |e| e.common.extrusion.z = -1.0)?;
+        assert_same(&drawn(&d, h)?, &up);
+        assert_eq!(comes_back(&d, h)?, [Some(1), Some(3), Some(5), Some(7)]);
         Ok(())
     }
 

@@ -134,32 +134,38 @@ fn open_and_closed_lwpolylines() -> R {
     Ok(())
 }
 
+/// The reader takes a file's mirrored objects into world coordinates; converting them moves nothing.
 #[test]
-fn mirrored_extrusion_lands_at_wcs_points() -> R {
-    let down = Vec3::new(0.0, 0.0, -1.0);
-    // OCS arc centre (10,0), 0 -> 90deg: OCS points (20,0) and (10,10) are WCS (-20,0), (-10,10).
-    let mut a = arc(10.0, 0.0, 10.0, 0.0, FRAC_PI_2);
-    a.common.extrusion = down;
-    let p = round_trip(&a)?;
-    // Still CCW in WCS: from the image of the OCS end to the image of the OCS start.
+fn objects_facing_down_convert_where_the_reader_put_them() -> R {
+    let down = "210\n0\n220\n0\n230\n-1\n";
+    let text = format!(
+        "0\nSECTION\n2\nENTITIES\n\
+         0\nARC\n8\n0\n10\n10\n20\n0\n40\n10\n50\n0\n51\n90\n{down}\
+         0\nCIRCLE\n8\n0\n10\n5\n20\n2\n40\n1\n{down}\
+         0\nLWPOLYLINE\n8\n0\n90\n2\n70\n0\n{down}10\n1\n20\n0\n42\n0.5\n10\n3\n20\n0\n\
+         0\nENDSEC\n0\nEOF\n"
+    );
+    let d = cadcraft_io::read_dxf(text.as_bytes()).map_err(|e| format!("{e:?}"))?;
+    let read: Vec<&Entity> = d.model.iter().map(|e| &**e).collect();
+    let [a, c, l] = read.as_slice() else { return Err(format!("{} objects read", read.len())) };
+    if read.iter().any(|e| e.common.extrusion.z >= 0.0) {
+        return Err("the reader should keep the extrusion".into());
+    }
+    // File points (20,0) and (10,10) are world (-20,0) and (-10,10): still CCW, from the image of
+    // the file's end to the image of its start.
     same(
-        &p,
+        &round_trip(a)?,
         &Polyline2 {
             start: pt(-10.0, 10.0),
             segments: vec![PolySegment { to: pt(-20.0, 0.0), bulge: (PI / 8.0).tan(), corner_at_to: None }],
             closed: false,
         },
     )?;
-    let mut c = ent(EntityKind::Circle(Circle { center: Vec3::new(5.0, 2.0, 0.0), radius: 1.0 }));
-    c.common.extrusion = down;
-    same(&round_trip(&c)?, &circle_as_polyline(&CircleFit { center: pt(-5.0, 2.0), radius: 1.0 }))?;
-    let mut l = lw(&[(1.0, 0.0, 0.5), (3.0, 0.0, 0.0)], false);
-    l.common.extrusion = down;
-    let p = round_trip(&l)?;
-    if !(close(p.start, pt(-1.0, 0.0)) && close(p.segments[0].to, pt(-3.0, 0.0)) && p.segments[0].bulge == -0.5) {
-        return Err(format!("mirrored lwpolyline wrong: {p:?}"));
-    }
-    Ok(())
+    same(&round_trip(c)?, &circle_as_polyline(&CircleFit { center: pt(-5.0, 2.0), radius: 1.0 }))?;
+    same(
+        &round_trip(l)?,
+        &Polyline2 { start: pt(-1.0, 0.0), segments: vec![PolySegment { to: pt(-3.0, 0.0), bulge: -0.5, corner_at_to: None }], closed: false },
+    )
 }
 
 #[test]

@@ -110,7 +110,7 @@ fn hatch_of(h: &Hatch) -> HatchGeometry {
         .iter()
         .filter_map(|l| {
             let lw = LwPolyline { vertices: l.vertices.clone(), closed: true, const_width: 0.0, elevation: 0.0, plinegen: false };
-            let polyline = lw_to_polyline(&lw, false, &mut Vec::new())?;
+            let polyline = lw_to_polyline(&lw, &mut Vec::new())?;
             Some(HatchLoop { polyline, entity_ids: l.sources.iter().map(|s| Id(s.0)).collect() })
         })
         .collect();
