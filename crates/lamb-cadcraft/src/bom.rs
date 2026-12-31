@@ -145,7 +145,10 @@ const GROSS_FLOORS: &str = "Floor areas are gross: openings are not deducted.";
 const TEXT_HEIGHT: f64 = 2.5;
 const ROW_HEIGHT: f64 = 7.0;
 const HEADER: [&str; 7] = ["Level", "Item", "Count", "Each", "Length", "Area", "View"];
-const COL_WIDTHS: [f64; 7] = [30.0, 37.0, 13.0, 15.0, 20.0, 15.0, 25.0];
+/// 155 mm in all, so that two parts stand beside each other on an A3 sheet. A total of `Level 12`, a
+/// count of 9999, a cut length of `9.99 m`, a length of `999.9 m` and an area of `999.9 m²` each keep
+/// to one line in the stroke font (LAMB T854).
+const COL_WIDTHS: [f64; 7] = [29.0, 36.5, 12.5, 15.0, 17.5, 19.5, 25.0];
 /// The `Order` column's place, just before `View`, and its width.
 const ORDER_COL: usize = 6;
 const ORDER_WIDTH: f64 = 42.0;
@@ -2655,6 +2658,34 @@ pub(crate) mod tests {
         s.undo()?;
         assert!(s.doc()?.layout(DEFAULT_LAYOUT).is_none(), "and the layout it created");
         Ok(())
+    }
+
+    #[test]
+    fn a_figure_stays_on_one_line_with_its_unit() {
+        let row = |view: &str| BomRow {
+            level: "Level 12".into(),
+            item: "SHEATHING".into(),
+            count: 9999,
+            each_mm: 9990.0,
+            length_mm: 999_900.0,
+            area_m2: 999.9,
+            view: view.into(),
+            plan: false,
+        };
+        let rows = [row("A-A"), row("B-B")];
+        let sheet = [StockSizeRecord { layer: "SHEATHING".into(), size: crate::schema::StockSize::Sheet { width_mm: 1220.0, height_mm: 2440.0 } }];
+        let d = Drawing::new_metric();
+        for (sizes, order) in [(&sheet[..0], None), (&sheet[..], Some("336 × 1220×2440"))] {
+            let t = fit_rows(&d, sized_bom_table(&rows, sizes, Point2 { x: 0.0, y: 0.0 }));
+            let total: Vec<&str> = t.cells[4].iter().map(|c| c.text.as_str()).collect();
+            let want = ["Level 12 total", "SHEATHING", "9999", "9.99 m", "999.9 m", "999.9 m²"];
+            assert_eq!(total, want.into_iter().chain(order).chain([""]).collect::<Vec<_>>());
+            for x in &cadcraft_render::table_geometry(&d, &t).texts {
+                let lines = cadcraft_render::layout_table_text(&d, x).lines;
+                assert!(lines.len() <= 1, "{lines:?}");
+            }
+            assert_eq!(t.row_heights, vec![ROW_HEIGHT; t.cells.len()]);
+        }
     }
 
     #[test]

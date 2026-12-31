@@ -831,6 +831,16 @@ mod tests {
     }
 
     #[test]
+    fn two_parts_of_a_bom_stand_beside_each_other_on_a3() -> R {
+        let s = project("A3")?;
+        let mut d = s.doc()?.clone();
+        write(&mut d, 60)?;
+        let got = check(&d, HOME, TITLE, &bom_table(&rows(60), Point2 { x: 0.0, y: 0.0 }))?;
+        assert_eq!(got.iter().filter(|(l, _)| l == HOME).count(), 2, "{:?}", sheets_of(&got));
+        Ok(())
+    }
+
+    #[test]
     fn a_long_bom_with_stock_sizes_splits_with_its_order_column() -> R {
         use crate::schema::{StockSize, StockSizeRecord};
         let sizes = [StockSizeRecord { layer: "ITEM 0".into(), size: StockSize::Stick { length_mm: 3660.0 } }];
