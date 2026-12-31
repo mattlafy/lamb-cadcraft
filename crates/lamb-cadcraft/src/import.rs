@@ -398,6 +398,7 @@ pub fn project_to_drawing(project: &Project) -> Result<(Drawing, IdMap, ImportRe
             assembly_of: None,
             enlarged: false,
             corners,
+            saved_corners: Vec::new(),
             detail_tag: None,
             detail_ref: None,
             repeat: None,

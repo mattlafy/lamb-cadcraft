@@ -40,7 +40,7 @@ fn vertices(p: &Polyline2) -> Vec<Point2> {
     std::iter::once(p.start).chain(p.segments.iter().map(|s| s.to)).take(n).collect()
 }
 
-fn has_width(e: &Entity) -> bool {
+pub(crate) fn has_width(e: &Entity) -> bool {
     matches!(&e.kind, EntityKind::LwPolyline(pl) if pl.const_width != 0.0 || pl.vertices.iter().any(|v| v.start_width != 0.0 || v.end_width != 0.0))
 }
 
@@ -82,7 +82,7 @@ fn reseat(before: &[Point2], after_poly: &Polyline2, corners: &[CornerEntry], sa
 }
 
 /// Every entity of the drawing: model space, then every layout, then every block definition.
-fn all_entities(d: &Drawing) -> impl Iterator<Item = &Arc<Entity>> + '_ {
+pub(crate) fn all_entities(d: &Drawing) -> impl Iterator<Item = &Arc<Entity>> + '_ {
     d.model.iter().chain(d.layouts.iter().flat_map(|l| l.entities.iter())).chain(d.blocks.values().flat_map(|b| b.entities.iter()))
 }
 
