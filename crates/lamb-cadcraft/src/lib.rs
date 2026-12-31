@@ -100,6 +100,7 @@ pub mod schedule;
 pub mod schema;
 pub mod script_cli;
 mod sectionrooms;
+mod segmentkeep;
 pub mod session_cli;
 mod setcheck;
 mod sheetlinks;

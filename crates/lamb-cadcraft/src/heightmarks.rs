@@ -23,8 +23,9 @@
 //! - Interactive: `Pick a point on a line or [Slope/Remove]:`, within the pick box, until Enter. The
 //!   prompts run outside undo; each mark is one `heightmark.apply`, which holds the undo step.
 //!
-//! A mark whose line or segment is gone is dropped by [`drop_lost`] in the command that removed it,
-//! so one Undo brings back both. A mark shows nothing, and stays, while its line's layer is off or
+//! A mark stays on its segment when an edit renumbers the line's ([`crate::segmentkeep`], LAMB T875). One whose
+//! line or segment is gone is dropped in the command that removed it ([`drop_lost`] for the line), so one
+//! Undo brings back both. A mark shows nothing, and stays, while its line's layer is off or
 //! its line cannot show it.
 
 use cadcraft_doc::{Handle, Space};
@@ -632,6 +633,94 @@ mod tests {
         s.undo()?;
         assert_eq!(records(&s)?, before);
         assert_eq!(texts(&shown(&s, sec)?), ["+4000", "12", "4", "18.4°"]);
+        Ok(())
+    }
+
+    /// Mark `i`'s segment and whether it is at `t` of it.
+    fn on(s: &Session, i: usize, segment: usize, t: f64) -> R {
+        let all = records(s)?;
+        let m = all.get(i).ok_or("no such mark")?;
+        assert!(m.segment_index == segment && (m.t - t).abs() < 1e-9, "segment {segment} at {t}: {m:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn marks_keep_their_segments_when_vertices_come_and_go() -> R {
+        let (mut s, _plan, sec, gable) = gable(0.0)?;
+        mark(&mut s, 3000.0, 4000.0, "height")?;
+        mark(&mut s, 4500.0, 3500.0, "slope")?;
+        let before = records(&s)?;
+        let read = ["+4000", "12", "4", "18.4°"];
+        on(&s, 0, 1, 1.0)?;
+        on(&s, 1, 2, 0.5)?;
+        let h = Handle(gable.0).hex();
+        let vertex = |s: &mut Session, p: Value| s.execute("pedit", &p);
+
+        // A vertex in the wall before both.
+        let n = s.state()?.undo.len();
+        vertex(&mut s, json!({ "handle": h, "option": "vertex", "action": "insert", "index": 0, "to": [-100, 1500] }))?;
+        assert_eq!(s.state()?.undo.len(), n + 1, "one undo step");
+        on(&s, 0, 2, 1.0)?;
+        on(&s, 1, 3, 0.5)?;
+        assert_eq!(texts(&shown(&s, sec)?), read);
+        s.undo()?;
+        assert_eq!(records(&s)?, before);
+
+        // One in the slope itself, 600 along of its 3000: the mark is 900 into the other 2400.
+        vertex(&mut s, json!({ "handle": h, "option": "vertex", "action": "insert", "index": 2, "to": [3600, 3800] }))?;
+        on(&s, 0, 1, 1.0)?;
+        on(&s, 1, 3, 0.375)?;
+        s.undo()?;
+
+        // The line drawn the other way has its segments in reverse.
+        vertex(&mut s, json!({ "handle": h, "option": "reverse" }))?;
+        on(&s, 0, 2, 0.0)?;
+        on(&s, 1, 1, 0.5)?;
+        assert_eq!(texts(&shown(&s, sec)?), read);
+        s.undo()?;
+
+        // The marked slope and the wall after it become one line: its mark goes, and says so.
+        vertex(&mut s, json!({ "handle": h, "option": "vertex", "action": "straighten", "index": 2, "index2": 4 }))?;
+        assert_eq!(records(&s)?, before[..1]);
+        assert!(s.log.iter().any(|l| l.contains("Slope mark removed")), "{:?}", s.log);
+        assert_eq!(texts(&shown(&s, sec)?), ["+4000"]);
+        s.undo()?;
+        assert_eq!(records(&s)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_height_mark_on_a_corner_stays_when_the_segment_it_named_bends_away() -> R {
+        let (mut s, _plan, sec, gable) = gable(0.0)?;
+        mark(&mut s, 3000.0, 4000.0, "height")?;
+        // Off the first slope, so neither half of it lies on it, but the ridge is still drawn.
+        s.execute("pedit", &json!({ "handle": Handle(gable.0).hex(), "option": "vertex", "action": "insert", "index": 1, "to": [1500, 3800] }))?;
+        on(&s, 0, 2, 1.0)?;
+        assert_eq!(texts(&shown(&s, sec)?), ["+4000"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mark_past_a_fillet_follows_it_restored_and_applied() -> R {
+        let (mut s, _plan, sec, _) = gable(0.0)?;
+        let q = std::f64::consts::FRAC_PI_8.tan();
+        let bent = [([10000, 0], 0.0), ([12000, 0], q), ([12100, 100], 0.0), ([12100, 2000], 0.0)].map(|(p, b)| json!({ "p": p, "bulge": b }));
+        s.execute("pline", &json!({ "vertices": bent, "closed": false }))?;
+        let id = s.doc()?.block(&view_block_name(sec)).and_then(|b| b.entities.last()).ok_or("nothing drawn")?.handle;
+        mark(&mut s, 12100.0, 1000.0, "height")?;
+        let before = records(&s)?;
+        on(&s, 0, 2, 900.0 / 1900.0)?;
+        // The corner is at (12100, 0) again, so the upright starts there.
+        assert_eq!(s.execute("restorefillets", &json!({ "handles": [id.hex()] }))?["restored"], 1);
+        on(&s, 0, 1, 0.5)?;
+        assert_eq!(texts(&shown(&s, sec)?), ["+1000"]);
+        assert_eq!(s.execute("applycorners", &json!({ "handles": [id.hex()] }))?["applied"], 1);
+        on(&s, 0, 2, 900.0 / 1900.0)?;
+        assert_eq!(texts(&shown(&s, sec)?), ["+1000"]);
+        s.undo()?;
+        on(&s, 0, 1, 0.5)?;
+        s.undo()?;
+        assert_eq!(records(&s)?, before);
         Ok(())
     }
 
