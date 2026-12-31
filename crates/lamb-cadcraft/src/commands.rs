@@ -1319,6 +1319,18 @@ pub fn commands() -> Vec<CommandSpec> {
             .menu(MENU_WALLS)
             .also(ALSO_MODIFY_WALLS)
             .interactive(crate::studgrid::studmove_machine),
+        CommandSpec::new("restorefillets", "Restore Fillets", crate::restorecorners::restorefillets)
+            .alias(&["rfillet"])
+            .params("{handles?} → {restored, polylines, skipped, message}")
+            .menu(MENU_WALLS)
+            .also(ALSO_MODIFY_WALLS)
+            .interactive(crate::restorecorners::restorefillets_machine),
+        CommandSpec::new("restorechamfers", "Restore Chamfers", crate::restorecorners::restorechamfers)
+            .alias(&["rchamfer"])
+            .params("{handles?, distance1: mm, distance2?: mm} → {restored, polylines, skipped, message}")
+            .menu(MENU_WALLS)
+            .also(ALSO_MODIFY_WALLS)
+            .interactive(crate::restorecorners::restorechamfers_machine),
         CommandSpec::new("resolve", "Review Issues", crate::resolvecmd::resolve)
             .alias(&["res"])
             .params("{}")
@@ -1433,7 +1445,21 @@ mod tests {
             ("Display", &["refpane", "underlay", "detailsnap", "panelock", "ucsalign", "ghosthide", "ghostshow"]),
             ("Links", &["link", "unlink", "showlinks"]),
             ("Details", &["detailtag", "detailtags", "detailref", "repeat", "detailflip", "detailsave", "detaillibrary"]),
-            ("Walls & Framing", &["assemblyplan", "assemblyview", "wallrun", "wallfit", "wallconflicts", "studgrid", "studmove", "resolve"]),
+            (
+                "Walls & Framing",
+                &[
+                    "assemblyplan",
+                    "assemblyview",
+                    "wallrun",
+                    "wallfit",
+                    "wallconflicts",
+                    "studgrid",
+                    "studmove",
+                    "restorefillets",
+                    "restorechamfers",
+                    "resolve",
+                ],
+            ),
             ("Line Roles", &["setrole", "layerrole", "accept"]),
             ("Sheets", &["detailsheets", "sheetset", "setcheck", "sheetorder", "enlargedsheet", "sheetsize", "titleblock", "sheettitle", "issue"]),
             (
