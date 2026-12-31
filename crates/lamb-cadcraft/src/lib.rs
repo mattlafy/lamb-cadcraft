@@ -87,6 +87,7 @@ mod refpane;
 mod relayer;
 pub mod repeats;
 mod resolvecmd;
+mod restorecorners;
 mod revertex;
 mod roomfinish;
 pub mod rooms;

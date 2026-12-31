@@ -16,6 +16,9 @@
 //!    the geometry no longer admits is kept — it draws sharp (`rounding`) and comes back if the
 //!    geometry does.
 //!
+//! A polyline on the same handle whose tag list the command itself changed (RESTOREFILLETS,
+//! [`crate::restorecorners`]) has its tags where the command put them: only rule 4 applies.
+//!
 //! [`corner_observer`] runs it in the command's own undo step; `maintain::install` registers it
 //! before the link observer, so link travel reads re-seated tags.
 
@@ -97,6 +100,8 @@ pub fn maintain_corners(before: &Drawing, after: &mut Drawing) -> Result<usize, 
         }
         let Some((poly, corners)) = tagged(e)? else { continue };
         let next = match prior {
+            // The command wrote these tags for the vertices it left; the old ones say nothing of them.
+            Some(b) if read_entity_data(&b.common)?.corners != corners => reseat(&vertices(&poly), &poly, &corners, true),
             Some(b) => match to_polyline(b) {
                 Ok(c) => reseat(&vertices(&c.polyline), &poly, &corners, true),
                 Err(_) => continue,
@@ -261,6 +266,39 @@ mod tests {
         let new: Vec<Handle> = s.doc()?.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
         let [c] = new.as_slice() else { return Err("expected one copy".into()) };
         assert_eq!(corners(&s, &c.hex())?, tag(1));
+        Ok(())
+    }
+
+    #[test]
+    fn tags_the_command_wrote_stay_where_it_put_them() -> R {
+        use cadcraft_doc::{Common, LwPolyline, Space};
+        use cadcraft_geom::{PolyVertex, Vec2};
+
+        use crate::schema::EntityData;
+
+        let kind = |vs: &[(f64, f64)]| {
+            let vertices = vs.iter().map(|&(x, y)| PolyVertex::new(Vec2::new(x, y))).collect();
+            EntityKind::LwPolyline(LwPolyline { vertices, closed: false, const_width: 0.0, elevation: 0.0, plinegen: false })
+        };
+        let tagged_at = |at: &[usize]| EntityData { corners: at.iter().flat_map(|i| tag(*i)).collect(), ..EntityData::default() };
+        let mut before = Drawing::new_metric();
+        let mut common = Common::default();
+        set_entity_data(&mut common, &tagged_at(&[3]))?;
+        let h = before.add(&Space::Model, common, kind(&[(0.0, 0.0), (90.0, 0.0), (100.0, 10.0), (100.0, 100.0), (0.0, 100.0)]))?;
+        // A cut becomes a corner at (100, 0): vertex 1 is new and the old tag's vertex is number 2.
+        // A tag on the open end, vertex 3, is no corner.
+        for (written, kept, writes) in [(vec![1, 2], vec![1, 2], 0), (vec![1, 2, 3], vec![1, 2], 1)] {
+            let mut after = before.clone();
+            let mut res = Ok(());
+            after.modify_entity(h, |e| {
+                e.kind = kind(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+                res = set_entity_data(&mut e.common, &tagged_at(&written));
+            })?;
+            res?;
+            assert_eq!(maintain_corners(&before, &mut after)?, writes);
+            let e = after.entity(h).ok_or("no entity")?;
+            assert_eq!(read_entity_data(&e.common)?.corners, tagged_at(&kept).corners);
+        }
         Ok(())
     }
 

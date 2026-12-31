@@ -30,7 +30,7 @@ use crate::project::DrawingProject;
 use crate::schema::{read_entity_data, read_layer_data, set_entity_data, set_layer_data};
 
 /// `handles`, or the current selection.
-fn handles(cmd: &str, s: &Session, p: &Value) -> Result<Vec<Handle>> {
+pub(crate) fn handles(cmd: &str, s: &Session, p: &Value) -> Result<Vec<Handle>> {
     match p.get("handles") {
         None | Some(Value::Null) => Ok(s.selection()),
         Some(Value::Array(a)) => a

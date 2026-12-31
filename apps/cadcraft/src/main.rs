@@ -1335,7 +1335,7 @@ mod tests {
             (&["Dimension"], &["autodim", "heightmark"]),
             (&["Draw", "Text"], &["generalnote", "detailnotes", "openingnote", "room", "roomfinish", "walltags", "revdelta"]),
             (&["Modify", "Linked Lines"], &["link", "unlink", "setrole", "accept"]),
-            (&["Modify", "Walls & Details"], &["wallfit", "studmove", "detailflip", "repeat"]),
+            (&["Modify", "Walls & Details"], &["wallfit", "studmove", "restorefillets", "restorechamfers", "applycorners", "detailflip", "repeat"]),
             (&["Tools"], &["lambproject"]),
         ];
         for (path, ids) in table {
