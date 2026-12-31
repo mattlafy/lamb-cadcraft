@@ -68,7 +68,7 @@ use lamb_core::model::Id;
 
 use lamb_core::model::AnyView;
 
-use crate::annotations::{Item, common_of, entity_of};
+use crate::annotations::{Item, ceiling_extents, common_of, entity_of};
 use crate::schema::{
     EntityData, LambDocument, SchemaError, annotation_block_name, assembly_block_name, read_document, read_entity_data, set_entity_data,
     view_block_name,
@@ -233,7 +233,7 @@ fn dimension_bounds(d: &Drawing, e: &Entity, dm: &Dimension, n: f64) -> Bounds2 
 /// What a view shows, as a viewport is sized for it: what keeps its size in the model, and what
 /// keeps its size on paper.
 struct Content {
-    /// What is drawn in the view, and in a site plan the building's outline too: that is real
+    /// What is drawn in the view, and in a site plan the building's outline or in a ceiling plan the walls too: that is real
     /// geometry, so its size on paper follows the scale. A dimension that follows the sheet's scale
     /// counts by its points alone. Empty while nothing is drawn.
     ext: Bounds2,
@@ -269,6 +269,9 @@ impl Content {
                 _ => extent_bounds_cached(d, e, &mut cache),
             };
             out.ext = out.ext.union(&b);
+        }
+        if doc.is_ceiling_plan(view) {
+            out.ext = out.ext.union(&ceiling_extents(d, view));
         }
         if out.ext.is_empty() {
             return out;
@@ -662,6 +665,11 @@ pub(crate) fn pack_details(d: &Drawing, views: &[Id], per: Option<usize>) -> Res
 pub(crate) fn view_drawn(d: &Drawing, view: Id) -> bool {
     let ext = d.extents(&Space::Block(view_block_name(view)));
     !ext.is_empty() && ext.width().is_finite() && ext.height().is_finite()
+}
+
+/// Whether ceiling plan `view` has something to put on a sheet: walls to show, or something drawn in it.
+pub(crate) fn ceiling_shown(d: &Drawing, view: Id) -> bool {
+    view_drawn(d, view) || !ceiling_extents(d, view).is_empty()
 }
 
 /// `(1:n, width, height)` of the viewport a vertical view with extents `ext` and what reaches `over`

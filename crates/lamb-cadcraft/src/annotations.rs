@@ -30,8 +30,11 @@
 //! A site plan ([`crate::schema::LambDocument::is_site_plan`], LAMB T813) gets the building's outline, in
 //! global X and Y ([`site_outline`]), the box of each enlarged area, in `auto_dim_plans` the building's setbacks
 //! from the lot's sides ([`setback_items`], LAMB T868), and nothing else.
+//! A ceiling plan ([`crate::schema::LambDocument::is_ceiling_plan`], LAMB T874) gets the wall faces and rooms of the floor
+//! plan under it ([`floor_under`]), section symbols, grids and enlarged areas' boxes, and no elevation marker, opening
+//! mark, tag or dimension.
 //! Every generated entity carries the lineweight SHEETSET gives a drawn line of its role ([`common_of`],
-//! LAMB T832): a grid's line, stem and bubble a datum's, a site plan's outline none, and all else an
+//! LAMB T832): a grid's line, stem and bubble a datum's, a site plan's outline and a ceiling plan's walls none, and all else an
 //! annotation's. In a view whose layer has a lineweight chosen they are ByLayer and take that one.
 //! Every building grid ([`named_grids`], LAMB T703) a placed plan, section or elevation shows gets
 //! its name in a bubble ([`grid_bubble`]) at both ends in a plan and at the top in a vertical view;
@@ -76,6 +79,7 @@
 //! that scale as its DIMSCALE override, in the drawing's current dimension style
 //! (LAMB T819). A viewport scale change resizes the block in the command that made it.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use cadcraft_doc::{
@@ -88,7 +92,7 @@ use cadcraft_geom::{Bounds2, Vec2, Vec3};
 use cadcraft_render::{DimGeometry, DisplayList, Kind as PrimKind, LineRole as DimLine, Options, dimension_in};
 use lamb_core::derivation::datums::{GridMember, compute_datum_lines_for_view, named_grids};
 use lamb_core::derivation::markers::compute_cut_lines_for_view;
-use lamb_core::derivation::projection::{Uz, plan_local_to_global_xy, vertical_uz_to_local};
+use lamb_core::derivation::projection::{Uz, plan_global_to_local_xy, plan_local_to_global_xy, vertical_uz_to_local};
 use lamb_core::derivation::read::{ProjectRead, ViewKind};
 use lamb_core::derivation::wall_spaces::{WallSides, boundary_points, offset_points};
 use lamb_core::geometry::Point2;
@@ -201,7 +205,7 @@ pub(crate) enum Item {
     GridCircle(Vec3, f64),
     /// A grid bubble's name: a [`Item::Text`] of a datum's weight.
     GridText(Vec3, String, f64),
-    /// A building outline's side on a site plan: an [`Item::Line`] of the drawing, not a mark, so
+    /// A building outline's side on a site plan or a wall face on a ceiling plan: an [`Item::Line`] of the drawing, not a mark, so
     /// it has no annotation weight.
     Outline(Vec3, Vec3),
 }
@@ -549,19 +553,21 @@ fn place_section_tags(tags: &[WallTag], view: Id, f: f64, marks: &Shape, standin
 
 /// A room tag: `name`, `number` and `area` centred on `at`, 0.35 × `height` apart.
 pub(crate) fn room_tag_items(at: Vec3, name: &str, number: &str, area: &str, height: f64) -> Vec<Item> {
+    room_lines(at, &[name, number, area], height)
+}
+
+/// A room's `lines`, the second centred on `at` and the others 0.35 × `height` apart above and below it.
+fn room_lines(at: Vec3, lines: &[&str], height: f64) -> Vec<Item> {
     let step = 1.35 * height;
-    vec![
-        Item::Text(v(at.x, at.y + step), name.to_owned(), height),
-        Item::Text(v(at.x, at.y), number.to_owned(), height),
-        Item::Text(v(at.x, at.y - step), area.to_owned(), height),
-    ]
+    lines.iter().enumerate().map(|(i, s)| Item::Text(v(at.x, at.y + (1.0 - i as f64) * step), (*s).to_owned(), height)).collect()
 }
 
 /// The loops a level's walls show from outside: the outer faces of each group of joined walls and
 /// the faces round each courtyard. Walls standing loose in a room are inside the building, so they
 /// have none, as they add nothing to its gross floor area. A structure joined to a courtyard's walls
 /// is a loop of that courtyard traced the other way round, so it bounds no courtyard of its own.
-fn outside_loops(sides: &WallSides) -> Vec<Vec<Point2>> {
+/// With `loose` the walls standing loose in a room show their outer faces too.
+fn outside_loops(sides: &WallSides, loose: bool) -> Vec<Vec<Point2>> {
     let courtyards: Vec<Vec<Point2>> = sides.courtyards.iter().map(|c| c.iter().flat_map(|e| e.points.iter().copied()).collect()).collect();
     // Every region with its area, and whether it is a room.
     let rooms = sides.spaces.iter().map(|s| (boundary_points(s), true));
@@ -577,10 +583,57 @@ fn outside_loops(sides: &WallSides) -> Vec<Vec<Point2>> {
         let round = regions.iter().filter(|(poly, ..)| point_in_loop(poly, at));
         round.min_by(|a, b| a.1.total_cmp(&b.1)).is_some_and(|r| r.2)
     };
-    let outlines = sides.outlines.iter().map(|o| offset_points(o)).filter(|f| f.first().is_some_and(|&at| !in_a_room(at)));
+    let outlines = sides.outlines.iter().map(|o| offset_points(o)).filter(|f| f.first().is_some_and(|&at| loose || !in_a_room(at)));
     // Walls thicker than the gap between them turn the offset loop inside out: no opening to show.
     let open = sides.courtyards.iter().zip(&courtyards).map(|(c, poly)| (offset_points(c), polygon_area_signed(poly)));
     outlines.chain(open.filter(|(f, area)| polygon_area_signed(f) * area > 0.0).map(|(f, _)| f)).collect()
+}
+
+/// Plan `plan`'s wall sides: from `known`, the sides already worked out, else worked out here.
+fn sides_of<'k>(dp: &DrawingProject, known: &'k [(Id, WallSides)], plan: Id) -> Cow<'k, WallSides> {
+    match known.iter().find(|(id, _)| *id == plan) {
+        Some((_, sides)) => Cow::Borrowed(sides),
+        None => Cow::Owned(graph_and_sides(dp, plan).1),
+    }
+}
+
+/// The floor plan ceiling plan `ceiling` hangs over, and its wall faces in the ceiling plan's coordinates: the first plan
+/// in document order on the same level that is no ceiling plan and has closed walls. The faces are the
+/// [`outside_loops`], with those of walls standing loose in a room, and the inner faces of each space; they run
+/// unbroken over openings. `None` for no ceiling plan or with no such floor plan.
+fn floor_under(dp: &DrawingProject, ceiling: Id, known: &[(Id, WallSides)]) -> Result<Option<(Id, Vec<Vec<Point2>>)>, String> {
+    let doc = dp.document();
+    if !doc.is_ceiling_plan(ceiling) {
+        return Ok(None);
+    }
+    let level_of = |v: &AnyView| match v.placement() {
+        Some(Placement::Plan { level_id, .. }) => Some(*level_id),
+        _ => None,
+    };
+    let Some(level) = doc.views.iter().find(|v| v.id() == ceiling).and_then(level_of) else { return Ok(None) };
+    for floor in doc.views.iter().filter(|v| level_of(v) == Some(level) && !doc.is_ceiling_plan(v.id())).map(AnyView::id) {
+        let sides = sides_of(dp, known, floor);
+        if sides.outlines.is_empty() {
+            continue;
+        }
+        let inner = sides.spaces.iter().map(|s| offset_points(&s.boundary)).filter(|f| polygon_area_signed(f) > 0.0);
+        let faces = outside_loops(&sides, true).into_iter().chain(inner);
+        let loops = faces.map(|f| f.into_iter().map(|p| on_ceiling(dp, floor, ceiling, p)).collect()).collect::<Result<Vec<_>, String>>()?;
+        return Ok(Some((floor, loops)));
+    }
+    Ok(None)
+}
+
+/// Point `p` of plan `floor` in the coordinates of plan `ceiling`, over the same place.
+fn on_ceiling(dp: &DrawingProject, floor: Id, ceiling: Id, p: Point2) -> Result<Point2, String> {
+    let (Some(from), Some(to)) = (dp.view(floor), dp.view(ceiling)) else { return Err("no such plan".to_owned()) };
+    plan_global_to_local_xy(&to, plan_local_to_global_xy(&from, p)?)
+}
+
+/// The extents of the walls ceiling plan `id` shows, in its own coordinates; empty for any other view.
+pub(crate) fn ceiling_extents(d: &Drawing, id: Id) -> Bounds2 {
+    let walls = DrawingProject::new(d).ok().and_then(|dp| floor_under(&dp, id, &[]).ok().flatten());
+    Bounds2::from_points(walls.into_iter().flat_map(|(_, loops)| loops).flatten().map(|p| Vec2::new(p.x, p.y)))
 }
 
 /// The building's outlines and marked courtyards in global X and Y, as a site plan shows them, whose own
@@ -601,22 +654,15 @@ pub(crate) fn site_loops(dp: &DrawingProject, known: &[(Id, WallSides)]) -> Resu
             if !matches!(&plan.placement, Some(Placement::Plan { level_id, .. }) if *level_id == level.id) {
                 continue;
             }
-            let computed;
-            let sides = match known.iter().find(|(id, _)| *id == plan.id) {
-                Some((_, sides)) => sides,
-                None => {
-                    computed = graph_and_sides(dp, plan.id).1;
-                    &computed
-                }
-            };
+            let sides = sides_of(dp, known, plan.id);
             let Some(view) = dp.view(plan.id).filter(|_| !sides.outlines.is_empty()) else { continue };
-            return outside_loops(sides).iter().map(|f| f.iter().map(|&p| plan_local_to_global_xy(&view, p)).collect()).collect();
+            return outside_loops(&sides, false).iter().map(|f| f.iter().map(|&p| plan_local_to_global_xy(&view, p)).collect()).collect();
         }
     }
     Ok(Vec::new())
 }
 
-/// The [`site_loops`] as a site plan's annotation draws them.
+/// The [`site_loops`] as a site plan's annotation draws them, or the faces of [`floor_under`] as a ceiling plan's does.
 fn site_outline(loops: &[Vec<Point2>]) -> Vec<Item> {
     let mut out = Vec::new();
     for f in loops {
@@ -781,7 +827,7 @@ fn wanted(
         crate::sectionrooms::place(dp, id, scale, rooms, sides, &mut standing);
         return Ok(broken_round_texts(d, &view_block_name(id), standing.items, 0..standing.levels, standing.whole, k(scale)));
     }
-    plan_items(dp, id, sheet_of, marks, rooms, tags)
+    plan_items(dp, id, sheet_of, marks, (rooms, sides), tags)
 }
 
 /// A section's or elevation's annotation as it is made: the level lines, opening marks, dimensions, grids and
@@ -920,15 +966,19 @@ fn plan_items(
     plan: Id,
     sheet_of: &dyn Fn(Id) -> Option<String>,
     marks: &[PlanMark],
-    rooms: &[RoomTag],
+    (rooms, sides): (&[RoomTag], &[(Id, WallSides)]),
     tags: &[WallTag],
 ) -> Result<Vec<Item>, String> {
     let d = dp.drawing();
+    let is_ceiling = dp.document().is_ceiling_plan(plan);
     let scale = view_scale(d, dp.document(), plan);
     let f = k(scale);
     let (height, gap) = (CUT_TEXT_MM * f, CLEAR_MM * f);
     let font = text_font(d);
-    let cut_lines = compute_cut_lines_for_view(dp, plan)?;
+    let mut cut_lines = compute_cut_lines_for_view(dp, plan)?;
+    if is_ceiling {
+        cut_lines.retain(|c| !is_elevation(dp, c.source_view_id));
+    }
     // Each cut line's symbol; an elevation's marker is placed after the strings.
     let mut cuts: Vec<Vec<Item>> = cut_lines
         .iter()
@@ -940,15 +990,30 @@ fn plan_items(
             cut_symbol(&font, v(c.from.x, c.from.y), v(c.to.x, c.to.y), (c.gaze_dir.x, c.gaze_dir.y), &c.name, sheet.as_deref(), f)
         })
         .collect();
-    let (mut room_tags, mut room_boxes) = (Vec::new(), Vec::new());
+    let mut labels: Vec<Vec<Item>> = Vec::new();
     for r in rooms.iter().filter(|r| r.plan == plan) {
-        let tag = room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height);
+        labels.push(room_tag_items(v(r.at.x, r.at.y), &r.name, &r.number, &area_text(r.area_m2), height));
+    }
+    let mut walls = Vec::new();
+    if let Some((floor, loops)) = floor_under(dp, plan, sides)? {
+        walls = site_outline(&loops);
+        for r in dp.document().rooms.iter().filter(|r| r.plan == floor) {
+            let at = on_ceiling(dp, floor, plan, r.at)?;
+            // The finish and height as typed; never the plan's own cut.
+            let typed = [r.ceiling.as_str(), r.height.as_str()].into_iter().filter(|t| !t.is_empty());
+            let lines: Vec<&str> = [r.name.as_str(), r.number.as_str()].into_iter().chain(typed).collect();
+            labels.push(room_lines(v(at.x, at.y), &lines, height));
+        }
+    }
+    let (mut room_tags, mut room_boxes) = (Vec::new(), Vec::new());
+    for tag in labels {
         room_boxes.extend(Turned::upright(&tag.iter().fold(Bounds2::EMPTY, |b, i| b.union(&item_bounds(&font, i)))));
         room_tags.extend(tag);
     }
     let grids = grid_items(d, dp, plan, false, false, f)?;
     let enlarged = enlarged_boxes(d, plan, scale);
-    let mut dims = PlanDims::new(d, &crate::autodim::plan_dims(dp, plan, f), scale);
+    let spans = if is_ceiling { Vec::new() } else { crate::autodim::plan_dims(dp, plan, f) };
+    let mut dims = PlanDims::new(d, &spans, scale);
 
     let mut taken = Taken::default();
     let mut stops = Stops::default();
@@ -1006,7 +1071,7 @@ fn plan_items(
         }
         out.extend(symbol);
     }
-    for part in [mark_items, tag_symbols, room_tags, dims.items(&taken), grids, enlarged] {
+    for part in [walls, mark_items, tag_symbols, room_tags, dims.items(&taken), grids, enlarged] {
         out.extend(part);
     }
     Ok(out)
@@ -3561,9 +3626,14 @@ pub(crate) mod tests {
     }
 
     fn outline_of(s: &Session, site: Id) -> T<Vec<([i64; 4], f64)>> {
+        loops_of(block_of(s, site).map_or(Ok(Vec::new()), |_| items(s, site))?)
+    }
+
+    /// The loops of `outlines` as [`outline_of`] gives them.
+    fn loops_of(outlines: Vec<Item>) -> T<Vec<([i64; 4], f64)>> {
         let mut loops: Vec<Vec<Vec3>> = Vec::new();
         let mut open = false;
-        for i in block_of(s, site).map_or(Ok(Vec::new()), |_| items(s, site))? {
+        for i in outlines {
             let Item::Outline(a, b) = i else { return Err(format!("not a line: {i:?}").into()) };
             if !open {
                 loops.push(vec![a]);
@@ -3685,6 +3755,106 @@ pub(crate) mod tests {
         let t = json!({ "originX": 0.0, "originY": 0.0, "rotation": 0.0 });
         s.execute("placeview", &json!({ "viewId": site.0, "kind": "plan", "levelId": level.0, "cutElevation": 1200, "transform": t }))?;
         assert!(!read_document(s.doc()?)?.is_site_plan(site) && outline_of(&s, site)?.is_empty());
+        Ok(())
+    }
+
+    /// The walls a ceiling plan shows, as [`outline_of`] gives them, sorted.
+    fn walls_over(s: &Session, ceiling: Id) -> T<Vec<([i64; 4], f64)>> {
+        let mut loops = loops_of(items(s, ceiling)?.into_iter().filter(|i| matches!(i, Item::Outline(..))).collect())?;
+        loops.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(loops)
+    }
+
+    /// Gives placed plan `plan` transform `t`, outside any command.
+    fn turn(s: &mut Session, plan: Id, t: lamb_core::geometry::Transform2D) -> R {
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d)?;
+        for x in &mut doc.views {
+            if let AnyView::Plan(p) = x
+                && p.id == plan
+                && let Some(Placement::Plan { transform, .. }) = &mut p.placement
+            {
+                *transform = t;
+            }
+        }
+        crate::schema::write_document(d, &doc)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_ceiling_plan_shows_the_walls_and_rooms_of_the_floor_plan_and_follows_them() -> R {
+        use crate::schedule::tests::{opening, project, walls};
+        let (mut s, plan) = project()?;
+        walls(&mut s, (1000.0, 1900.0), None)?;
+        opening(&mut s, "DOOR", (1000.0, 100.0), (1900.0, 100.0))?;
+        s.execute("room", &json!({ "at": {"x": 2000, "y": 3000}, "name": "Living" }))?;
+        for (command, name, y) in [("newelevationline", "North", 8000), ("newsectionline", "A-A", 1000)] {
+            let cut = json!({ "name": name, "hostViewId": plan.0, "cutFrom": {"x": 0, "y": y}, "cutTo": {"x": 5000, "y": y} });
+            s.execute(command, &cut)?;
+        }
+        let sec = read_document(s.doc()?)?.views.iter().find(|v| v.name() == "A-A").ok_or("no section")?.id();
+        let (_, rcp) = ceilings(&mut s, sec, &[2700.0])?.pop().ok_or("no plan")?;
+        // The door's gap shows in neither face.
+        assert_eq!(walls_over(&s, rcp)?, [([0, 0, 5000, 4000], 20.0), ([200, 200, 4800, 3800], 16.56)]);
+        s.undo()?;
+        assert!(block_of(&s, rcp).is_none(), "undone, all of it goes");
+        let y = local_y(&s, sec, 2700.0)?;
+        let r = s.execute("newceilingplan", &json!({ "viewId": sec.0, "at": {"x": 2000.0, "y": y} }))?;
+        let rcp = Id(r["viewId"].as_u64().ok_or("no id")?);
+
+        // The floor plan turned 90° and moved, the ceiling plan not: (x, y) is (10000 − y, 20000 + x) in it.
+        turn(&mut s, plan, lamb_core::geometry::Transform2D { origin_x: 10000.0, origin_y: 20000.0, rotation: std::f64::consts::FRAC_PI_2 })?;
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        s.execute("layer.new", &json!({ "name": "OTHER" }))?;
+        let over = |dy: i64| [([6000, 20000 + dy, 10000, 25000 + dy], 20.0), ([6200, 20200 + dy, 9800, 24800 + dy], 16.56)];
+        assert_eq!(walls_over(&s, rcp)?, over(0));
+
+        // The room at (2000, 3000) by name and number alone, and the section's symbol; no marker, opening mark or area.
+        let number = read_document(s.doc()?)?.rooms.first().ok_or("no room")?.number.clone();
+        let step = 1.35 * CUT_TEXT_MM;
+        let room = |s: &Session| -> T<Vec<(String, f64)>> {
+            let near_room = |x: f64, y: f64| (x - 7000.0).abs() < 1e-6 && (y - 22000.0).abs() < 1000.0;
+            let here = texts_at(s, rcp)?.into_iter().filter(|(_, x, y)| near_room(*x, *y));
+            Ok(here.map(|(t, _, y)| (t, ((22000.0 - y) / step).round() + 1.0)).collect())
+        };
+        assert_eq!(room(&s)?, [("Living".to_owned(), 0.0), (number.clone(), 1.0)]);
+        let (floor_texts, ceiling_texts) = (texts(&s, plan)?, texts(&s, rcp)?);
+        assert!(floor_texts.iter().any(|t| t == "North") && ceiling_texts.iter().all(|t| t != "North"), "{ceiling_texts:?}");
+        assert_eq!(ceiling_texts.iter().filter(|t| *t == "A").count(), 2, "{ceiling_texts:?}");
+        assert!(floor_texts.iter().any(|t| t.contains("m²")) && ceiling_texts.iter().all(|t| !t.contains("m²")));
+        assert_eq!((mark_texts(&s, plan)?.len(), mark_texts(&s, rcp)?.len()), (1, 0));
+
+        s.execute("roomfinish", &json!({ "viewId": plan.0, "rooms": [number], "ceiling": "Paint P2", "height": "2700 mm" }))?;
+        let want = [("Living", 0.0), (number.as_str(), 1.0), ("Paint P2", 2.0), ("2700 mm", 3.0)].map(|(t, i)| (t.to_owned(), i));
+        assert_eq!(room(&s)?, want);
+
+        // 500 along the floor plan's x is 500 up the ceiling plan.
+        let walls: Vec<String> = s.doc()?.block(&view_block_name(plan)).ok_or("no block")?.entities.iter().map(|e| e.handle.hex()).collect();
+        let n = undo_len(&s)?;
+        s.execute("move", &json!({ "handles": walls, "delta": [500, 0] }))?;
+        assert_eq!(undo_len(&s)?, n + 1, "one undo step");
+        assert_eq!(walls_over(&s, rcp)?, over(500));
+        let block = block_of(&s, rcp).ok_or("no block")?;
+        s.execute("layer.new", &json!({ "name": "ANOTHER" }))?;
+        assert!(Arc::ptr_eq(&block, &block_of(&s, rcp).ok_or("no block")?), "an unrelated command rewrites nothing");
+        let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc()?).as_bytes()).map_err(|e| format!("{e:?}"))?;
+        assert!(settled(&back)?);
+        s.undo()?;
+        s.undo()?;
+        assert_eq!(walls_over(&s, rcp)?, over(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_closet_standing_loose_in_a_room_shows_both_its_faces_on_the_ceiling_plan() -> R {
+        let (mut s, plan) = crate::schedule::tests::project()?;
+        walled(&mut s, 0.0, 0.0, 9600.0, 7200.0)?;
+        walled(&mut s, 3000.0, 3000.0, 5000.0, 5000.0)?;
+        let cut = json!({ "name": "A-A", "hostViewId": plan.0, "cutFrom": {"x": 0, "y": 1000}, "cutTo": {"x": 5000, "y": 1000} });
+        let sec = Id(s.execute("newsectionline", &cut)?["viewId"].as_u64().ok_or("no id")?);
+        let (_, rcp) = ceilings(&mut s, sec, &[2700.0])?.pop().ok_or("no plan")?;
+        let want = [([0, 0, 9600, 7200], 69.12), ([200, 200, 9400, 7000], 62.56), ([3000, 3000, 5000, 5000], 4.0), ([3200, 3200, 4800, 4800], 2.56)];
+        assert_eq!(walls_over(&s, rcp)?, want);
         Ok(())
     }
 
@@ -4091,7 +4261,7 @@ pub(crate) mod tests {
             let n = (0..10).map(|_| f()).sum::<usize>() / 10;
             (n, from.elapsed().as_secs_f64() * 100.0)
         };
-        let (n, whole) = time(&|| plan_items(&dp, plan, &|_| None, &marks, &rooms, &tags).map_or(0, |i| i.len()));
+        let (n, whole) = time(&|| plan_items(&dp, plan, &|_| None, &marks, (&rooms, &[]), &tags).map_or(0, |i| i.len()));
         let (spans, dims) = time(&|| crate::autodim::plan_dims(&dp, plan, 1.0).len());
         println!("{n} items in {whole:.1} ms, of which {dims:.1} ms finds the {spans} dimensions");
         assert!(cfg!(debug_assertions) || whole < 100.0, "{whole} ms");

@@ -4,7 +4,7 @@
 //!
 //! The findings, in this order, and by sheet tab order then document order within each:
 //!
-//! 1. `notOnSheet`: a placed plan, a drawn placed elevation or section, or an assigned detail that no
+//! 1. `notOnSheet`: a placed plan (a ceiling plan once it has walls to show or something drawn in it), a drawn placed elevation or section, or an assigned detail that no
 //!    sheet shows;
 //! 2. `lostView`: a set sheet's viewport whose view is gone or not placed; `emptySheet`: a set sheet
 //!    with nothing on it but its generated border and title strip; `lostCeiling`: a ceiling plan, on a sheet
@@ -44,7 +44,7 @@ use crate::lot::site_lot;
 use crate::outside::is_partition;
 use crate::project::DrawingProject;
 use crate::schema::{LambDocument, read_document, read_entity_data, view_block_name};
-use crate::sheets::{is_enlarged, numbered_viewports, sheet_refs, view_drawn, view_placed};
+use crate::sheets::{ceiling_shown, is_enlarged, numbered_viewports, sheet_refs, view_drawn, view_placed};
 use crate::sheetset::{LIST_SHEET, LIST_TITLE, list_table, proposed_by_view, set_sheets};
 use crate::titleblock::{NOTES_TITLE, frame_of, notes_table};
 use crate::walltypes::run_length;
@@ -151,7 +151,7 @@ impl<'a> Checker<'a> {
             .views
             .iter()
             .filter(|v| match v {
-                AnyView::Plan(p) => p.placement.is_some(),
+                AnyView::Plan(p) => p.placement.is_some() && (!self.doc.is_ceiling_plan(p.id) || ceiling_shown(self.d, p.id)),
                 AnyView::Vertical(x) => x.placement.is_some() && view_drawn(self.d, x.id),
                 AnyView::Detail(_) => false,
             })
@@ -222,6 +222,10 @@ impl<'a> Checker<'a> {
             done.push(view);
             let mut marks: Vec<(String, Id)> = Vec::new();
             for c in compute_cut_lines_for_view(p, view).map_err(other)? {
+                // A ceiling plan has no elevation markers.
+                if self.doc.is_ceiling_plan(view) && is_elevation(p, c.source_view_id) {
+                    continue;
+                }
                 let what = if is_elevation(p, c.source_view_id) { "elevation" } else { "section" };
                 marks.push((format!("{what} mark {}", c.name), c.source_view_id));
             }

@@ -1,7 +1,9 @@
 //! SHEETSET (LAMB T627): the automatic first try at the whole drawing set. Every placed plan that
 //! no sheet shows yet gets a sheet of its own — `A101`, `A102`, … by level order, then document
 //! order. Before them each site plan ([`crate::schema::LambDocument::is_site_plan`], LAMB T813) with
-//! something drawn in it gets one likewise, on `A100` when that is free. The drawn elevations and sections no sheet shows yet share new sheets, elevations `A201`,
+//! something drawn in it gets one likewise, on `A100` when that is free. After them each ceiling plan
+//! ([`crate::sheets::ceiling_shown`], LAMB T874) with walls to show or something drawn in it takes the next free `A1nn`,
+//! in level order, and has no framing sheet. The drawn elevations and sections no sheet shows yet share new sheets, elevations `A201`,
 //! … and sections `A301`, …, packed in rows in document order ([`crate::sheets::pack_verticals`],
 //! LAMB T647), so each is numbered on its sheet in that order; an undrawn one has nothing to size a
 //! viewport from and gets a sheet of its own after them. A rerun's new views go on a new sheet and
@@ -119,8 +121,8 @@ use crate::rooms::{self, refresh_room_schedule};
 use crate::schedule::{self, refresh_opening_schedule};
 use crate::schema::{LambDocument, assembly_block_name, read_document, read_entity_data, view_block_name, write_document};
 use crate::sheets::{
-    DEFAULT_SHEET_PAPER, VPORT_LAYER, create_enlarged_sheet, create_packed_sheet, create_sheet, enlarged_area, enlarged_scale, ensure_vport_layer,
-    pack_verticals, refit_viewport, sheet_paper_size, view_drawn, view_placed, view_sheet_ref, viewport_scale, window_fits,
+    DEFAULT_SHEET_PAPER, VPORT_LAYER, ceiling_shown, create_enlarged_sheet, create_packed_sheet, create_sheet, enlarged_area, enlarged_scale,
+    ensure_vport_layer, pack_verticals, refit_viewport, sheet_paper_size, view_drawn, view_placed, view_sheet_ref, viewport_scale, window_fits,
 };
 use crate::titleblock::{is_lamb_sheet, is_sheet_name, refresh_notes, sheet_issues, sheet_title, typed_title};
 use crate::vptitles::scale_label;
@@ -135,26 +137,32 @@ const ELEVATION_GROUP: &str = "elevation";
 const SECTION_GROUP: &str = "section";
 const FRAMING_GROUP: &str = "framing";
 const SITE_GROUP: &str = "site";
+const CEILING_GROUP: &str = "ceiling";
 /// The first site plan's sheet, ahead of the plans'.
 const SITE_SHEET: &str = "A100";
 pub(crate) const LIST_SHEET: &str = "A001";
 pub(crate) const LIST_TITLE: &str = "Drawing List";
 pub(crate) const LIST_COL_WIDTHS: [f64; 3] = [30.0, 150.0, 15.0];
 
-/// The drawn site plans, the placed plans, elevations and sections, then the placed views with an assembly block (plans
+/// The drawn site plans, the placed plans, the ceiling plans with something to show, the placed elevations and sections, then the placed views with an assembly block (plans
 /// in level order, then verticals in document order), as (group, prefix, [(view, name)]) in set
 /// order.
 fn set_views(d: &Drawing) -> Result<Vec<(&'static str, &'static str, Vec<(Id, String)>)>> {
     let doc = read_document(d).map_err(other)?;
     let level_order = |level: Id| doc.levels.iter().find(|l| l.id == level).map_or(f64::INFINITY, |l| l.order);
     let site = doc.views.iter().filter(|v| doc.is_site_plan(v.id()) && view_drawn(d, v.id())).map(|v| (v.id(), v.name().to_owned())).collect();
-    let mut plans: Vec<(f64, Id, String)> = Vec::new();
+    let (mut plans, mut ceilings): (Vec<(f64, Id, String)>, Vec<(f64, Id, String)>) = (Vec::new(), Vec::new());
     let (mut elevations, mut sections, mut verticals) = (Vec::new(), Vec::new(), Vec::new());
     for v in &doc.views {
         match v {
             AnyView::Plan(p) => {
                 if let Some(lamb_core::model::Placement::Plan { level_id, .. }) = &p.placement {
-                    plans.push((level_order(*level_id), p.id, p.name.clone()));
+                    let plan = (level_order(*level_id), p.id, p.name.clone());
+                    if !doc.is_ceiling_plan(p.id) {
+                        plans.push(plan);
+                    } else if ceiling_shown(d, p.id) {
+                        ceilings.push(plan);
+                    }
                 }
             }
             AnyView::Vertical(x) if x.placement.is_some() => {
@@ -167,12 +175,16 @@ fn set_views(d: &Drawing) -> Result<Vec<(&'static str, &'static str, Vec<(Id, St
             _ => {}
         }
     }
-    plans.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable: document order within a level
-    let plans: Vec<(Id, String)> = plans.into_iter().map(|(_, id, n)| (id, n)).collect();
+    let by_level = |mut views: Vec<(f64, Id, String)>| -> Vec<(Id, String)> {
+        views.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable: document order within a level
+        views.into_iter().map(|(_, id, n)| (id, n)).collect()
+    };
+    let (plans, ceilings) = (by_level(plans), by_level(ceilings));
     let framing = plans.iter().chain(&verticals).filter(|(id, _)| d.block(&assembly_block_name(*id)).is_some()).cloned().collect();
     Ok(vec![
         (SITE_GROUP, PLAN_PREFIX, site),
         ("plan", PLAN_PREFIX, plans),
+        (CEILING_GROUP, PLAN_PREFIX, ceilings),
         (ELEVATION_GROUP, ELEVATION_PREFIX, elevations),
         (SECTION_GROUP, SECTION_PREFIX, sections),
         (FRAMING_GROUP, FRAMING_PREFIX, framing),
@@ -1264,6 +1276,69 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect())
+    }
+
+    /// A ceiling drawn at `z` in section `sec` and the ceiling plan `name` made from it; no view is left open.
+    fn ceiling_plan(s: &mut Session, sec: Id, z: f64, name: &str) -> T<Id> {
+        s.execute("editview", &json!({ "viewId": sec.0 }))?;
+        crate::schedule::tests::layer(s, "CEILING")?;
+        s.execute("line", &json!({ "points": [[200, z], [4800, z]] }))?;
+        let made = id(&s.execute("newceilingplan", &json!({ "viewId": sec.0, "at": {"x": 2500, "y": z}, "name": name }))?)?;
+        s.execute("editview", &json!({}))?;
+        Ok(made)
+    }
+
+    /// The findings of SETCHECK about `view`.
+    fn found_about(s: &mut Session, view: Id) -> T<Vec<Value>> {
+        let r = s.execute("setcheck", &json!({}))?;
+        Ok(r["findings"].as_array().ok_or("no findings")?.iter().filter(|f| f["viewId"] == view.0).cloned().collect())
+    }
+
+    #[test]
+    fn a_ceiling_plan_is_laid_after_the_floor_plans_at_their_scale() -> R {
+        let (mut s, [ground, first, _, sec]) = set()?;
+        let rcp = ceiling_plan(&mut s, sec, 2700.0, "Ground Ceiling")?;
+        assert!(!view_drawn(s.doc()?, rcp), "nothing is drawn in it");
+        let r = s.execute("sheetset", &json!({}))?;
+        let plans: Vec<_> = laid(&r).into_iter().filter(|(sheet, ..)| sheet.starts_with("A1") || sheet.starts_with("A4")).collect();
+        let want = [("A101", "plan", ground), ("A102", "plan", first), ("A103", "ceiling", rcp), ("A401", "framing", ground)];
+        assert_eq!(plans, want.map(|(sheet, group, v)| (sheet.to_owned(), group.to_owned(), vec![v.0])), "{r}");
+        let ((floor, _), (vp, _)) = (only_viewport(&s, "A101")?, only_viewport(&s, "A103")?);
+        assert_eq!(viewport_scale(&vp), viewport_scale(&floor));
+        // The section's symbol is alike at both ends, so the 5000 wide walls stand in the middle.
+        assert!((vp.view_center.x - 2500.0).abs() < 1.0, "{:?}", vp.view_center);
+        assert!((vp.view_center.y - 2000.0).abs() + 2000.0 < vp.view_height / 2.0, "{:?}", vp.view_center);
+        assert!(sheet_titles(&s, "A103")?.iter().any(|(_, name, _)| name.eq_ignore_ascii_case("Ground Ceiling")));
+        assert!(found_about(&mut s, rcp)?.is_empty());
+        let n = undo_len(&s)?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert!(laid(&r).is_empty(), "{r}");
+        assert_eq!(undo_len(&s)?, n, "a second run changes nothing");
+        Ok(())
+    }
+
+    #[test]
+    fn a_ceiling_plan_made_after_the_set_takes_the_next_sheet_once_it_shows_something() -> R {
+        let (mut s, [.., sec]) = set()?;
+        s.execute("sheetset", &json!({}))?;
+        // Over `First`, which has no walls.
+        let bare = ceiling_plan(&mut s, sec, 5400.0, "First Ceiling")?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert!(laid(&r).iter().all(|(_, group, _)| group != "ceiling"), "{r}");
+        assert!(found_about(&mut s, bare)?.is_empty());
+
+        let ceiling = |r: &Value| -> Vec<(String, Vec<u64>)> {
+            laid(r).into_iter().filter(|(_, group, _)| group == "ceiling").map(|(sheet, _, views)| (sheet, views)).collect()
+        };
+        let rcp = ceiling_plan(&mut s, sec, 2700.0, "Ground Ceiling")?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(ceiling(&r), [("A103".to_owned(), vec![rcp.0])], "{r}");
+        s.execute("editview", &json!({ "viewId": bare.0 }))?;
+        s.execute("circle", &json!({ "center": [2500, 2000], "radius": 100 }))?;
+        let r = s.execute("sheetset", &json!({}))?;
+        assert_eq!(ceiling(&r), [("A104".to_owned(), vec![bare.0])], "{r}");
+        assert!(s.doc()?.layout("A402").is_none(), "no framing sheet for either");
+        Ok(())
     }
 
     #[test]
