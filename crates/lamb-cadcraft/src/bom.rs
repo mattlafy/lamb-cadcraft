@@ -2662,17 +2662,18 @@ pub(crate) mod tests {
 
     #[test]
     fn a_figure_stays_on_one_line_with_its_unit() {
-        let row = |view: &str| BomRow {
+        // The total row adds the two views up to the widest figures.
+        let row = |view: &str, count, length_mm, area_m2| BomRow {
             level: "Level 12".into(),
             item: "SHEATHING".into(),
-            count: 9999,
+            count,
             each_mm: 9990.0,
-            length_mm: 999_900.0,
-            area_m2: 999.9,
+            length_mm,
+            area_m2,
             view: view.into(),
             plan: false,
         };
-        let rows = [row("A-A"), row("B-B")];
+        let rows = [row("A-A", 5000, 500_000.0, 500.0), row("B-B", 4999, 499_900.0, 499.9)];
         let sheet = [StockSizeRecord { layer: "SHEATHING".into(), size: crate::schema::StockSize::Sheet { width_mm: 1220.0, height_mm: 2440.0 } }];
         let d = Drawing::new_metric();
         for (sizes, order) in [(&sheet[..0], None), (&sheet[..], Some("336 × 1220×2440"))] {
