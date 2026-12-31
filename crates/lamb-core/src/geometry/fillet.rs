@@ -525,9 +525,26 @@ pub fn resolve_virtual_corner(poly: &Polyline2, corner_index: usize, entry: &Vir
     insert_result_for_entry(entry, p0, p1, p2)
 }
 
+/// The bulge of the side `from` -> `to` once a corner cuts it back to `new_from` or `new_to`: what is
+/// left of the same circle. Cuts that pass each other leave a side that runs back along it, as a
+/// straight one does. An end not given, or given where it was, stays.
+fn shortened_bulge(from: Point2, to: Point2, bulge: f64, new_from: Option<Point2>, new_to: Option<Point2>) -> f64 {
+    let new_from = new_from.filter(|p| dist2(*p, from) > 1e-9);
+    let new_to = new_to.filter(|p| dist2(*p, to) > 1e-9);
+    if new_from.is_none() && new_to.is_none() {
+        return bulge;
+    }
+    let Some(arc) = arc_from_bulge(from, to, bulge) else { return bulge };
+    let angle = |p: Point2| (p.y - arc.center.y).atan2(p.x - arc.center.x);
+    let cut_before = new_from.map_or(0.0, |p| sweep_angle(arc.start_angle, angle(p), arc.ccw));
+    let cut_after = new_to.map_or(0.0, |p| sweep_angle(angle(p), arc.end_angle, arc.ccw));
+    ((sweep_angle(arc.start_angle, arc.end_angle, arc.ccw) - cut_before - cut_after) / 4.0).tan()
+}
+
 /// The polyline as it should be RENDERED/PICKED/SNAPPED: every tagged corner with a feasible result
 /// has its sharp vertex swapped for a trim-point pair + virtual arc/chamfer segment. Each corner is
-/// resolved independently against `poly`'s own pristine edges.
+/// resolved independently against `poly`'s own pristine edges. A curved side cut back stays on its
+/// own circle (LAMB T878; the TypeScript version kept its bulge, which bent it onto another one).
 pub fn resolve_virtual_polyline(poly: &Polyline2) -> Polyline2 {
     let n = poly.segments.len();
     let mut results: BTreeMap<usize, VirtualCornerResult> = BTreeMap::new();
@@ -543,15 +560,18 @@ pub fn resolve_virtual_polyline(poly: &Polyline2) -> Polyline2 {
     let wrap_result = if poly.closed { results.get(&0).copied() } else { None };
     let new_start = wrap_result.map_or(poly.start, |r| r.trim_p2);
     let mut new_segments: Vec<PolySegment> = Vec::with_capacity(n + results.len());
+    let mut from = poly.start;
     for (i, seg) in poly.segments.iter().enumerate() {
         let end_vertex = i + 1;
         let end_result = if end_vertex < n { results.get(&end_vertex).copied() } else { wrap_result };
+        let bulge = shortened_bulge(from, seg.to, seg.bulge, results.get(&i).map(|r| r.trim_p2), end_result.map(|r| r.trim_p0));
+        from = seg.to;
         match end_result {
             Some(r) => {
-                new_segments.push(PolySegment { to: r.trim_p0, bulge: seg.bulge, corner_at_to: None });
+                new_segments.push(PolySegment { to: r.trim_p0, bulge, corner_at_to: None });
                 new_segments.push(PolySegment { to: r.trim_p2, bulge: r.bulge, corner_at_to: None });
             }
-            None => new_segments.push(*seg),
+            None => new_segments.push(PolySegment { bulge, ..*seg }),
         }
     }
     Polyline2 { start: new_start, segments: new_segments, closed: poly.closed }

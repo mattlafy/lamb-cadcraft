@@ -658,7 +658,10 @@ mod tests {
         let r = s.execute("restorefillets", &json!({ "handles": [h.hex()] }))?;
         assert_eq!(r["restored"], 1);
         assert_vertices(&s, h, &[(-150.0, 0.0, 0.0), (-50.0, 0.0, -Q), (0.0, 50.0, 0.0), (0.0, 150.0, 0.0)])?;
-        assert_tags(&s, h, &[fillet(1, 10.0)])
+        assert_tags(&s, h, &[fillet(1, 10.0)])?;
+        // Drawn, the big arc is again only what the fillet leaves of it.
+        s.execute("applycorners", &json!({ "handles": [h.hex()] }))?;
+        assert_vertices(&s, h, &vs)
     }
 
     #[test]
