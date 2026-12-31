@@ -1259,8 +1259,8 @@ pub(crate) fn marker_measure(m: &Marker, r: f64, p: Vec2) -> f64 {
 /// or window's typed texts follow it, LAMB T800),
 /// [`crate::sweeps::sweep_observer`], [`crate::asmview::assembly_edit_observer`], [`crate::repeats::repeat_parameter_observer`] (a
 /// repeat's pitch follows its named parameter, LAMB T503), [`crate::assembly::assembly_observer`], [`crate::sheets::sheet_freeze_observer`],
-/// [`crate::viewscale::viewscale_observer`] (hand dimensions take their sheet's scale, LAMB T820), [`crate::bubbles::bubble_observer`], [`crate::vptitles::vptitle_observer`], [`crate::titleblock::titleblock_observer`] then
-/// [`crate::annotations::annotation_observer`] then [`crate::layerhatch::layer_hatch_observer`] then [`crate::holes::hole_observer`] on `s` (each
+/// [`crate::viewscale::viewscale_observer`] (hand dimensions take their sheet's scale, LAMB T820), [`crate::bubbles::bubble_observer`], [`crate::titleblock::titleblock_observer`] then
+/// [`crate::annotations::annotation_observer`] then [`crate::vptitles::vptitle_observer`] (a title stands clear of the marks, LAMB T841) then [`crate::layerhatch::layer_hatch_observer`] then [`crate::holes::hole_observer`] on `s` (each
 /// once), so link travel reads corner tags already re-seated by the same command, the AI /
 /// solid-cut sweeps see the links already maintained, and the assembly blocks regenerate from all
 /// of it; and [`travel_box_observer`] once per process.
@@ -1279,9 +1279,9 @@ pub fn install(s: &mut Session) {
         crate::sheets::sheet_freeze_observer,
         crate::viewscale::viewscale_observer,
         crate::bubbles::bubble_observer,
-        crate::vptitles::vptitle_observer,
         crate::titleblock::titleblock_observer,
         crate::annotations::annotation_observer,
+        crate::vptitles::vptitle_observer,
         crate::layerhatch::layer_hatch_observer,
         crate::holes::hole_observer,
     ];

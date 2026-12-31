@@ -656,7 +656,7 @@ fn placing_a_linked_wall_among_openings_keeps_up() -> R {
 }
 
 /// [`install`]'s observers, in its order.
-const OBSERVERS: [&str; 16] = [
+const OBSERVERS: [&str; 17] = [
     "flatz",
     "corners",
     "links",
@@ -667,16 +667,17 @@ const OBSERVERS: [&str; 16] = [
     "repeats",
     "assembly",
     "sheets",
+    "viewscale",
     "bubbles",
-    "vptitles",
     "titleblock",
     "annotations",
+    "vptitles",
     "layerhatch",
     "holes",
 ];
 
 /// The observers [`clocked`] stands in for, and what each has taken since last asked, in ms.
-static CLOCKED: std::sync::Mutex<(Vec<AfterCommand>, [f64; 16])> = std::sync::Mutex::new((Vec::new(), [0.0; 16]));
+static CLOCKED: std::sync::Mutex<(Vec<AfterCommand>, [f64; 17])> = std::sync::Mutex::new((Vec::new(), [0.0; 17]));
 
 /// Runs observer `I` of the session, timed.
 fn clocked<const I: usize>(s: &mut Session, before: &Arc<Drawing>) {
@@ -688,7 +689,7 @@ fn clocked<const I: usize>(s: &mut Session, before: &Arc<Drawing>) {
 /// Grabs the linked wall's grip and places it `picks` times: the frame after the grab, the markers of
 /// the three views in it, the pick, each observer of the pick, and the frame after it.
 fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) -> R {
-    let stand_ins: [AfterCommand; 16] = [
+    let stand_ins: [AfterCommand; 17] = [
         clocked::<0>,
         clocked::<1>,
         clocked::<2>,
@@ -705,11 +706,12 @@ fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) 
         clocked::<13>,
         clocked::<14>,
         clocked::<15>,
+        clocked::<16>,
     ];
     assert_eq!(s.observers.len(), OBSERVERS.len(), "one name for each observer");
     CLOCKED.lock().expect("clocked").0 = std::mem::replace(&mut s.observers, stand_ins.to_vec());
     let (mut frames, mut marks, mut placed, mut next) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut each: [Vec<f64>; 16] = Default::default();
+    let mut each: [Vec<f64>; 17] = Default::default();
     for _ in 0..picks {
         let from = grab(s, Edit::Wall, &LARGE)?;
         let (n, frame) = timed(|| draw(s));
@@ -721,7 +723,7 @@ fn placing(s: &mut Session, draw: &impl Fn(&Session) -> T<usize>, picks: usize) 
         assert!(n? > 0);
         marks.push(mark);
         drop(p);
-        CLOCKED.lock().expect("clocked").1 = [0.0; 16];
+        CLOCKED.lock().expect("clocked").1 = [0.0; 17];
         let (r, pick) = timed(|| s.input(Input::Point(Vec2::new(from.x + 100.0, from.y))));
         r?;
         assert!(s.running.is_none());
