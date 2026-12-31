@@ -55,6 +55,20 @@
 //! there is no row: nothing is taken from nearness. Floor areas are gross: stairs, shafts and other
 //! openings are not deducted, nor is a build-up that stops short, and the command's message says so.
 //!
+//! A roof's sheets have an area as well (LAMB T866), from its outline in plan and the slope the sections
+//! draw. A roof run is a straight run, level or sloping, of a placed section that Wall Types letters `R`,
+//! with a laid edge detail. A roof outline is a closed polyline of a placed plan on a layer starting `ROOF`,
+//! the same one on several plans being one. It belongs to the runs that together fill, along the cut line,
+//! a stretch over which that line crosses it, each end within the widest run's width. Its area is the
+//! outline's over the cosine of the slope, on one row `"<layer> (roof)"` per band layer that is no member
+//! layer, as many times as the build-up lists it, on the level the run's rafters count on, in the first
+//! section that has the outline and the layer. That is right for a gable, a shed and a hip whose planes
+//! share a slope. A section along a ridge or an eave draws a sloping roof level, so a level run is left out
+//! of the comparison when a section more than 45° from its own draws the same outline sloping. There is no
+//! row, and the command's message says why, when no outline fits, several that differ do, or the runs over
+//! it differ in slope or in detail. Overhangs count, as the outline has them; chimneys and skylights are
+//! not deducted.
+//!
 //! A plan's level is its placement's level; a floating plan is skipped. In a vertical view a run
 //! belongs to the level with the greatest floor elevation at or below its centreline's mid-point
 //! height (view-local y is absolute z), a corner or opening to the one below the mid-point of its
@@ -66,7 +80,7 @@
 //! counted from the item's plan rows on that level when there are any, else from its one section or
 //! elevation row with the greatest count, since two sections through one floor cut the same
 //! members and summing them would double count. Its `Each` is that of the rows it counts, never another
-//! section's (LAMB T835). Floor rows, which have no count and hold each floor once, add up.
+//! section's (LAMB T835). Floor and roof rows, which have no count and hold each floor or roof once, add up.
 //! The table writes a `"<level> total"` row (View blank) after the level's rows only for an item
 //! with two or more rows there; a single row is its own total.
 //!
@@ -87,7 +101,7 @@
 //! Once a counted layer has a stock size ([`crate::stocksize`], LAMB T806) the table has an `Order`
 //! column before `View`: the sticks or sheets a level takes, on the row that is the level's number
 //! to order from (its `total` row, or the single row), and after the last level a `Set total` row
-//! per sized item sums them, a layer's floor rows apart from its others. With no sizes neither is there.
+//! per sized item sums them, a layer's floor and roof rows each apart from its others. With no sizes neither is there.
 //!
 //! `bomtable {layout?, at?}` (`bom`): the table (`Level | Item | Count | Each | Length | Area | View`, titled
 //! `Framing BOM`, a zero count, cut length, length or area left blank, a cut length written `2.44 m`, a length `12.4 m`, an area `37.2 m²`) on layout `layout` (default `A601`, the BOM's sheet in the set
@@ -103,31 +117,36 @@
 //! totals: [{level, item, count, eachMm, lengthMm, areaM2, order}], message}`, `order` a total's
 //! `{pieces, lengthMm?, widthMm?, heightMm?}` or null, the message's item count
 //! summing the totals. It names each level with no order number for a sized layer, and with a floor
-//! row it ends `Floor areas are gross: openings are not deducted.`
+//! row it ends `Floor areas are gross: openings are not deducted.` (`Floor and roof areas` with a roof
+//! row). Before that it says `The roof in Section A-A has no area: <reason>.` for each roof without one.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cadcraft_doc::{Common, Drawing, EntityKind, Layout, Space, Table, TableCell};
 use cadcraft_engine::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use cadcraft_geom::Vec3;
 use cadcraft_render::Sheet;
 use lamb_core::derivation::assembly::{AssemblyLine, arc_end, arm_tangent};
-use lamb_core::derivation::projection::{vertical_basis, vertical_local_to_uz};
+use lamb_core::derivation::projection::{VerticalBasis, plan_local_to_global_xy, project_to_u, vertical_basis, vertical_local_to_uz};
 use lamb_core::derivation::read::{ProjectRead, ViewRef, view_ref};
 use lamb_core::derivation::wall_junctions::{RunEnd, WallGraph};
-use lamb_core::derivation::walls::RunCurve;
+use lamb_core::derivation::walls::{RunCurve, WallRun};
 use lamb_core::geometry::Point2;
 use lamb_core::geometry::intersect::intersect_segments;
-use lamb_core::geometry::polyline::{ResolvedSegment, closest_point_on_segment, resolved_segments, sweep_angle};
+use lamb_core::geometry::polyline::{
+    PolySegment, Polyline2, ResolvedSegment, arc_from_bulge, closest_point_on_segment, resolved_segments, sweep_angle,
+};
 use lamb_core::geometry::tolerance::{TOLERANCE, rad_to_deg};
+use lamb_core::geometry::triangulate::polygon_area_signed;
 use lamb_core::model::{AnyView, Id, Level, Placement, VerticalIntent};
 use serde_json::{Value, json};
 
 use crate::assembly::{RunAssembly, assembly_lines, corner_assembly, detail_layers, end_assembly, opening_assembly};
 use crate::commands::{bad, name_input, other, point_param};
-use crate::detailtags::{graph_and_sides, wall_params};
+use crate::detailtags::{graph_and_sides, starts_with_ci, wall_params};
 use crate::floorareas::{FloorArea, floor_areas};
+use crate::layerhatch::flattened;
 use crate::longtable::{self, SheetChange};
 use crate::project::DrawingProject;
 use crate::repeats::detail_repeats;
@@ -142,6 +161,12 @@ pub(crate) const DEFAULT_LAYOUT: &str = "A601";
 const NO_LEVEL: &str = "—";
 const SET_TOTAL: &str = "Set total";
 const GROSS_FLOORS: &str = "Floor areas are gross: openings are not deducted.";
+const GROSS_ROOFS: &str = "Floor and roof areas are gross: openings are not deducted.";
+/// Why a roof has no area.
+const NO_OUTLINE: &str = "no closed outline on a ROOF layer in plan fits what the section draws";
+const OUTLINES_DIFFER: &str = "more than one outline in plan fits it, and they differ";
+const SLOPES_DIFFER: &str = "its slopes differ";
+const DETAILS_DIFFER: &str = "it is laid from different details";
 const TEXT_HEIGHT: f64 = 2.5;
 const ROW_HEIGHT: f64 = 7.0;
 const HEADER: [&str; 7] = ["Level", "Item", "Count", "Each", "Length", "Area", "View"];
@@ -605,8 +630,223 @@ fn top_level_areas(rows: Vec<BomRow>, top: &HashSet<String>, cut: &Cuts) -> Vec<
         .collect()
 }
 
-/// Whether `r` is a floor's own sheets: the only rows of a vertical view with an area.
-fn is_floor_row(r: &BomRow) -> bool {
+/// One laid run of a roof in a section (LAMB T866).
+struct RoofRun {
+    /// The section's index among the document's views.
+    view: usize,
+    /// Where its centreline starts and ends along the cut line.
+    span: (f64, f64),
+    width: f64,
+    /// How far it is off level, in degrees.
+    tilt: f64,
+    detail: Id,
+    /// The level it counts on, and that level's order.
+    level: (String, f64),
+    /// Its band layers that are no member layers.
+    layers: Vec<String>,
+}
+
+/// The run `run` of the section `view`, given with its index, as a roof run on `level`, when it is one:
+/// a roof's, straight, not upright, and `laid` from a detail.
+fn roof_run(
+    p: &DrawingProject<'_>,
+    (index, view): (usize, &ViewRef<'_>),
+    run: &WallRun,
+    laid: &RunAssembly,
+    level: Option<&Level>,
+    members: &HashSet<String>,
+) -> Option<RoofRun> {
+    let RunCurve::Line { from, to } = run.centreline else { return None };
+    let tilt = tilt_deg(view, from, to);
+    if laid.bands == 0 || tilt >= 90.0 - TOLERANCE.angle_deg || section_letter(p, run) != 'R' {
+        return None;
+    }
+    let (a, b) = (vertical_local_to_uz(view, from).u, vertical_local_to_uz(view, to).u);
+    Some(RoofRun {
+        view: index,
+        span: (a.min(b), a.max(b)),
+        width: run.width,
+        tilt,
+        detail: laid.detail?,
+        level: (level_name(level), level.map_or(f64::INFINITY, |l| l.order)),
+        layers: band_lengths(laid).into_keys().filter(|l| !members.contains(*l)).map(str::to_owned).collect(),
+    })
+}
+
+/// The cut line in plan of the vertical view `view` of `views`, when it and its host are placed.
+fn cut_basis(views: &[AnyView], view: usize) -> Option<VerticalBasis> {
+    let vr = view_ref(views.get(view)?);
+    let host = vr.host_view_id()?;
+    let host = views.iter().find(|v| v.id() == host)?;
+    vertical_basis(&vr, &view_ref(host)).ok()
+}
+
+/// Every closed polyline of a placed plan on a layer starting `ROOF`, in project-global XY, each once
+/// however many plans draw it.
+fn roof_outlines(p: &DrawingProject<'_>, views: &[AnyView]) -> Vec<Polyline2> {
+    let on_roof = |layer: &str| p.layers().iter().any(|l| l.id == layer && starts_with_ci(&l.name, "ROOF"));
+    let mut out: Vec<Polyline2> = Vec::new();
+    for v in views.iter().filter(|v| matches!(v, AnyView::Plan(pv) if pv.placement.is_some())) {
+        let vr = view_ref(v);
+        for e in p.entities(v.id()).filter(|e| on_roof(e.layer_id)) {
+            let Some(poly) = e.polyline.as_ref().filter(|poly| poly.closed) else { continue };
+            let global = |at: Point2| plan_local_to_global_xy(&vr, at).ok();
+            let segments: Option<Vec<PolySegment>> = poly.segments.iter().map(|s| Some(PolySegment { to: global(s.to)?, ..*s })).collect();
+            let (Some(start), Some(segments)) = (global(poly.start), segments) else { continue };
+            let outline = Polyline2 { start, segments, closed: true };
+            if !out.iter().any(|o| same_outline(o, &outline)) {
+                out.push(outline);
+            }
+        }
+    }
+    out
+}
+
+/// The points of `outline`, its arcs as chords, the first repeated at the end.
+fn outline_points(outline: &Polyline2) -> Vec<Point2> {
+    flattened(outline).into_iter().map(|v| Point2 { x: v.x, y: v.y }).collect()
+}
+
+/// Whether two closed outlines run along each other all the way round.
+fn same_outline(a: &Polyline2, b: &Polyline2) -> bool {
+    let along = |a: &Polyline2, b: &Polyline2| {
+        let sides = resolved_segments(b);
+        outline_points(a).into_iter().all(|p| sides.iter().any(|s| closest_point_on_segment(s, p).distance <= TOLERANCE.coincidence_mm))
+    };
+    along(a, b) && along(b, a)
+}
+
+/// The area inside a closed outline, its arcs exact.
+fn outline_area_m2(outline: &Polyline2) -> f64 {
+    let sides = resolved_segments(outline);
+    let corners: Vec<Point2> = sides.iter().map(|s| s.from).collect();
+    // Between each arc and its chord: added when it bulges out of the outline, else taken off.
+    let arcs = sides.iter().filter_map(|s| {
+        let radius = arc_from_bulge(s.from, s.to, s.bulge)?.radius;
+        let sweep = 4.0 * s.bulge.atan();
+        Some(radius * radius * (sweep - sweep.sin()) / 2.0)
+    });
+    (polygon_area_signed(&corners) + arcs.sum::<f64>()).abs() / 1e6
+}
+
+/// The stretches along the cut line `basis` over which it crosses `outline`.
+fn crossed(basis: &VerticalBasis, outline: &Polyline2) -> Vec<(f64, f64)> {
+    let off = |p: Point2| basis.c_hat.x * (p.y - basis.origin_xy.y) - basis.c_hat.y * (p.x - basis.origin_xy.x);
+    let mut at: Vec<f64> = Vec::new();
+    for side in outline_points(outline).windows(2) {
+        let [a, b] = *side else { continue };
+        let (da, db) = (off(a), off(b));
+        if (da > 0.0) != (db > 0.0) {
+            let (ua, ub) = (project_to_u(basis, a), project_to_u(basis, b));
+            at.push(ua + (ub - ua) * da / (da - db));
+        }
+    }
+    at.sort_by(f64::total_cmp);
+    at.chunks_exact(2).filter_map(|c| if let [a, b] = *c { Some((a, b)) } else { None }).collect()
+}
+
+/// Those of one section's `runs` that lie over the stretch `lo` to `hi` of its cut line, when they fill
+/// it together, each end of each within the widest run's width; else none. Each is given with its index.
+fn filling(runs: &[(usize, &RoofRun)], (lo, hi): (f64, f64)) -> Vec<usize> {
+    let reach = runs.iter().map(|(_, r)| r.width).fold(0.0, f64::max) + TOLERANCE.coincidence_mm;
+    let mut over: Vec<&(usize, &RoofRun)> = runs.iter().filter(|(_, r)| r.span.0 >= lo - reach && r.span.1 <= hi + reach).collect();
+    over.sort_by(|a, b| a.1.span.0.total_cmp(&b.1.span.0));
+    let mut end = lo - reach;
+    for (_, r) in &over {
+        if r.span.0 > end + 2.0 * reach {
+            return Vec::new();
+        }
+        end = end.max(r.span.1);
+    }
+    if end + reach < hi { Vec::new() } else { over.into_iter().map(|(i, _)| *i).collect() }
+}
+
+/// The slope in degrees of the roof that `over` draws; none when they differ. `crossing` says whether two
+/// sections, by view index, cross: a level run tells nothing when a section crossing its own draws a slope.
+fn roof_slope(over: &[&RoofRun], crossing: impl Fn(usize, usize) -> bool) -> Option<f64> {
+    let level = |tilt: f64| tilt <= TOLERANCE.angle_deg;
+    let along_ridge = |r: &RoofRun| level(r.tilt) && over.iter().any(|o| !level(o.tilt) && crossing(r.view, o.view));
+    let tilts: Vec<f64> = over.iter().filter(|r| !along_ridge(r)).map(|r| r.tilt).collect();
+    let (lo, hi) = (tilts.iter().copied().fold(f64::INFINITY, f64::min), tilts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    (!tilts.is_empty() && hi - lo <= TOLERANCE.angle_deg).then_some((lo + hi) / 2.0)
+}
+
+/// What the roofs of the sections order.
+#[derive(Default)]
+struct RoofSheets {
+    /// (level name, item, view index) → (level order, area).
+    rows: HashMap<(String, String, usize), (f64, f64)>,
+    /// The sections (by view index) whose roof has no area, each with the reason, in document order.
+    missing: Vec<(usize, &'static str)>,
+}
+
+/// The sheets of the roofs that `runs` draw (module doc). `listed` holds, per detail, how many times its
+/// build-up lists each layer.
+fn roof_sheets(p: &DrawingProject<'_>, views: &[AnyView], runs: &[RoofRun], listed: &mut HashMap<Id, HashMap<String, usize>>) -> RoofSheets {
+    let mut out = RoofSheets::default();
+    if runs.is_empty() {
+        return out;
+    }
+    let mut sections: BTreeMap<usize, Vec<(usize, &RoofRun)>> = BTreeMap::new();
+    for (i, r) in runs.iter().enumerate() {
+        sections.entry(r.view).or_default().push((i, r));
+    }
+    let bases: HashMap<usize, VerticalBasis> = sections.keys().filter_map(|&v| Some((v, cut_basis(views, v)?))).collect();
+    let crossing = |a: usize, b: usize| matches!((bases.get(&a), bases.get(&b)), (Some(a), Some(b)) if crosses(a.c_hat, b.c_hat));
+    // Each outline with the indices of the runs over it.
+    let over: Vec<(Polyline2, BTreeSet<usize>)> = roof_outlines(p, views)
+        .into_iter()
+        .map(|outline| {
+            let mut its = BTreeSet::new();
+            for (view, drawn) in &sections {
+                let stretches = bases.get(view).map(|b| crossed(b, &outline)).unwrap_or_default();
+                its.extend(stretches.into_iter().flat_map(|stretch| filling(drawn, stretch)));
+            }
+            (outline, its)
+        })
+        .collect();
+    let outlines_of = |i: usize| over.iter().filter(|(_, its)| its.contains(&i)).count();
+    for (i, r) in runs.iter().enumerate() {
+        if outlines_of(i) == 0 && !r.layers.is_empty() {
+            out.missing.push((r.view, NO_OUTLINE));
+        }
+    }
+    for (outline, its) in &over {
+        let of: Vec<&RoofRun> = its.iter().filter_map(|&i| runs.get(i)).collect();
+        // The first run that lays a sheet: with none there is nothing to order.
+        let Some(first) = of.iter().find(|r| !r.layers.is_empty()) else { continue };
+        let slope = roof_slope(&of, crossing);
+        let area = if its.iter().any(|&i| outlines_of(i) > 1) {
+            Err(OUTLINES_DIFFER)
+        } else if of.iter().any(|r| r.detail != first.detail) {
+            Err(DETAILS_DIFFER)
+        } else {
+            slope.map(|deg| outline_area_m2(outline) / deg.to_radians().cos()).ok_or(SLOPES_DIFFER)
+        };
+        let area = match area {
+            Ok(area) => area,
+            Err(reason) => {
+                out.missing.push((first.view, reason));
+                continue;
+            }
+        };
+        let times = listed.entry(first.detail).or_insert_with(|| layer_counts(p.drawing(), first.detail));
+        let mut shown: HashSet<&str> = HashSet::new();
+        for r in of {
+            for layer in r.layers.iter().filter(|l| shown.insert(l.as_str())) {
+                let (level, order) = &r.level;
+                let row = out.rows.entry((level.clone(), format!("{layer}{}", stocksize::ROOF_ITEM), r.view)).or_insert((*order, 0.0));
+                row.1 += area * times.get(layer).map_or(1.0, |&n| n as f64);
+            }
+        }
+    }
+    out.missing.sort_unstable();
+    out.missing.dedup();
+    out
+}
+
+/// Whether `r` is a floor's or a roof's own sheets: the only rows of a vertical view with an area.
+fn is_sheet_row(r: &BomRow) -> bool {
     !r.plan && r.area_m2 > 0.0
 }
 
@@ -656,10 +896,14 @@ fn placed_details(d: &Drawing, view: Id, graph: &WallGraph, mut cover: Option<(&
     placed
 }
 
-/// Every framing count, band length and floor area the assembly plans lay, per (level, item, view), sorted.
+/// Every framing count, band length and floor and roof area the assembly plans lay, per (level, item, view), sorted.
 pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
-    let Ok(doc) = read_document(d) else { return Vec::new() };
-    let Ok(p) = DrawingProject::new(d) else { return Vec::new() };
+    counted(d).0
+}
+
+/// [`bom_rows`], and a sentence for each section's roof that has no area.
+fn counted(d: &Drawing) -> (Vec<BomRow>, Vec<String>) {
+    let (Ok(doc), Ok(p)) = (read_document(d), DrawingProject::new(d)) else { return (Vec::new(), Vec::new()) };
     let detail_name = |id: Option<Id>| {
         let id = id.unwrap_or(Id(0));
         doc.views.iter().find(|v| v.id() == id).map_or_else(|| format!("detail {}", id.0), |v| v.name().to_owned())
@@ -688,6 +932,7 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
     let mut floors: HashMap<(String, String, usize), (f64, f64)> = HashMap::new();
     let mut shown: HashSet<(Id, String)> = HashSet::new();
     let measured: OnceCell<Vec<FloorArea>> = OnceCell::new();
+    let mut roofs: Vec<RoofRun> = Vec::new();
     // Per detail, how many times its build-up lists each layer.
     let mut listed: HashMap<Id, HashMap<String, usize>> = HashMap::new();
     for (vi, v) in doc.views.iter().enumerate() {
@@ -760,6 +1005,7 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
                             }
                         }
                     }
+                    roofs.extend(run.filter(|_| section).and_then(|run| roof_run(&p, (vi, vr), run, r, level, &members)));
                 } else {
                     detail_of.extend(r.detail.map(|detail| (r.run, detail)));
                     for (layer, (length, l)) in band_lines(r) {
@@ -785,7 +1031,8 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
             bump(fixed, layer, vi, 0, length, storey.map_or(0.0, |h| length * h / 1e6));
         }
     }
-    for (key, (order, area)) in floors {
+    let roofs = roof_sheets(&p, &doc.views, &roofs, &mut listed);
+    for (key, (order, area)) in floors.into_iter().chain(roofs.rows) {
         let row = counts.entry(key).or_insert((order, 0, 0.0, 0.0));
         row.3 += area;
     }
@@ -811,12 +1058,7 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
         .collect();
     let mut rows = with_cuts(rows, &cut);
     // The direction in plan of a placed vertical view's cut line.
-    let along = |view: usize| {
-        let vr = view_ref(doc.views.get(view)?);
-        let host = vr.host_view_id()?;
-        let host = doc.views.iter().find(|v| v.id() == host)?;
-        vertical_basis(&vr, &view_ref(host)).ok().map(|b| b.c_hat)
-    };
+    let along = |view: usize| cut_basis(&doc.views, view).map(|b| b.c_hat);
     for (r, &view) in rows.iter_mut().zip(&views) {
         let key = (r.level.clone(), r.item.clone());
         if end_on.contains(&(key.0.clone(), key.1.clone(), view)) {
@@ -825,7 +1067,9 @@ pub fn bom_rows(d: &Drawing) -> Vec<BomRow> {
             r.each_mm = crossing.filter_map(|(_, side)| side.get(&key)).copied().fold(0.0, f64::max);
         }
     }
-    top_level_areas(rows, &top, &cut)
+    let view_name = |view: usize| doc.views.get(view).map_or("", |v| v.name());
+    let missing = roofs.missing.iter().map(|&(view, reason)| format!("The roof in {} has no area: {reason}.", view_name(view))).collect();
+    (top_level_areas(rows, &top, &cut), missing)
 }
 
 /// A schedule table with its top-left corner at `at` (paper mm): a merged title row over a header
@@ -873,7 +1117,7 @@ pub(crate) fn same_heights(a: &Table, b: &Table) -> bool {
 }
 
 /// One total per (level, item) of `rows`, in row order: counted from the item's plan rows on that
-/// level (summed), else from its floor rows (summed: each floor stands in one of them), else from its
+/// level (summed), else from its floor or roof rows (summed: each floor or roof stands in one of them), else from its
 /// one vertical-view row with the greatest count (on a tie the longest, then the first), since two
 /// sections through one floor cut the same members. `each_mm` is the longest over the rows counted;
 /// `view` is empty and `plan` says whether plans were the source.
@@ -888,11 +1132,11 @@ pub fn level_totals(rows: &[BomRow]) -> Vec<BomRow> {
         .map(|(level, item)| {
             let of: Vec<&BomRow> = rows.iter().filter(|r| r.level == level && r.item == item).collect();
             let plans: Vec<&BomRow> = of.iter().copied().filter(|r| r.plan).collect();
-            let floors: Vec<&BomRow> = of.iter().copied().filter(|r| is_floor_row(r)).collect();
+            let sheets: Vec<&BomRow> = of.iter().copied().filter(|r| is_sheet_row(r)).collect();
             let source = if !plans.is_empty() {
                 plans
-            } else if !floors.is_empty() {
-                floors
+            } else if !sheets.is_empty() {
+                sheets
             } else {
                 of.iter()
                     .copied()
@@ -1105,7 +1349,7 @@ pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(point_param("bomtable", p, "at")?),
     };
     let d0 = s.doc()?;
-    let rows = bom_rows(d0);
+    let (rows, roofs) = counted(d0);
     if rows.is_empty() {
         return Err(other("Nothing to count: no assembly plan lays repeats or placed details"));
     }
@@ -1134,8 +1378,12 @@ pub(crate) fn bomtable(s: &mut Session, p: &Value) -> Result<Value> {
     for o in stocksize::set_orders(&totals, &sizes).iter().filter(|o| !o.missing.is_empty()) {
         message.push_str(&format!(" {} has no order number for {}.", o.missing.join(", "), o.item));
     }
-    if rows.iter().any(is_floor_row) {
-        message.push_str(&format!(" {GROSS_FLOORS}"));
+    for roof in &roofs {
+        message.push_str(&format!(" {roof}"));
+    }
+    if rows.iter().any(is_sheet_row) {
+        let roofed = rows.iter().any(|r| is_sheet_row(r) && r.item.ends_with(stocksize::ROOF_ITEM));
+        message.push_str(&format!(" {}", if roofed { GROSS_ROOFS } else { GROSS_FLOORS }));
     }
     Ok(json!({
         "layout": layout,
@@ -1181,7 +1429,7 @@ pub(crate) mod tests {
         without_assembly,
     };
     use crate::schema::{read_document, write_document};
-    use lamb_core::derivation::walls::{RunFace, WallRun};
+    use lamb_core::derivation::walls::RunFace;
     use lamb_core::geometry::IDENTITY_TRANSFORM;
     use lamb_core::model::{Actor, LinkAnchor, authored_field};
 
@@ -1389,11 +1637,210 @@ pub(crate) mod tests {
         floor_section(&mut s, ground, "D-D", None, &[FLOOR_3000])?;
         assert_eq!(floor_rows(&s)?, []);
         let r = s.execute("bomtable", &json!({}))?;
-        assert!(r["message"].as_str().is_some_and(|m| m.ends_with(" items.")), "{r}");
+        // The roof has no outline in plan, and no note on gross areas.
+        assert!(r["message"].as_str().is_some_and(|m| m.ends_with(&format!(" items. The roof in C-C has no area: {NO_OUTLINE}."))), "{r}");
         // A level at the attic floor with no closed walls has no area to give.
         add_level(&mut s, "Attic", 6000.0)?;
         assert_eq!(floor_rows(&s)?, []);
         Ok(())
+    }
+
+    type Slab = (&'static str, [f64; 2], [f64; 2]);
+    /// A gable of 6 in 12 over x -200 to 10200, its ridge along y at x 5000, as A-A cuts it.
+    const GABLE: [Slab; 2] = [("ROOF", [-200.0, 5000.0], [5000.0, 7600.0]), ("ROOF", [5000.0, 7600.0], [10200.0, 5000.0])];
+    /// The ridge, as a section along it cuts it.
+    const RIDGE: [Slab; 1] = [("ROOF", [0.0, 7600.0], [8000.0, 7600.0])];
+    const ALONG_RIDGE: [[f64; 2]; 2] = [[5000.0, 0.0], [5000.0, 8000.0]];
+    /// The gable's outline in plan, 10.4 by 8 m.
+    const EAVES: [f64; 4] = [-200.0, 0.0, 10200.0, 8000.0];
+
+    /// [`floor_house`] and the section detail `RD`: `GYPSUM` below, `ROOF-SHEATHING` above, a `RAFTER` repeat.
+    fn roof_house() -> T<(Session, Id, Id)> {
+        let (mut s, ground, _) = floor_house()?;
+        let rd = floor_detail(&mut s, "RD", &[("GYPSUM", 13.0), ("ROOF-SHEATHING", 250.0)])?;
+        repeat_on(&mut s, rd, "RAFTER")?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        Ok((s, ground, rd))
+    }
+
+    /// Draws the rectangle from (x0, y0) to (x1, y1) on `ROOF` in `plan`, then edits `back`.
+    fn eaves(s: &mut Session, plan: Id, [x0, y0, x1, y1]: [f64; 4], back: Id) -> T<String> {
+        s.execute("editview", &json!({ "viewId": plan.0 }))?;
+        use_layer(s, "ROOF")?;
+        let h = new_handle(s, "pline", json!({ "vertices": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "closed": true }))?;
+        s.execute("editview", &json!({ "viewId": back.0 }))?;
+        Ok(h)
+    }
+
+    /// The roof rows as (item, area to 0.001 m², view).
+    fn roof_rows(s: &Session) -> T<Vec<(String, f64, String)>> {
+        let rows = bom_rows(s.doc()?).into_iter().filter(|r| r.item.ends_with(" (roof)"));
+        Ok(rows.map(|r| (r.item, (r.area_m2 * 1e3).round() / 1e3, r.view)).collect())
+    }
+
+    fn roof_of(area: f64, view: &str) -> [(String, f64, String); 2] {
+        ["GYPSUM (roof)", "ROOF-SHEATHING (roof)"].map(|item| (item.to_owned(), area, view.to_owned()))
+    }
+
+    fn bom_message(s: &mut Session) -> T<String> {
+        Ok(s.execute("bomtable", &json!({}))?["message"].as_str().ok_or("no message")?.to_owned())
+    }
+
+    #[test]
+    fn a_gable_s_sheets_are_its_outline_over_the_cosine_of_its_slope_once_in_two_sections() -> R {
+        let (mut s, ground, rd) = roof_house()?;
+        eaves(&mut s, ground, EAVES, ground)?;
+        floor_section(&mut s, ground, "A-A", Some(rd), &GABLE)?;
+        // 10.4 × 8 = 83.2, times √(1 + 0.5²) = 1.118034.
+        assert_eq!(roof_rows(&s)?, roof_of(93.02, "A-A"));
+        let rows = bom_rows(s.doc()?);
+        let rafters: Vec<&BomRow> = rows.iter().filter(|r| r.item.starts_with("RAFTER")).collect();
+        assert!(matches!(rafters[..], [r] if r.count > 10 && r.area_m2 == 0.0 && r.level == "First"), "{rows:?}");
+        assert!(rows.iter().filter(|r| r.item.ends_with(" (roof)")).all(|r| r.level == "First" && r.count == 0), "{rows:?}");
+        // Along the ridge the same roof is drawn level.
+        floor_section_along(&mut s, ground, "B-B", ALONG_RIDGE, Some(rd), &RIDGE)?;
+        assert_eq!(roof_rows(&s)?, roof_of(93.02, "A-A"));
+        let m = bom_message(&mut s)?;
+        assert!(m.ends_with(" items. Floor and roof areas are gross: openings are not deducted."), "{m}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_roof_outline_moved_and_turned_with_its_plan_or_drawn_on_two_plans_gives_the_same_area() -> R {
+        let (mut s, ground, rd) = roof_house()?;
+        floor_section(&mut s, ground, "A-A", Some(rd), &GABLE)?;
+        let r = s.execute(
+            "newoffsetplan",
+            &json!({ "mode": "height", "fromViewId": ground.0, "floorElevationMm": 5700, "cutHeightMm": 0, "inferLines": false, "name": "Roof" }),
+        )?;
+        let roof = Id(r["viewId"].as_u64().ok_or("no id")?);
+        let d = s.doc_mut()?;
+        let mut doc = read_document(d)?;
+        for v in &mut doc.views {
+            if let AnyView::Plan(pv) = v
+                && pv.id == roof
+                && let Some(Placement::Plan { transform, .. }) = &mut pv.placement
+            {
+                // A quarter turn: the plan's (x, y) stands at (10000 - y, x).
+                *transform = lamb_core::geometry::Transform2D { origin_x: 10000.0, origin_y: 0.0, rotation: std::f64::consts::FRAC_PI_2 };
+            }
+        }
+        write_document(d, &doc)?;
+        eaves(&mut s, roof, [0.0, -200.0, 8000.0, 10200.0], ground)?;
+        assert_eq!(roof_rows(&s)?, roof_of(93.02, "A-A"));
+        // The ground plan draws the same outline too.
+        eaves(&mut s, ground, EAVES, ground)?;
+        assert_eq!(roof_rows(&s)?, roof_of(93.02, "A-A"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_roof_with_two_slopes_no_outline_or_two_outlines_has_no_row_and_the_message_says_why() -> R {
+        let (mut s, ground, rd) = roof_house()?;
+        floor_section(&mut s, ground, "Section A-A", Some(rd), &GABLE)?;
+        let why = |s: &mut Session, reason: &str| -> R {
+            assert_eq!(roof_rows(s)?, []);
+            let m = bom_message(s)?;
+            assert!(m.ends_with(&format!(" items. The roof in Section A-A has no area: {reason}.")), "{m}");
+            Ok(())
+        };
+        why(&mut s, NO_OUTLINE)?;
+        // One that stops 1.2 m short of the eave is not this roof's.
+        let short = eaves(&mut s, ground, [-200.0, 0.0, 9000.0, 8000.0], ground)?;
+        why(&mut s, NO_OUTLINE)?;
+        s.execute("erase", &json!({ "handles": [short] }))?;
+        eaves(&mut s, ground, EAVES, ground)?;
+        assert_eq!(roof_rows(&s)?, roof_of(93.02, "Section A-A"));
+        // A second as wide where the section cuts it, and 1 m deeper.
+        let deeper = eaves(&mut s, ground, [-200.0, 0.0, 10200.0, 9000.0], ground)?;
+        why(&mut s, OUTLINES_DIFFER)?;
+        s.execute("erase", &json!({ "handles": [deeper] }))?;
+        assert_eq!(roof_rows(&s)?, roof_of(93.02, "Section A-A"));
+        // A second section further along cuts it steeper.
+        let steep = [("ROOF", [-200.0, 5000.0], [5000.0, 8900.0]), ("ROOF", [5000.0, 8900.0], [10200.0, 5000.0])];
+        floor_section_along(&mut s, ground, "C-C", [[0.0, 6000.0], [10000.0, 6000.0]], Some(rd), &steep)?;
+        why(&mut s, SLOPES_DIFFER)
+    }
+
+    #[test]
+    fn a_roof_laid_from_two_details_has_no_row() -> R {
+        let (mut s, ground, rd) = roof_house()?;
+        eaves(&mut s, ground, EAVES, ground)?;
+        floor_section(&mut s, ground, "A-A", Some(rd), &GABLE)?;
+        let other = floor_detail(&mut s, "RE", &[("GYPSUM", 13.0), ("ROOF-SHEATHING", 250.0)])?;
+        s.execute("editview", &json!({ "viewId": ground.0 }))?;
+        floor_section_along(&mut s, ground, "B-B", ALONG_RIDGE, Some(other), &RIDGE)?;
+        assert_eq!(roof_rows(&s)?, []);
+        let m = bom_message(&mut s)?;
+        assert!(m.ends_with(&format!(" items. The roof in A-A has no area: {DETAILS_DIFFER}.")), "{m}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_flat_roof_has_its_outline_s_area() -> R {
+        let (mut s, ground, rd) = roof_house()?;
+        eaves(&mut s, ground, [0.0, 0.0, 10000.0, 8000.0], ground)?;
+        floor_section(&mut s, ground, "A-A", Some(rd), &[("ROOF", [0.0, 5700.0], [10000.0, 5700.0])])?;
+        assert_eq!(roof_rows(&s)?, roof_of(80.0, "A-A"));
+        assert_eq!(floor_rows(&s)?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_roof_s_sheets_are_ordered_in_their_stock_size_with_a_set_total() -> R {
+        let (mut s, ground, rd) = roof_house()?;
+        eaves(&mut s, ground, EAVES, ground)?;
+        floor_section(&mut s, ground, "A-A", Some(rd), &GABLE)?;
+        let r = s.execute("stocksize", &json!({ "layer": "ROOF-SHEATHING", "width": 1220, "height": 2440 }))?;
+        // 93.02 m² in sheets of 2.9768: 31.2.
+        assert!(r["message"].as_str().is_some_and(|m| m.starts_with("ROOF-SHEATHING (roof): order 32 × 1220×2440.")), "{r}");
+        let sizes = read_document(s.doc()?)?.stock_sizes;
+        let cells = sized_bom_table(&bom_rows(s.doc()?), &sizes, Point2 { x: 0.0, y: 0.0 }).cells;
+        let of = cells.iter().filter(|r| r.get(1).is_some_and(|c| c.text == "ROOF-SHEATHING (roof)"));
+        let ordered: Vec<(&str, &str)> = of.filter_map(|r| Some((r.first()?.text.as_str(), r.get(ORDER_COL)?.text.as_str()))).collect();
+        assert_eq!(ordered, [("First", "32 × 1220×2440"), (SET_TOTAL, "32 × 1220×2440")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_level_run_tells_no_slope_only_when_a_crossing_section_draws_one() {
+        let run = |view: usize, tilt: f64| RoofRun {
+            view,
+            span: (0.0, 1.0),
+            width: 250.0,
+            tilt,
+            detail: Id(1),
+            level: ("L".into(), 0.0),
+            layers: Vec::new(),
+        };
+        // Sections 0 and 2 run one way, 1 the other.
+        let slope = |runs: &[RoofRun]| roof_slope(&runs.iter().collect::<Vec<_>>(), |a, b| a % 2 != b % 2);
+        assert_eq!(slope(&[run(0, 30.0), run(0, 30.05), run(1, 0.0)]).map(f64::round), Some(30.0));
+        assert_eq!(slope(&[run(0, 30.0), run(0, 0.0)]), None, "a flat part beside a slope");
+        assert_eq!(slope(&[run(0, 30.0), run(2, 0.0)]), None, "sections the same way");
+        assert_eq!(slope(&[run(0, 30.0), run(1, 0.0), run(1, 30.0)]), Some(30.0), "a hip");
+        assert_eq!(slope(&[run(0, 30.0), run(1, 40.0)]), None);
+        assert_eq!(slope(&[run(0, 0.0), run(1, 0.0)]), Some(0.0), "flat both ways");
+    }
+
+    #[test]
+    fn an_outline_s_arc_counts_in_its_area_and_two_wings_are_two_stretches() {
+        let poly = |points: &[(f64, f64, f64)]| {
+            let at = |&(x, y, _): &(f64, f64, f64)| Point2 { x, y };
+            let to = points.iter().skip(1).chain(points.first());
+            let segments = points.iter().zip(to).map(|(p, to)| PolySegment { to: at(to), bulge: p.2, corner_at_to: None }).collect();
+            Polyline2 { start: points.first().map(at).unwrap_or(Point2 { x: 0.0, y: 0.0 }), segments, closed: true }
+        };
+        // A 2 m square with a half circle of radius 1 m on its right side, bulging out and then in.
+        let half = std::f64::consts::FRAC_PI_2;
+        for (bulge, area) in [(1.0, 4.0 + half), (-1.0, 4.0 - half)] {
+            let square = poly(&[(0.0, 0.0, 0.0), (2000.0, 0.0, bulge), (2000.0, 2000.0, 0.0), (0.0, 2000.0, 0.0)]);
+            assert!(close(outline_area_m2(&square), area), "{}", outline_area_m2(&square));
+        }
+        // A U open upwards, cut across its two wings.
+        let u = [(0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (6.0, 9.0), (6.0, 3.0), (3.0, 3.0), (3.0, 9.0), (0.0, 9.0)].map(|(x, y)| (x, y, 0.0));
+        let cut = VerticalBasis { origin_xy: Point2 { x: -1.0, y: 5.0 }, c_hat: Point2 { x: 1.0, y: 0.0 }, length_mm: 11.0, flipped: false };
+        assert_eq!(crossed(&cut, &poly(&u)), [(1.0, 4.0), (7.0, 10.0)]);
     }
 
     #[test]

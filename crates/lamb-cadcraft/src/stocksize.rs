@@ -3,7 +3,7 @@
 //!
 //! A size is a [`StockSizeRecord`], at most one per layer the BOM counts, and only ever typed: none
 //! is suggested, defaulted or read from a layer name. A layer's size is also that of its floor item
-//! (`OSB (floor)`, LAMB T814), which has an order of its own. A layer is matched ignoring case; a record
+//! (`OSB (floor)`, LAMB T814) and its roof item (`OSB (roof)`, LAMB T866), which have orders of their own. A layer is matched ignoring case; a record
 //! whose layer the BOM no longer counts (renamed, or drawn nowhere) is ignored and can be cleared.
 //! A layer bought in sheets has its neighbouring gaps in a build-up read as boards face to face, one
 //! bought by length as one member ([`crate::assembly::detail_layers`], LAMB T847), so a size changes what
@@ -43,6 +43,8 @@ const NO_ALLOWANCE: &str = "No waste, saw cut, lap or opening allowance is added
 const DETAIL_ITEMS: [&str; 3] = [" (corner)", " (jamb)", " (end)"];
 /// How the BOM names the item that is a layer's sheets on a floor, after the layer.
 pub(crate) const FLOOR_ITEM: &str = " (floor)";
+/// The same for its sheets on a roof.
+pub(crate) const ROOF_ITEM: &str = " (roof)";
 
 /// What a level total takes in its stock size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +84,13 @@ impl Order {
     }
 }
 
-/// The layer the BOM item `item` is on: a floor item's own, else the item itself.
+/// The layer the BOM item `item` is on: a floor or roof item's own, else the item itself.
 fn layer_of(item: &str) -> &str {
-    match item.len().checked_sub(FLOOR_ITEM.len()).and_then(|at| item.split_at_checked(at)) {
-        Some((layer, end)) if !layer.is_empty() && end.eq_ignore_ascii_case(FLOOR_ITEM) => layer,
-        _ => item,
-    }
+    let before = |suffix: &str| {
+        let (layer, end) = item.split_at_checked(item.len().checked_sub(suffix.len())?)?;
+        (!layer.is_empty() && end.eq_ignore_ascii_case(suffix)).then_some(layer)
+    };
+    before(FLOOR_ITEM).or_else(|| before(ROOF_ITEM)).unwrap_or(item)
 }
 
 /// The stock size of the BOM item `item`: its layer's.
@@ -178,7 +181,7 @@ fn is_detail(d: &Drawing, item: &str) -> bool {
     DETAIL_ITEMS.iter().any(|s| item.ends_with(s)) && d.layer(item).is_none()
 }
 
-/// The items of `totals`, each once, a floor item as its layer.
+/// The items of `totals`, each once, a floor or roof item as its layer.
 fn items(totals: &[BomRow]) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for t in totals {
@@ -277,7 +280,7 @@ pub(crate) fn stocksize(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "layer": layer, "size": size, "message": message }))
 }
 
-/// What `layer`, bought in `size`, needs over the set: `set` is its own item and its floor item.
+/// What `layer`, bought in `size`, needs over the set: `set` is its own item and its floor and roof items.
 fn set_message(layer: &str, size: StockSize, set: &[SetOrder]) -> String {
     let mut out: Vec<String> = Vec::new();
     for o in set {
