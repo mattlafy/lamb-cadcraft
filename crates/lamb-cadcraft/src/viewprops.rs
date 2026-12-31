@@ -23,12 +23,18 @@ fn intent_word(i: VerticalIntent) -> &'static str {
 }
 
 /// VIEWPROPS `{mode, viewId, name | cutElevation | intent | flipped | offsetMm}`. Every refusal is decided on
-/// a read of the document before anything is written, so a refusal records no undo step.
+/// a read of the document before anything is written, so a refusal records no undo step. The cut of a
+/// ceiling plan whose ceiling line stands is refused ([`crate::ceilingplan`]).
 pub(crate) fn viewprops(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = p.get("mode").and_then(Value::as_str).ok_or_else(|| bad(CMD, "`mode` must be rename|cutElevation|intent|flip|cutOffset"))?;
     let raw_id = p.get("viewId").ok_or_else(|| bad(CMD, "`viewId` is required"))?;
     let shown_id = raw_id.as_str().map_or_else(|| raw_id.to_string(), str::to_owned);
     let mut doc = read_document(s.doc()?).map_err(other)?;
+    // A ceiling plan's cut is its ceiling's height (LAMB T870).
+    let held = match id_value(raw_id) {
+        Some(id) if mode == "cutElevation" => crate::ceilingplan::held_cut(s.doc()?, &doc, id),
+        _ => None,
+    };
     let view =
         id_value(raw_id).and_then(|id| doc.views.iter_mut().find(|v| v.id() == id)).ok_or_else(|| other(format!("No such view: {shown_id}")))?;
     match mode {
@@ -50,6 +56,9 @@ pub(crate) fn viewprops(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(Placement::Plan { cut_elevation, .. }) = &mut v.placement else {
                 return Err(other(format!("View {shown_id} is floating; it has no cut elevation")));
             };
+            if let Some(why) = held {
+                return Err(other(why));
+            }
             *cut_elevation = value;
         }
         "intent" => {

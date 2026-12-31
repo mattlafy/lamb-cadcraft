@@ -285,7 +285,7 @@ fn is_similar(before: &Polyline2, after: &Polyline2) -> bool {
 
 /// `after` has the vertices of `before` in another order (a reversal, a new start vertex): the lines
 /// are where they were, and an index names another one.
-fn is_reordered(before: &Polyline2, after: &Polyline2) -> bool {
+pub(crate) fn is_reordered(before: &Polyline2, after: &Polyline2) -> bool {
     let (bv, av) = (vertices(before), vertices(after));
     let within = |of: &[Point2], all: &[Point2]| of.iter().all(|p| all.iter().any(|q| (p.x - q.x).hypot(p.y - q.y) <= 1e-6));
     bv.len() == av.len() && within(&bv, &av) && within(&av, &bv)
@@ -504,7 +504,7 @@ impl ProjectRead for Moved<'_> {
 }
 
 /// `e`'s polyline as [`DrawingProject`] reads it.
-fn polyline_of(e: &Entity) -> Result<Option<Polyline2>, SchemaError> {
+pub(crate) fn polyline_of(e: &Entity) -> Result<Option<Polyline2>, SchemaError> {
     let corners = read_entity_data(&e.common)?.corners;
     Ok(to_polyline(e).ok().map(|c| {
         let mut p = c.polyline;
@@ -1139,6 +1139,13 @@ pub fn link_observer(s: &mut Session, before: &Arc<Drawing>) {
             for line in report.links_line(grip).into_iter().chain(report.unreachable_lines()) {
                 s.echo(line);
             }
+            // A ceiling line a link carried takes its ceiling plan with it (LAMB T870).
+            if !report.travelled.is_empty() {
+                match crate::ceilingplan::follow_carried(&mut after) {
+                    Ok(said) => said.into_iter().for_each(|line| s.echo(line)),
+                    Err(e) => s.echo(format!("LAMB ceiling plans: {e}")),
+                }
+            }
             if !report.is_empty()
                 && let Ok(d) = s.doc_mut()
             {
@@ -1254,7 +1261,8 @@ pub(crate) fn marker_measure(m: &Marker, r: f64, p: Vec2) -> f64 {
 }
 
 /// Registers [`crate::flatz::flatz_observer`] (every view block entity flattened to Z = 0, LAMB T588,
-/// first so everything after it sees flat geometry), [`crate::corners::corner_observer`], [`link_observer`],
+/// first so everything after it sees flat geometry), [`crate::corners::corner_observer`],
+/// [`crate::ceilingplan::ceiling_observer`] (a ceiling plan's cut follows its ceiling line, LAMB T870), [`link_observer`],
 /// [`crate::tagfollow::tag_follow_observer`] (detail tag tips follow their walls, LAMB T495), [`crate::openingnote::opening_note_observer`] (a door's
 /// or window's typed texts follow it, LAMB T800),
 /// [`crate::sweeps::sweep_observer`], [`crate::asmview::assembly_edit_observer`], [`crate::repeats::repeat_parameter_observer`] (a
@@ -1266,9 +1274,10 @@ pub(crate) fn marker_measure(m: &Marker, r: f64, p: Vec2) -> f64 {
 /// of it; and [`travel_box_observer`] once per process.
 pub fn install(s: &mut Session) {
     let _ = cadcraft_engine::travel::register_box_observer(travel_box_observer);
-    let fs: [cadcraft_engine::AfterCommand; 17] = [
+    let fs: [cadcraft_engine::AfterCommand; 18] = [
         crate::flatz::flatz_observer,
         crate::corners::corner_observer,
+        crate::ceilingplan::ceiling_observer,
         link_observer,
         crate::tagfollow::tag_follow_observer,
         crate::openingnote::opening_note_observer,

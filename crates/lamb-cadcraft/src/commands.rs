@@ -76,7 +76,8 @@
 //!   ▸ Grid Name): names one building grid, and every bubble on every view and sheet reads it; `""`
 //!   returns it to automatic naming — see [`crate::gridname`].
 //! - `newceilingplan {viewId?, at, name?}` (`ncp`, LAMB ▸ New View ▸ New Ceiling Plan): a ceiling plan
-//!   at the height of the level line at `at` in a placed section or elevation — see [`crate::ceilingplan`].
+//!   at the height of the level line at `at` in a placed section or elevation, or with `planViewId` that
+//!   ceiling plan tied to the line at `at` — see [`crate::ceilingplan`].
 //! - `heightmark {viewId?, at, kind?, remove?}` (`hmark`, LAMB ▸ Levels & Cuts ▸ Height or Slope Mark):
 //!   marks the height of a point on a section's or elevation's line, or the line's slope — see
 //!   [`crate::heightmarks`].
@@ -293,6 +294,7 @@ fn new_vertical(s: &mut Session, p: &Value, cmd: &str, intent: VerticalIntent) -
     let host_view = doc.views.iter().find(|v| v.id() == host).ok_or_else(|| other("No such host view"))?;
     match host_view {
         AnyView::Plan(_) if doc.is_site_plan(host) => return Err(other(SITE_HOST)),
+        AnyView::Plan(_) if doc.is_ceiling_plan(host) => return Err(other(crate::ceilingplan::CEILING_HOST)),
         AnyView::Vertical(v) if v.placement.is_none() => return Err(other("Host vertical view must be placed")),
         // A floating plan host is placed first, in this command's undo step (LAMB T507).
         AnyView::Plan(PlanView { placement: None, .. }) => {
@@ -657,8 +659,13 @@ impl Interactive for NewVertical {
             s.echo("Edit a plan or section first (EDITVIEW).");
             return Ok(Step::Done);
         };
-        if read_document(s.doc()?).map_err(other)?.is_site_plan(host) {
+        let doc = read_document(s.doc()?).map_err(other)?;
+        if doc.is_site_plan(host) {
             s.echo(SITE_HOST);
+            return Ok(Step::Done);
+        }
+        if doc.is_ceiling_plan(host) {
+            s.echo(crate::ceilingplan::CEILING_HOST);
             return Ok(Step::Done);
         }
         self.one_click = newviews::is_placed_vertical(s, host);
@@ -970,7 +977,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .interactive(newviews::newplanline_machine),
         CommandSpec::new("newceilingplan", "New Ceiling Plan", crate::ceilingplan::newceilingplan)
             .alias(&["ncp"])
-            .params("{viewId?, at:{x,y}, name?} → {viewId, levelId}")
+            .params("{viewId?, at:{x,y}, name?, planViewId?} → {viewId, levelId}")
             .menu(MENU_NEW_VIEW)
             .also(ALSO_INSERT_VIEWS)
             .interactive(crate::ceilingplan::newceilingplan_machine),
