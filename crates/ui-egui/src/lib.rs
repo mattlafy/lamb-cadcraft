@@ -1689,6 +1689,11 @@ impl CadApp {
         !self.session.docs.is_empty() && !self.ui.start_tab
     }
 
+    /// The current drawing and its space.
+    pub(crate) fn drawing_and_space(&self) -> Option<(u64, cadcraft_doc::Space)> {
+        self.session.state().ok().map(|st| (st.uid, st.space.clone()))
+    }
+
     /// Turn touches that start on the drawing canvas into virtual-mouse pointer events
     /// ([`touch`]). Touches on anything else, the whole Start page included, pen touches and mouse
     /// input pass through.
@@ -1711,7 +1716,7 @@ impl CadApp {
         if let Some(is_pen) = &self.services.is_pen {
             touch.classify(&raw.events, is_pen);
         }
-        let drawing = self.session.state().ok().map(|st| (st.uid, st.space.clone()));
+        let drawing = self.drawing_and_space();
         canvas::keep_press_on(self, drawing.clone().filter(|_| canvas.is_some()), ctx.input(|i| i.time));
         touch.set_drawing(drawing);
         // The canvas may have shrunk under the crosshair (an on-screen keyboard opened).

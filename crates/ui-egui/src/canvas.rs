@@ -185,8 +185,11 @@ pub struct CanvasState {
     pub rect: Option<Rect>,
     /// The drawing area's own widget; overlays such as the ViewCube are widgets above it.
     widget: Option<egui::Id>,
-    /// The pan and zoom of two fingers that may still lift as a tap, for when they do not.
-    touch_held: Option<(egui::Vec2, f32)>,
+    /// The pan and zoom of two fingers that may still lift as a tap, for when they do not, and the
+    /// touch sequence they are ([`crate::touch::TouchMouse::sequence`]): dropped when it ends.
+    touch_held: Option<(u64, egui::Vec2, f32)>,
+    /// This frame's click or drag was made by touch on another drawing or space ([`of_this_drawing`]).
+    pub(crate) touch_elsewhere: bool,
     pub xf: Option<Xf>,
     pub hover: Option<Handle>,
     pub snap: Option<SnapHit>,
@@ -658,12 +661,15 @@ fn handle_scroll_zoom(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>,
 /// one finger drives the crosshair ([`crate::touch`]). Only under the virtual mouse: elsewhere the
 /// first finger is already a left drag.
 fn handle_touch_navigation(app: &mut CadApp, nav: &Navigation<'_>, fingers: Option<egui::MultiTouchInfo>) {
-    let held = app.canvas.touch_held.take();
-    let Some(fingers) = fingers.filter(|_| app.touch.gesturing()) else { return };
-    let (pan, zoom) = held.unwrap_or((egui::Vec2::ZERO, 1.0));
+    let sequence = app.touch.sequence();
+    // Two fingers can lift and two others land between two frames: those did not make this motion.
+    let held = app.canvas.touch_held.take().filter(|(of, ..)| *of == sequence);
+    let here = app.touch.is_on(&app.drawing_and_space());
+    let Some(fingers) = fingers.filter(|_| here && app.touch.gesturing()) else { return };
+    let (_, pan, zoom) = held.unwrap_or((sequence, egui::Vec2::ZERO, 1.0));
     let (pan, zoom) = (pan + fingers.translation_delta, zoom * fingers.zoom_delta);
     if !app.touch.navigating() {
-        app.canvas.touch_held = Some((pan, zoom));
+        app.canvas.touch_held = Some((sequence, pan, zoom));
         return;
     }
     if !nav.rect.contains(fingers.center_pos) {
@@ -1670,6 +1676,16 @@ pub(crate) fn keep_press_on(app: &mut CadApp, shown: Option<(u64, cadcraft_doc::
     }
 }
 
+/// `resp`, of a widget of the drawing area, without the click or drag a touch made on the drawing or
+/// space that was on screen before a command of this same frame changed it.
+pub(crate) fn of_this_drawing(app: &CadApp, mut resp: egui::Response) -> egui::Response {
+    use egui::response::Flags;
+    if app.canvas.touch_elsewhere {
+        resp.flags.remove(Flags::CLICKED | Flags::LONG_TOUCHED | Flags::DRAG_STARTED | Flags::DRAGGED | Flags::DRAG_STOPPED);
+    }
+    resp
+}
+
 /// What a touch at `p` lands on ([`crate::touch`]). The drawing gets only the touches a mouse
 /// click there would give it: not those on another layer (a menu, a floating panel), on an overlay
 /// widget above it (the ViewCube, the UCS icon, a dimensional constraint) or on a menu it paints
@@ -1716,7 +1732,16 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let rots = panes::rotations(app);
     let turn = tiles.iter().position(|(_, tile)| tile.active).map_or(0.0, |i| panes::rotation(&rots, i));
     let rect = tiles.iter().find(|(_, tile)| tile.active).map_or(full, |(r, _)| *r);
-    let mut resp = ui.interact(full, crate::framework::drawing_id(), Sense::click_and_drag());
+    // The command line above and everything before it may have changed the drawing since the input
+    // hook ran. Then a click the virtual mouse made for the other one does nothing here, nor does
+    // anything else the pointer does in this one frame; a mouse's click alone still counts.
+    let shown = app.drawing_and_space();
+    app.canvas.touch_elsewhere = app.touch.clicked_on_another(&shown);
+    let elsewhere = app.canvas.touch_elsewhere;
+    if elsewhere {
+        keep_press_on(app, shown, ui.input(|i| i.time));
+    }
+    let mut resp = of_this_drawing(app, ui.interact(full, crate::framework::drawing_id(), Sense::click_and_drag()));
     focus_on_press(&resp);
     app.canvas.widget = Some(resp.id);
     if app.touch.pressing() {
@@ -1746,10 +1771,10 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         scroll: i.smooth_scroll_delta,
         mods: i.modifiers,
         middle_down: i.pointer.middle_down(),
-        pressed_primary: i.pointer.primary_clicked(),
-        pressed_secondary: i.pointer.secondary_clicked(),
+        pressed_primary: !elsewhere && i.pointer.primary_clicked(),
+        pressed_secondary: !elsewhere && i.pointer.secondary_clicked(),
         dbl_middle: i.pointer.button_double_clicked(egui::PointerButton::Middle),
-        dbl_primary: i.pointer.button_double_clicked(egui::PointerButton::Primary),
+        dbl_primary: !elsewhere && i.pointer.button_double_clicked(egui::PointerButton::Primary),
     });
     let hovered = resp.hovered();
     // LAMB (fork, T603)
@@ -1768,7 +1793,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     if dialog {
         app.canvas.press = None;
     }
-    let inside = inside && !dialog;
+    let inside = inside && !dialog && !elsewhere;
     let PointerInput { hover_pos, mods, middle_down, pressed_primary, pressed_secondary, dbl_primary, .. } = pointer;
     // A Shift+double-click is the zoom gesture alone: Zoom Previous already ran above, and the
     // double-click must not also switch space or open a text/hatch editor.
@@ -1842,7 +1867,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let (raw_world, dyn_frame) = update_canvas_cursor(app, ui, &xf, inside, hover_pos);
     panes::track(app, &tiles, &rots, hover_pos.filter(|_| hovered), ui.ctx()); // LAMB (fork): T766
     // Layout mode takes the pointer: the drawing's own objects are not picked meanwhile.
-    let layout_mode = !mobile_pan && crate::layout_mode::interact(app, ui, &xf, inside);
+    let layout_mode = !mobile_pan && !elsewhere && crate::layout_mode::interact(app, ui, &xf, inside);
 
     // A click on the Dynamic Input options menu picks the keyword; elsewhere it closes the menu.
     let mut picked = false;
