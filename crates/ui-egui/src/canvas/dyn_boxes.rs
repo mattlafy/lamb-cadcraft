@@ -16,7 +16,7 @@ pub(super) fn dynamic_input(app: &mut CadApp, p: &egui::Painter, hover: Pos2, fi
         None => {
             app.cmd.options_anchor = None;
             match app.cmd.touch_anchor {
-                Some(held) if app.touch.passing() => held,
+                Some(held) if app.touch.pointing() => held,
                 _ => hover,
             }
         }

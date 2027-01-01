@@ -1689,14 +1689,14 @@ impl CadApp {
         !self.session.docs.is_empty() && !self.ui.start_tab
     }
 
-    /// The current drawing and its space.
-    pub(crate) fn drawing_and_space(&self) -> Option<(u64, cadcraft_doc::Space)> {
-        self.session.state().ok().map(|st| (st.uid, st.space.clone()))
+    /// What the canvas shows for editing, when a drawing is open.
+    pub(crate) fn on_screen(&self) -> Option<cadcraft_engine::OnScreen> {
+        self.session.state().ok().map(cadcraft_engine::DocState::on_screen)
     }
 
     /// Turn touches that start on the drawing canvas into virtual-mouse pointer events
-    /// ([`touch`]). Touches on anything else, the whole Start page included, pen touches and mouse
-    /// input pass through.
+    /// ([`touch`]). Touches on anything else, the whole Start page included, and pens act where they
+    /// are; mouse input passes through.
     ///
     /// Input of a hidden window stays as it is: eframe runs no `ui` pass with it, and brings it here
     /// again with the next frame's.
@@ -1716,9 +1716,8 @@ impl CadApp {
         if let Some(is_pen) = &self.services.is_pen {
             touch.classify(&raw.events, is_pen);
         }
-        let drawing = self.drawing_and_space();
-        canvas::keep_press_on(self, drawing.clone().filter(|_| canvas.is_some()), ctx.input(|i| i.time));
-        touch.set_drawing(drawing);
+        self.canvas.ownership.note_buttons(ctx);
+        touch.set_drawing(self.on_screen());
         // The canvas may have shrunk under the crosshair (an on-screen keyboard opened).
         touch.fit(canvas);
         touch.filter(&mut raw.events, now, canvas, &|p| canvas::touch_target(self, ctx, p));
@@ -1927,6 +1926,7 @@ impl CadApp {
                 }
             } else {
                 self.canvas.shown = None;
+                canvas::ownership::settle(self, None, ui.ctx());
                 chrome::start_page(self, ui);
             }
         });

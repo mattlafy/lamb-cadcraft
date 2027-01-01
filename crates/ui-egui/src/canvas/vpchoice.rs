@@ -86,7 +86,7 @@ pub(super) fn show(app: &mut CadApp, ui: &egui::Ui, xf: &Xf, rect: Rect) -> Opti
     let natural = p.layout_no_wrap(row.value.clone(), crate::theme::small(), t.text).size().x.ceil() + TRIM;
     let at = place(vp, rect, natural)?;
     // Drags too, or the canvas below would take the press as the start of one.
-    let resp = ui.interact(at, control_id(key.2), egui::Sense::click_and_drag());
+    let resp = super::of_this_drawing(app, ui.interact(at, control_id(key.2), egui::Sense::click_and_drag()));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &row.value));
     p.rect_filled(at, 3.0, if resp.hovered() { t.cmd_keyword_hover } else { t.cmd_bg });
     p.rect_stroke(at, 3.0, Stroke::new(1.0, t.cmd_border), egui::StrokeKind::Inside);
